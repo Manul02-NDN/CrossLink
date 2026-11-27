@@ -1113,10 +1113,6 @@ void AudioServerEngine::apply_settings(const ProtocolSettings& next, bool broadc
     }
     {
         std::lock_guard<std::mutex> tlk(tel_mu_);
-        tel_.remote_server_mode = clean.remote_server_mode;
-        tel_.main_server_label = clean.remote_server_mode
-                                     ? (clean.main_server_ip + ":" + std::to_string(clean.main_server_port))
-                                     : "Локальний рушій";
         tel_.is_native_protocol = is_native_protocol(clean.transport);
         tel_.protocol_uses_ip = protocol_uses_ip(clean.transport);
         tel_.sample_rate = clean.sample_rate;
@@ -3344,10 +3340,8 @@ void AudioServerEngine::sample_telemetry(uint64_t now_us) {
         }
     }
 
-    bool has_peers = false;
     {
         std::lock_guard<std::mutex> nlk(net_mu_);
-        has_peers = !peer_links_.empty();
         for (const auto& pl : peer_links_) {
             if (!pl.sender) continue;
             const auto st = pl.sender->stats();
@@ -3629,17 +3623,6 @@ void AudioServerEngine::sample_telemetry(uint64_t now_us) {
     tel_.primary_link_down_sim = primary_link_down_sim_.load(std::memory_order_acquire);
     tel_.shm_driver_connected = shm_st.connected;
     tel_.shm_driver_name = shm_st.status_text;
-
-    tel_.remote_server_mode = s.remote_server_mode;
-    if (s.remote_server_mode) {
-        tel_.main_server_connected = have_live_stream || has_peers;
-        tel_.main_server_label = s.main_server_ip + ":" + std::to_string(s.main_server_port);
-        tel_.main_server_cpu_pct = tel_.main_server_connected ? 14.5f : 0.0f;
-    } else {
-        tel_.main_server_connected = true;
-        tel_.main_server_label = "Локальний рушій";
-        tel_.main_server_cpu_pct = 0.0f;
-    }
 }
 
 TelemetrySnapshot AudioServerEngine::telemetry() const {

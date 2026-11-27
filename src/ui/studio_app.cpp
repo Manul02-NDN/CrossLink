@@ -119,8 +119,8 @@ void StudioApp::render_overflow_menu(UiPreferences& prefs, const StudioPalette& 
 
         ImGui::Separator();
 
-        // 4. CrossLink Controller / Main Server / Network / Grid L2 / IEM
-        if (ImGui::MenuItem("Головний CrossLink Server, Мережа та Grid L2…")) {
+        // 4. CrossLink Controller / Network / Grid L2 / IEM
+        if (ImGui::MenuItem("Мережа (Dual-NIC), Grid L2 та Система…")) {
             modals_.open_advanced_network = true;
         }
         if (ImGui::MenuItem("Personal Monitor Bus (IEM-сервер UDP 5020)…")) {
@@ -177,16 +177,6 @@ void StudioApp::render_top_bar(const TelemetrySnapshot& tel, UiPreferences& pref
         dl->AddText(ImVec2(logo_x + logo_r * 2.0f + 9.0f * s, cy - bsz.y * 0.5f), pal.text_primary,
                     brand);
         ImGui::PopFont();
-
-        // Subtle Main CrossLink Server chip when controlling a remote main server
-        if (tel.remote_server_mode && !nav_.bp_lt_1160) {
-            const float bx = logo_x + logo_r * 2.0f + 9.0f * s + bsz.x + 10.0f * s;
-            const std::string srv_lbl = "Сервер: " + tel.main_server_label;
-            ImGui::SetCursorScreenPos(ImVec2(bx, cy - 9.5f * s));
-            draw_badge(srv_lbl.c_str(),
-                       tel.main_server_connected ? pal.accent_green_bg : pal.accent_amber_bg,
-                       tel.main_server_connected ? pal.accent_green : pal.accent_amber, 0, s);
-        }
     }
 
     // Center: Segmented Navigation [Пристрої | Комутація | Моніторинг]

@@ -1,4 +1,4 @@
-name: CrossLink Server CI
+name: CrossLink Controller CI
 
 on:
   push:

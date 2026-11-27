@@ -137,12 +137,6 @@ struct ProtocolSettings {
 
     // CPU SIMD
     bool simd_enabled = true;
-
-    // CrossLink Controller -> Main CrossLink Server offload architecture
-    bool remote_server_mode = false;          // false = local lightweight engine, true = control remote Main Server
-    std::string main_server_ip = "192.168.1.10";
-    uint16_t main_server_port = 5004;
-    bool offload_dsp_to_server = true;        // Heavy audio/DSP runs on Main CrossLink Server
 };
 
 struct DeviceItem {
@@ -381,12 +375,6 @@ struct TelemetrySnapshot {
     bool primary_link_down_sim = false;
     bool shm_driver_connected = false;
     std::string shm_driver_name;
-
-    // Main CrossLink Server connection status (Controller offload telemetry)
-    bool remote_server_mode = false;
-    bool main_server_connected = false;
-    std::string main_server_label = "Локальний рушій";
-    float main_server_cpu_pct = 0.0f;
 };
 
 struct UiPreferences {

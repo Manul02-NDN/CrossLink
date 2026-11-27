@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
             screenshot_dir = argv[++i];
         } else if (arg == "--help" || arg == "-h") {
             std::printf("CrossLink Controller (C++20 + SDL3 + Custom Studio UI + CrossLink CLAP v1 / Grid L2)\n"
-                        "Usage: CrossLinkServer [options]\n"
+                        "Usage: CrossLinkController [options]\n"
                         "  --headless              Run CrossLink engine without GUI window\n"
                         "  --demo                  Load demo studio topology (Studio-PC, iPhone, Pixel, routes)\n"
                         "  --channel-test          Start live CrossLink UDP loopback test on startup\n"

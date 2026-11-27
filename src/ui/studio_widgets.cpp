@@ -663,10 +663,6 @@ void draw_realtime_telemetry_graph(const TelemetrySnapshot& tel, const StudioPal
     if (tel.dual_nic_active) {
         draw_chip("Dual-NIC:", "1+1 Активно", pal.accent_green);
     }
-    if (tel.remote_server_mode) {
-        draw_chip("Сервер:", tel.main_server_label.c_str(),
-                  tel.main_server_connected ? pal.accent_green : pal.accent_amber);
-    }
 
     ImGui::Dummy(ImVec2(width, card_h));
 }

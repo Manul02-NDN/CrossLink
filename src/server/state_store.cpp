@@ -227,10 +227,6 @@ bool save_persisted_state(const std::filesystem::path& path, const PersistedStat
     s["grid_clock_priority"] = JsonValue::make_number(st.settings.grid_clock_priority);
     s["grid_backup_dsp_enabled"] = JsonValue::make_bool(st.settings.grid_backup_dsp_enabled);
     s["simd_enabled"] = JsonValue::make_bool(st.settings.simd_enabled);
-    s["remote_server_mode"] = JsonValue::make_bool(st.settings.remote_server_mode);
-    s["main_server_ip"] = JsonValue::make_string(st.settings.main_server_ip);
-    s["main_server_port"] = JsonValue::make_number(st.settings.main_server_port);
-    s["offload_dsp_to_server"] = JsonValue::make_bool(st.settings.offload_dsp_to_server);
     root["settings"] = std::move(s);
 
     // UI Prefs
@@ -422,10 +418,6 @@ bool load_persisted_state(const std::filesystem::path& path, PersistedState& out
         out.settings.grid_clock_priority = s->get_int("grid_clock_priority", 128);
         out.settings.grid_backup_dsp_enabled = s->get_bool("grid_backup_dsp_enabled", false);
         out.settings.simd_enabled = s->get_bool("simd_enabled", true);
-        out.settings.remote_server_mode = s->get_bool("remote_server_mode", false);
-        out.settings.main_server_ip = s->get_string("main_server_ip", "192.168.1.10");
-        out.settings.main_server_port = uint16_t(std::clamp(s->get_int("main_server_port", 5004), 1, 65535));
-        out.settings.offload_dsp_to_server = s->get_bool("offload_dsp_to_server", true);
     }
 
     if (const auto* ui = root.find("ui"); ui && ui->is_object()) {

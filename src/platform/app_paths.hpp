@@ -6,10 +6,10 @@
 
 namespace cls {
 
-// Returns the per-user persistent configuration directory for CrossLink Server:
-//   - Windows : %APPDATA%/CrossLinkServer
-//   - macOS   : ~/Library/Application Support/CrossLinkServer
-//   - Linux   : $XDG_CONFIG_HOME/crosslink-server (or ~/.config/crosslink-server)
+// Returns the per-user persistent configuration directory for CrossLink Controller:
+//   - Windows : %APPDATA%/CrossLinkController
+//   - macOS   : ~/Library/Application Support/CrossLinkController
+//   - Linux   : $XDG_CONFIG_HOME/crosslink-controller (or ~/.config/crosslink-controller)
 std::filesystem::path get_config_dir();
 
 // Default persistent state file path (state.json inside get_config_dir()).

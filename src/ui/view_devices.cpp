@@ -619,31 +619,6 @@ void render_devices_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
 
     ImGui::SetCursorScreenPos(ImVec2(hdr_pos.x, hdr_pos.y + 66.0f * s));
 
-    // ---- Main CrossLink Server banner (when remote offload mode active) ----
-    if (cfg.remote_server_mode) {
-        const ImVec2 bp = ImGui::GetCursorScreenPos();
-        const float bh = 38.0f * s;
-        dl->AddRectFilled(bp, ImVec2(bp.x + content_w, bp.y + bh), pal.accent_blue_bg, 10.0f * s);
-        dl->AddRect(bp, ImVec2(bp.x + content_w, bp.y + bh), pal.accent_blue_border, 10.0f * s, 0, 1.0f);
-        draw_icon(dl, IconId::kServer, ImVec2(bp.x + 18.0f * s, bp.y + bh * 0.5f), 15.0f * s,
-                  pal.accent_blue, 1.5f);
-        char sline[180];
-        std::snprintf(sline, sizeof(sline),
-                      "Режим контролера · Головний CrossLink Server: %s:%u (%s · DSP Offload: %s)",
-                      cfg.main_server_ip.c_str(), unsigned(cfg.main_server_port),
-                      tel.main_server_connected ? "Підключено" : "Очікування",
-                      cfg.offload_dsp_to_server ? "Сервер" : "Локально");
-        ImGui::PushFont(fonts.regular, 12.0f * s);
-        dl->AddText(ImVec2(bp.x + 34.0f * s, bp.y + (bh - 13.0f * s) * 0.5f), pal.text_primary, sline);
-        ImGui::PopFont();
-        ImGui::SetCursorScreenPos(ImVec2(bp.x + content_w - 118.0f * s, bp.y + 6.0f * s));
-        if (studio_button("##srv_cfg", "Налаштувати", pal, s, IconId::kNone, false, false, 26.0f, 108.0f)) {
-            modals.open_advanced_network = true;
-        }
-        ImGui::SetCursorScreenPos(bp);
-        ImGui::Dummy(ImVec2(content_w, bh + 12.0f * s));
-    }
-
     // ---- Responsive 2-column (or 1-column at bp_lt_1160) workspace ----
     const bool single_col = nav.bp_lt_1160;
     const float col_gap = 18.0f * s;

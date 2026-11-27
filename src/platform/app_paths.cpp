@@ -14,26 +14,26 @@ std::filesystem::path get_config_dir() {
 #if defined(_WIN32)
     PWSTR appdata = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appdata)) && appdata) {
-        base = std::filesystem::path(appdata) / "CrossLinkServer";
+        base = std::filesystem::path(appdata) / "CrossLinkController";
         CoTaskMemFree(appdata);
     } else if (const char* env = std::getenv("APPDATA"); env && *env) {
-        base = std::filesystem::path(env) / "CrossLinkServer";
+        base = std::filesystem::path(env) / "CrossLinkController";
     } else {
-        base = std::filesystem::temp_directory_path() / "CrossLinkServer";
+        base = std::filesystem::temp_directory_path() / "CrossLinkController";
     }
 #elif defined(__APPLE__)
     if (const char* home = std::getenv("HOME"); home && *home) {
-        base = std::filesystem::path(home) / "Library" / "Application Support" / "CrossLinkServer";
+        base = std::filesystem::path(home) / "Library" / "Application Support" / "CrossLinkController";
     } else {
-        base = std::filesystem::temp_directory_path() / "CrossLinkServer";
+        base = std::filesystem::temp_directory_path() / "CrossLinkController";
     }
 #else
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
-        base = std::filesystem::path(xdg) / "crosslink-server";
+        base = std::filesystem::path(xdg) / "crosslink-controller";
     } else if (const char* home = std::getenv("HOME"); home && *home) {
-        base = std::filesystem::path(home) / ".config" / "crosslink-server";
+        base = std::filesystem::path(home) / ".config" / "crosslink-controller";
     } else {
-        base = std::filesystem::temp_directory_path() / "crosslink-server";
+        base = std::filesystem::temp_directory_path() / "crosslink-controller";
     }
 #endif
     std::error_code ec;

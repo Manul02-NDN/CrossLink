@@ -541,17 +541,6 @@ void render_mobile_view(AudioServerEngine& engine, UiNavigationState& nav, Modal
             }
         }
 
-        if (cfg.remote_server_mode) {
-            ry += 6.0f * s;
-            dl->AddRectFilled(ImVec2(rp.x + rpad, ry), ImVec2(rp.x + panel_w - rpad, ry + 42.0f * s),
-                              pal.accent_blue_bg, 8.0f * s);
-            ImGui::PushFont(fonts.regular, 11.5f * s);
-            dl->AddText(ImVec2(rp.x + rpad + 10.0f * s, ry + 12.0f * s), pal.accent_blue,
-                        ("Режим контролера: аудіопотоки IEM обробляє " + tel.main_server_label).c_str());
-            ImGui::PopFont();
-            ry += 50.0f * s;
-        }
-
         const float rh = std::max(phone_h, (ry + rpad) - rp.y);
         dl->ChannelsSetCurrent(0);
         dl->AddRectFilled(rp, ImVec2(rp.x + panel_w, rp.y + rh), pal.bg_card, 14.0f * s);

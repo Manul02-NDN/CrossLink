@@ -1049,12 +1049,12 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
             close_on_escape();
             ImGui::BeginChild("##help_scroll", ImVec2(0, 365.0f * s), false);
             ImGui::PushFont(fonts.bold, 13.5f * s);
-            ImGui::TextUnformatted("1. Контролер та Головний CrossLink Server");
+            ImGui::TextUnformatted("1. Єдиний центр керування CrossLink Controller");
             ImGui::PopFont();
             ImGui::TextWrapped(
-                "CrossLink Controller призначений для легкого керування маршрутизацією, пристроями й "
-                "моніторингом. У режимі «Головний CrossLink Server» (вкладка Моніторинг) важке "
-                "багатоканальне мікшування та DSP виносяться на виділений сервер.");
+                "CrossLink Controller об'єднує всі можливості протоколу CrossLink в одному застосунку: "
+                "керування фізичними й віртуальними пристроями, маршрутизацію (Карта та Матриця), "
+                "кодування/декодування аудіо, Monitor DSP, Personal Monitor Bus і CrossLink Grid L2.");
             ImGui::Dummy(ImVec2(1, 6.0f * s));
 
             ImGui::PushFont(fonts.bold, 13.5f * s);
@@ -1227,16 +1227,16 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
     }
 
     // =========================================================================
-    // 15. ADVANCED MAIN SERVER / NETWORK / DUAL-NIC / GRID L2 / SYSTEM MODAL
+    // 15. ADVANCED NETWORK / DUAL-NIC / GRID L2 / SYSTEM MODAL
     // =========================================================================
     {
         if (req.open_advanced_network) {
             req.open_advanced_network = false;
             engine.refresh_os_devices();
-            ImGui::OpenPopup("Головний сервер, Мережа, Dual-NIC та Grid L2");
+            ImGui::OpenPopup("Мережа, Dual-NIC, Grid L2 та Система");
         }
         center_next_modal(660.0f * s, 540.0f * s, s);
-        if (ImGui::BeginPopupModal("Головний сервер, Мережа, Dual-NIC та Grid L2", nullptr, mflags)) {
+        if (ImGui::BeginPopupModal("Мережа, Dual-NIC, Grid L2 та Система", nullptr, mflags)) {
             close_on_escape();
             ProtocolSettings cfg = engine.settings();
             const auto nics = engine.network_adapters();
@@ -1245,38 +1245,6 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
             bool changed = false;
 
             if (ImGui::BeginTabBar("##adv_tabs")) {
-                if (ImGui::BeginTabItem("Головний сервер")) {
-                    ImGui::TextWrapped(
-                        "Архітектура CrossLink: Головний CrossLink Server бере на себе важке "
-                        "багатоканальне мікшування, кодування та DSP, а CrossLink Controller виконує "
-                        "легке керування топологією, сценаріями й моніторингом.");
-                    ImGui::Dummy(ImVec2(1, 6.0f * s));
-                    changed |= ImGui::Checkbox("Керувати віддаленим Головним CrossLink Server",
-                                               &cfg.remote_server_mode);
-                    char sip[64];
-                    copy_to_buf(sip, sizeof(sip), cfg.main_server_ip);
-                    if (ImGui::InputText("IP Головного сервера", sip, sizeof(sip))) {
-                        cfg.main_server_ip = sip;
-                        changed = true;
-                    }
-                    int sp = int(cfg.main_server_port);
-                    if (ImGui::InputInt("Порт керування (5004)", &sp)) {
-                        cfg.main_server_port = uint16_t(std::clamp(sp, 1024, 65535));
-                        changed = true;
-                    }
-                    changed |= ImGui::Checkbox("Виносити DSP та важке аудіо на Головний сервер",
-                                               &cfg.offload_dsp_to_server);
-                    ImGui::Dummy(ImVec2(1, 8.0f * s));
-                    ImGui::TextDisabled("Поточний статус: %s · CPU сервера: %.1f%%",
-                                        tel.main_server_label.c_str(), double(tel.main_server_cpu_pct));
-                    if (studio_button("##adv_scan_srv", "Сканувати LAN на сервери", pal, s, IconId::kRefresh,
-                                      false, false, 28.0f)) {
-                        engine.trigger_lan_discovery_async();
-                        nav.show_toast("Сканування LAN запущено…");
-                    }
-                    ImGui::EndTabItem();
-                }
-
                 if (ImGui::BeginTabItem("Мережа та Dual-NIC")) {
                     std::vector<std::string> nic_labels = {"Авто (маршрут ОС)"};
                     std::vector<std::string> nic_ips = {""};

@@ -60,10 +60,6 @@ void test_state_persistence_v2() {
     out.settings.atomic_frame_lock = true;
     out.settings.control_sync_enabled = true;
     out.settings.clock_sync_mode = cls::ClockSyncMode::kPtpv2Master;
-    out.settings.remote_server_mode = true;
-    out.settings.main_server_ip = "10.0.0.15";
-    out.settings.main_server_port = 5050;
-    out.settings.offload_dsp_to_server = true;
     out.ui.auto_zoom = false;
     out.ui.zoom_pct = 125.0f;
     out.ui.dark_theme = false;
@@ -96,9 +92,6 @@ void test_state_persistence_v2() {
     CHECK(in.settings.latency_mode == cls::LatencyMode::kFixed);
     CHECK(in.settings.encryption_dtls_enabled == true);
     CHECK(in.settings.clock_sync_mode == cls::ClockSyncMode::kPtpv2Master);
-    CHECK(in.settings.remote_server_mode == true);
-    CHECK(in.settings.main_server_ip == "10.0.0.15");
-    CHECK(in.settings.main_server_port == 5050);
     CHECK(in.ui.auto_zoom == false);
     CHECK(std::fabs(in.ui.zoom_pct - 125.0f) < 0.01f);
     CHECK(in.ui.dark_theme == false);
@@ -204,17 +197,8 @@ void test_engine_strict_routing_and_features() {
     CHECK(!sc_id.empty());
     CHECK(eng.rename_scene(sc_id, "Сцена 1 (Оновлена)", "Новий опис", "headphones"));
 
-    // Main CrossLink Server offload mode
-    auto cfg = eng.settings();
-    cfg.remote_server_mode = true;
-    cfg.main_server_ip = "192.168.1.99";
-    cfg.main_server_port = 5004;
-    cfg.offload_dsp_to_server = true;
-    eng.apply_settings(cfg, false);
-    CHECK(eng.telemetry().remote_server_mode);
-
     // Start real UDP loopback encode/decode test and exercise all 6 format modes (including FLAC 24)!
-    cfg.remote_server_mode = false;
+    auto cfg = eng.settings();
     cfg.stream_channels = 8;
     cfg.buffer_latency_ms = 12;
     cfg.audio_format = cls::AudioFormatMode::kPcm24;

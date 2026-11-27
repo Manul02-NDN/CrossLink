@@ -25,7 +25,6 @@ struct UiNavigationState {
     bool show_monitor_dsp = false;
     bool show_protection_section = true;
     bool show_sync_section = true;
-    bool show_server_offload_section = true;
     bool show_network_section = false;
     bool show_monitor_bus_section = false;
     bool show_grid_l2_section = false;

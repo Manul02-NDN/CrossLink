@@ -146,13 +146,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
         const ImVec2 hp = ImGui::GetCursorScreenPos();
         ImGui::PushFont(fonts.bold, (nav.bp_lt_680 ? 20.0f : 24.0f) * s);
         dl->AddText(hp, pal.text_primary, "Контрольний мікшер");
-        const float title_w = ImGui::CalcTextSize("Контрольний мікшер").x;
         ImGui::PopFont();
-
-        if (cfg.remote_server_mode && cfg.offload_dsp_to_server && !nav.bp_lt_680) {
-            ImGui::SetCursorScreenPos(ImVec2(hp.x + title_w + 10.0f * s, hp.y + 4.0f * s));
-            draw_badge("DSP на Main Server", pal.accent_green_bg, pal.accent_green, 0, s);
-        }
 
         ImGui::PushFont(fonts.regular, 12.5f * s);
         dl->AddText(ImVec2(hp.x, hp.y + 30.0f * s), pal.text_muted,
@@ -1204,67 +1198,6 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
             ImGui::EndCombo();
         }
         ry += 38.0f * s;
-        dl->AddLine(ImVec2(rc0.x + lpad, ry), ImVec2(rc0.x + col_w - lpad, ry), pal.border_subtle, 1.0f);
-        ry += 12.0f * s;
-
-        // Collapsible: Головний CrossLink Server (Controller Offload Architecture)
-        const char* srv_badge =
-            cfg.remote_server_mode ? (tel.main_server_connected ? "Підключено" : "Контролер") : "Локально";
-        if (draw_collapsible_header(dl, "##srv_off_hdr", IconId::kServer,
-                                    "Головний CrossLink Server", srv_badge,
-                                    &nav.show_server_offload_section, rc0.x + lpad, ry, lin_w, pal, fonts,
-                                    s)) {
-            ry += 30.0f * s;
-            cfg_changed |= draw_toggle_row(
-                dl, "##rem_srv", "Керувати віддаленим головним сервером",
-                "Перекладає важке аудіо, мікшування й DSP на виділений CrossLink Server",
-                &cfg.remote_server_mode, rc0.x + lpad, ry, lin_w, pal, fonts, s);
-
-            if (cfg.remote_server_mode) {
-                char ip_buf[64];
-                std::snprintf(ip_buf, sizeof(ip_buf), "%s", cfg.main_server_ip.c_str());
-                const float ip_w = std::max(120.0f * s, lin_w * 0.44f);
-                const float pt_w = 84.0f * s;
-                ImGui::SetCursorScreenPos(ImVec2(rc0.x + lpad + 24.0f * s, ry));
-                ImGui::SetNextItemWidth(ip_w);
-                if (ImGui::InputText("##main_srv_ip", ip_buf, sizeof(ip_buf))) {
-                    cfg.main_server_ip = ip_buf;
-                    cfg_changed = true;
-                }
-                studio_tooltip("IP-адреса головного CrossLink Server", pal, s);
-
-                ImGui::SetCursorScreenPos(ImVec2(rc0.x + lpad + 24.0f * s + ip_w + 6.0f * s, ry));
-                ImGui::SetNextItemWidth(pt_w);
-                int mport = int(cfg.main_server_port);
-                if (ImGui::InputInt("##main_srv_port", &mport, 0)) {
-                    cfg.main_server_port = uint16_t(std::clamp(mport, 1024, 65535));
-                    cfg_changed = true;
-                }
-                studio_tooltip("Керуючий порт головного сервера (за замовчуванням 5004)", pal, s);
-
-                ImGui::SetCursorScreenPos(
-                    ImVec2(rc0.x + lpad + 24.0f * s + ip_w + pt_w + 12.0f * s, ry));
-                if (studio_button("##scan_srv", "LAN", pal, s, IconId::kRefresh, false, false, 24.0f, 0.0f,
-                                  false, "Знайти головний CrossLink Server у локальній мережі")) {
-                    engine.trigger_lan_discovery_async();
-                    nav.show_toast("Пошук головного CrossLink Server у LAN…");
-                }
-                ry += 32.0f * s;
-
-                cfg_changed |= draw_toggle_row(
-                    dl, "##off_dsp", "Виносити важке DSP / мікшування на сервер",
-                    "Контролер виконує лише легке управління та візуальний моніторинг",
-                    &cfg.offload_dsp_to_server, rc0.x + lpad, ry, lin_w, pal, fonts, s);
-            } else {
-                ImGui::PushFont(fonts.regular, 11.0f * s);
-                dl->AddText(ImVec2(rc0.x + lpad + 24.0f * s, ry), pal.text_muted,
-                            "Автономний режим: легкий локальний рушій + ControlSync");
-                ImGui::PopFont();
-                ry += 22.0f * s;
-            }
-        } else {
-            ry += 30.0f * s;
-        }
         dl->AddLine(ImVec2(rc0.x + lpad, ry), ImVec2(rc0.x + col_w - lpad, ry), pal.border_subtle, 1.0f);
         ry += 12.0f * s;
 

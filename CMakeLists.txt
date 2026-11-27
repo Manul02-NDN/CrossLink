@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CrossLinkServer VERSION 1.0.0 LANGUAGES CXX)
+project(CrossLinkController VERSION 3.1.0 LANGUAGES CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -13,7 +13,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-option(CROSSLINK_SERVER_BUILD_TESTS "Build CrossLink Server automated test suite" ON)
+option(CROSSLINK_CONTROLLER_BUILD_TESTS "Build CrossLink Controller automated test suite" ON)
 
 include(FetchContent)
 find_package(Threads REQUIRED)
@@ -25,7 +25,7 @@ include(FindCrossLinkCore)
 # ---- 2. SDL3 (Metal on macOS / Direct3D 11 on Windows / Vulkan on Linux) ----
 find_package(SDL3 QUIET)
 if(NOT SDL3_FOUND)
-    message(STATUS "CrossLink Server: SDL3 not found locally, fetching SDL3 via FetchContent...")
+    message(STATUS "CrossLink Controller: SDL3 not found locally, fetching SDL3 via FetchContent...")
     set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
     set(SDL_TESTS OFF CACHE BOOL "" FORCE)
     set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -88,7 +88,7 @@ set(CL_SERVER_OS_DEFS "")
 if(UNIX AND NOT APPLE)
     find_package(ALSA QUIET)
     if(ALSA_FOUND)
-        message(STATUS "CrossLink Server: ALSA found -> enabling Linux ALSA audio/MIDI enumeration")
+        message(STATUS "CrossLink Controller: ALSA found -> enabling Linux ALSA audio/MIDI enumeration")
         list(APPEND CL_SERVER_OS_LIBS ALSA::ALSA)
         list(APPEND CL_SERVER_OS_DEFS CL_SERVER_HAVE_ALSA=1)
     endif()
@@ -96,15 +96,15 @@ elseif(WIN32)
     list(APPEND CL_SERVER_OS_LIBS ws2_32 ole32 uuid winmm mmdevapi shell32)
 endif()
 
-# ---- 5. CrossLink Server Core Library (reusable by GUI app, headless CLI & tests) ----
-add_library(crosslink_server_engine STATIC
+# ---- 5. CrossLink Controller Core Library (reusable by GUI app, headless CLI & tests) ----
+add_library(crosslink_controller_engine STATIC
     src/platform/app_paths.cpp
     src/platform/os_audio_bridge.cpp
     src/server/json_util.cpp
     src/server/state_store.cpp
     src/server/audio_server_engine.cpp
 )
-target_include_directories(crosslink_server_engine
+target_include_directories(crosslink_controller_engine
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CROSSLINK_CORE_ROOT}/sdk/include"
@@ -112,7 +112,7 @@ target_include_directories(crosslink_server_engine
         "${CROSSLINK_CORE_ROOT}/src/crosslink"
         "${CROSSLINK_CORE_ROOT}/src"
 )
-target_compile_definitions(crosslink_server_engine
+target_compile_definitions(crosslink_controller_engine
     PUBLIC
         NET_COMMON_NS=cl_sys
         NET_COMMON_IMPORT_NS=cl
@@ -120,21 +120,21 @@ target_compile_definitions(crosslink_server_engine
         CL_HAVE_OPUS=1
         ${CL_SERVER_OS_DEFS}
 )
-target_link_libraries(crosslink_server_engine
+target_link_libraries(crosslink_controller_engine
     PUBLIC
         crosslink_core
         Threads::Threads
         ${CL_SERVER_OS_LIBS}
 )
 if(MSVC)
-    target_compile_options(crosslink_server_engine PRIVATE /W4 /utf-8 /permissive-)
-    target_compile_definitions(crosslink_server_engine PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(crosslink_controller_engine PRIVATE /W4 /utf-8 /permissive-)
+    target_compile_definitions(crosslink_controller_engine PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 else()
-    target_compile_options(crosslink_server_engine PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(crosslink_controller_engine PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-# ---- 6. CrossLink Server Native Studio GUI Executable (SDL3 + Custom Studio UI / ImGui) ----
-add_executable(CrossLinkServer
+# ---- 6. CrossLink Controller Native Studio GUI Executable (SDL3 + Custom Studio UI / ImGui) ----
+add_executable(CrossLinkController
     src/main.cpp
     src/ui/studio_theme.cpp
     src/ui/studio_icons.cpp
@@ -146,35 +146,35 @@ add_executable(CrossLinkServer
     src/ui/view_modals.cpp
     src/ui/studio_app.cpp
 )
-target_link_libraries(CrossLinkServer PRIVATE
-    crosslink_server_engine
+target_link_libraries(CrossLinkController PRIVATE
+    crosslink_controller_engine
     imgui_sdl3
     ${CL_SDL3_TARGET}
 )
 if(MSVC)
-    target_compile_options(CrossLinkServer PRIVATE /W4 /utf-8 /permissive-)
+    target_compile_options(CrossLinkController PRIVATE /W4 /utf-8 /permissive-)
 else()
-    target_compile_options(CrossLinkServer PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(CrossLinkController PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
 if(APPLE)
-    set_target_properties(CrossLinkServer PROPERTIES
+    set_target_properties(CrossLinkController PROPERTIES
         MACOSX_BUNDLE FALSE
         BUILD_RPATH "/opt/homebrew/lib;/opt/homebrew/opt/sdl3/lib"
     )
 endif()
 
 # ---- 7. Automated Tests ----
-if(CROSSLINK_SERVER_BUILD_TESTS)
+if(CROSSLINK_CONTROLLER_BUILD_TESTS)
     enable_testing()
-    add_executable(crosslink_server_tests
+    add_executable(crosslink_controller_tests
         tests/test_crosslink_server.cpp
     )
-    target_link_libraries(crosslink_server_tests PRIVATE crosslink_server_engine)
+    target_link_libraries(crosslink_controller_tests PRIVATE crosslink_controller_engine)
     if(MSVC)
-        target_compile_options(crosslink_server_tests PRIVATE /W4 /utf-8 /permissive-)
+        target_compile_options(crosslink_controller_tests PRIVATE /W4 /utf-8 /permissive-)
     else()
-        target_compile_options(crosslink_server_tests PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(crosslink_controller_tests PRIVATE -Wall -Wextra -Wpedantic)
     endif()
-    add_test(NAME crosslink_server_tests COMMAND crosslink_server_tests)
+    add_test(NAME crosslink_controller_tests COMMAND crosslink_controller_tests)
 endif()
