@@ -350,7 +350,8 @@ bool save_persisted_state(const std::filesystem::path& path, const PersistedStat
 
     std::error_code ec;
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
-    const auto tmp_path = path.string() + ".tmp";
+    std::filesystem::path tmp_path = path;
+    tmp_path += ".tmp";
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs) return false;
@@ -400,7 +401,7 @@ bool load_persisted_state(const std::filesystem::path& path, PersistedState& out
         out.settings.primary_nic_ip = s->get_string("primary_nic_ip");
         out.settings.secondary_nic_ip = s->get_string("secondary_nic_ip");
         out.settings.aoip_tx_port = uint16_t(s->get_int("aoip_tx_port", 5004));
-        out.settings.aoip_rx_port = uint16_t(s->get_int("aoip_rx_port", 5005));
+        out.settings.aoip_rx_port = uint16_t(s->get_int("aoip_rx_port", 5004));
         out.settings.monitor_port = uint16_t(s->get_int("monitor_port", 5020));
         out.settings.discovery_port = uint16_t(s->get_int("discovery_port", 5021));
         out.settings.mtu = s->get_int("mtu", 1400);

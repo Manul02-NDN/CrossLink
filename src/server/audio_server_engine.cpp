@@ -221,7 +221,9 @@ std::string AudioServerEngine::reliability_ladder_desc(int latency_ms) {
 AudioServerEngine::AudioServerEngine(std::filesystem::path state_path)
     : state_path_(state_path.empty() ? get_default_state_path() : std::move(state_path)) {
     cl_init();
-    local_origin_id_ = uint32_t(cl::now_us() & 0xFFFFFFFFu);
+    static std::atomic<uint32_t> s_origin_seq{1};
+    local_origin_id_ =
+        uint32_t(cl::now_us() & 0xFFFFFFFFu) ^ (s_origin_seq.fetch_add(1, std::memory_order_relaxed) * 2654435761u);
     if (local_origin_id_ == 0) local_origin_id_ = 0x434C5301u;
 
     tel_.ch_peak_l.fill(-120.0f);
@@ -234,6 +236,7 @@ AudioServerEngine::AudioServerEngine(std::filesystem::path state_path)
     for (int i = 0; i < kMaxServerChannels; ++i) {
         mixer_channels_[size_t(i)].name = (i < 8) ? kDefaultNames[i] : ("Канал " + std::to_string(i + 1));
     }
+    sync_all_rt_atomics_locked();
 
     latency_presets_ = {
         {"preset_live", "Live / In-Ear", 4, LatencyMode::kFixed, false},
@@ -679,6 +682,8 @@ bool AudioServerEngine::start() {
 
     PersistedState saved;
     const bool loaded = load_persisted_state(state_path_, saved);
+    ProtocolSettings start_cfg;
+    std::shared_ptr<cl::PersonalMonitorServer> old_mon;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         if (loaded) {
@@ -760,32 +765,18 @@ bool AudioServerEngine::start() {
         dsp.master_mute = master_mute_;
         local_monitor_bus_.set_dsp(dsp);
 
+        sync_all_rt_atomics_locked();
         rebuild_matrix_slots_locked();
         sync_local_channel_routes_to_matrix_locked();
-        restart_aoip_receiver_locked();
-        restart_monitor_server_locked();
+        old_mon = swap_monitor_server_locked();
         restart_grid_node_locked();
         rebuild_peer_links_locked();
+        start_cfg = settings_;
     }
 
-    discovery_responder_ = std::make_unique<cl::AudioDiscoveryResponder>();
-    discovery_responder_->set_aoip_provider([this]() {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        cl::AoipAnnounce a;
-        a.enabled = true;
-        a.hostname = cl::local_host_name();
-        a.audio_driver = settings_.studio_broadcast_name.empty() ? "CrossLink Controller"
-                                                                 : settings_.studio_broadcast_name;
-        a.driver_connected = true;
-        a.channels = uint16_t(std::clamp(settings_.stream_channels, 2, 64));
-        a.rx_port = settings_.aoip_rx_port;
-        a.tx_port = settings_.aoip_tx_port;
-        a.duplex = true;
-        return a;
-    });
-    discovery_responder_->start(settings_.aoip_rx_port,
-                                "CrossLink Controller (" + cl::local_device_name() + ")",
-                                settings_.discovery_port);
+    if (old_mon) old_mon->stop();
+    start_aoip_receiver_with_config(start_cfg);
+    restart_discovery_responder(start_cfg);
 
     matrix_.start();
 
@@ -805,17 +796,18 @@ void AudioServerEngine::stop() {
     if (service_thread_.joinable()) service_thread_.join();
     if (disc_thread_.joinable()) disc_thread_.join();
 
-    if (discovery_responder_) {
-        discovery_responder_->stop();
-        discovery_responder_.reset();
+    {
+        std::lock_guard<std::mutex> dlk(disc_mu_);
+        if (discovery_responder_) {
+            discovery_responder_->stop();
+            discovery_responder_.reset();
+        }
     }
 
-    aoip_rx_stop_.store(true, std::memory_order_release);
-    if (aoip_rx_thread_.joinable()) aoip_rx_thread_.join();
+    stop_aoip_receiver_unlocked();
     {
         std::lock_guard<std::mutex> lk(net_mu_);
         peer_links_.clear();
-        aoip_rx_.reset();
     }
     {
         std::lock_guard<std::mutex> lk(grid_mu_);
@@ -823,11 +815,14 @@ void AudioServerEngine::stop() {
         grid_node_.reset();
         grid_loopback_sw_.reset();
     }
-    if (monitor_server_) {
-        monitor_server_->stop();
-        monitor_server_.reset();
+    std::shared_ptr<cl::PersonalMonitorServer> old_mon;
+    {
+        std::lock_guard<std::mutex> mlk(mon_mu_);
+        old_mon = std::move(monitor_server_);
     }
+    if (old_mon) old_mon->stop();
     matrix_.stop();
+    flush_dirty_state_if_due(cl::now_us(), true);
     save_state();
 }
 
@@ -836,7 +831,7 @@ void AudioServerEngine::set_streaming_paused(bool paused) {
     {
         std::lock_guard<std::mutex> nlk(net_mu_);
         for (auto& pl : peer_links_) {
-            pl.active = !paused;
+            pl.active = !paused && pl.audio_routed;
         }
     }
     {
@@ -854,9 +849,8 @@ void AudioServerEngine::set_primary_link_down(bool down) {
             if (pl.sender) pl.sender->set_primary_link_down(down);
         }
     }
-    {
-        std::lock_guard<std::mutex> slk(state_mu_);
-        if (monitor_server_) monitor_server_->set_primary_link_down(down);
+    if (auto mon = get_monitor_server()) {
+        mon->set_primary_link_down(down);
     }
 }
 
@@ -891,22 +885,39 @@ void AudioServerEngine::trigger_lan_discovery_async() {
     if (disc_thread_.joinable()) disc_thread_.join();
     disc_thread_ = std::thread([this]() {
         uint16_t dport = cl::kAudioDiscoveryPort;
+        uint16_t my_rx_port = cl::kAudioStreamPort;
         std::string pri_ip, sec_ip;
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             dport = settings_.discovery_port;
+            my_rx_port = settings_.aoip_rx_port;
             pri_ip = settings_.primary_nic_ip;
             sec_ip = settings_.secondary_nic_ip;
         }
+        const uint16_t bound_rx = bound_aoip_rx_port();
+        if (bound_rx != 0) my_rx_port = bound_rx;
+
         const auto nodes = cl::audio_discovery_scan(350, dport, pri_ip, sec_ip);
-        const std::string my_ip = detect_primary_ipv4();
+        // Collect ALL local IPv4 addresses across every NIC to prevent multi-NIC self-discovery.
+        std::set<std::string> local_ips = {"127.0.0.1", detect_primary_ipv4()};
+        for (const auto& a : enumerate_os_network_adapters(true)) {
+            if (!a.ipv4.empty()) local_ips.insert(a.ipv4);
+        }
+        for (const auto& iface : cl::list_network_interfaces()) {
+            if (!iface.ipv4.empty()) local_ips.insert(iface.ipv4);
+        }
+
         {
             std::lock_guard<std::mutex> lk(state_mu_);
+            bool topology_changed = false;
             for (const auto& n : nodes) {
-                if (n.ip == "127.0.0.1" || n.ip == my_ip) continue;
+                const uint16_t peer_rx = n.aoip_rx_port ? n.aoip_rx_port : n.stream_port;
+                if (local_ips.count(n.ip) > 0 && (peer_rx == my_rx_port || n.stream_port == my_rx_port)) {
+                    continue;
+                }
                 bool exists = false;
                 for (auto& h : hosts_) {
-                    if (!h.is_local && !h.is_nva_hub && h.ip == n.ip && h.rx_port == n.stream_port) {
+                    if (!h.is_local && !h.is_nva_hub && h.ip == n.ip && h.rx_port == peer_rx) {
                         h.online = true;
                         h.rtt_ms = n.rtt_ms;
                         if (!n.device_name.empty()) h.name = n.device_name;
@@ -920,8 +931,8 @@ void AudioServerEngine::trigger_lan_discovery_async() {
                     h.name = n.device_name.empty() ? (n.hostname.empty() ? n.ip : n.hostname) : n.device_name;
                     h.os = n.os.empty() ? "LAN" : n.os;
                     h.ip = n.ip;
-                    h.rx_port = n.aoip_rx_port ? n.aoip_rx_port : n.stream_port;
-                    h.tx_port = n.aoip_tx_port ? n.aoip_tx_port : cl::kAudioDuplexListenPort;
+                    h.rx_port = peer_rx;
+                    h.tx_port = n.aoip_tx_port ? n.aoip_tx_port : peer_rx;
                     h.online = true;
                     h.enabled = true;
                     h.expanded = false;
@@ -942,7 +953,11 @@ void AudioServerEngine::trigger_lan_discovery_async() {
                     aoip.remote_sample_rate = 0;
                     h.devices.push_back(std::move(aoip));
                     hosts_.push_back(std::move(h));
+                    topology_changed = true;
                 }
+            }
+            if (topology_changed) {
+                rebuild_peer_links_locked();
             }
         }
         disc_busy_.store(false, std::memory_order_release);
@@ -1007,6 +1022,9 @@ void AudioServerEngine::apply_settings(const ProtocolSettings& next, bool broadc
     bool need_rx_restart = false;
     bool need_mon_restart = false;
     bool need_grid_restart = false;
+    bool need_peer_rebuild = false;
+    bool need_disc_restart = false;
+    std::shared_ptr<cl::PersonalMonitorServer> old_mon;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         const int old_native_sr = to_native_sample_rate(settings_.sample_rate);
@@ -1015,11 +1033,29 @@ void AudioServerEngine::apply_settings(const ProtocolSettings& next, bool broadc
                            clean.primary_nic_ip != settings_.primary_nic_ip);
         need_mon_restart = (clean.monitor_server_enabled != settings_.monitor_server_enabled ||
                             clean.monitor_port != settings_.monitor_port ||
+                            clean.primary_nic_ip != settings_.primary_nic_ip ||
                             new_native_sr != old_native_sr);
         need_grid_restart = (clean.transport != settings_.transport ||
                              clean.grid_adapter_name != settings_.grid_adapter_name ||
                              new_native_sr != old_native_sr);
+        need_peer_rebuild = (new_native_sr != old_native_sr ||
+                             clean.primary_nic_ip != settings_.primary_nic_ip ||
+                             clean.secondary_nic_ip != settings_.secondary_nic_ip ||
+                             clean.aoip_tx_port != settings_.aoip_tx_port ||
+                             clean.mtu != settings_.mtu);
+        need_disc_restart = (clean.discovery_port != settings_.discovery_port ||
+                             clean.aoip_rx_port != settings_.aoip_rx_port ||
+                             clean.primary_nic_ip != settings_.primary_nic_ip ||
+                             clean.secondary_nic_ip != settings_.secondary_nic_ip ||
+                             clean.studio_broadcast_name != settings_.studio_broadcast_name);
         settings_ = clean;
+        rt_stream_channels_.store(std::clamp(settings_.stream_channels, 2, 64), std::memory_order_relaxed);
+        rt_stream_type_.store(int(settings_.stream_type), std::memory_order_relaxed);
+
+        if (!hosts_.empty() && hosts_[0].is_local) {
+            hosts_[0].rx_port = settings_.aoip_rx_port;
+            hosts_[0].tx_port = settings_.aoip_tx_port;
+        }
 
         cl_set_simd_enabled(settings_.simd_enabled ? 1 : 0);
         matrix_.set_feedback_guard(settings_.feedback_loop_guard);
@@ -1030,9 +1066,7 @@ void AudioServerEngine::apply_settings(const ProtocolSettings& next, bool broadc
             settings_.deterministic_playout ||
             settings_.clock_sync_mode == ClockSyncMode::kDeterministicPlayout;
 
-        if (need_rx_restart) {
-            restart_aoip_receiver_locked();
-        } else {
+        if (!need_rx_restart) {
             std::lock_guard<std::mutex> nlk(net_mu_);
             if (aoip_rx_) {
                 aoip_rx_->set_latency_ms(native_lat);
@@ -1047,6 +1081,12 @@ void AudioServerEngine::apply_settings(const ProtocolSettings& next, bool broadc
                                                               uint32_t(settings_.underrun_prefill_pct));
                 aoip_rx_->set_midi_only(settings_.stream_type == StreamTypeMode::kMidiOnly);
             }
+        }
+
+        if (need_peer_rebuild) {
+            rebuild_peer_links_locked();
+        } else {
+            std::lock_guard<std::mutex> nlk(net_mu_);
             const auto cp = to_crosslink_codec(settings_.audio_format, settings_.bitrate_kbps_per_ch);
             for (auto& pl : peer_links_) {
                 if (!pl.sender) continue;
@@ -1083,13 +1123,13 @@ void AudioServerEngine::apply_settings(const ProtocolSettings& next, bool broadc
         }
 
         if (need_mon_restart) {
-            restart_monitor_server_locked();
-        } else if (monitor_server_) {
-            monitor_server_->set_studio_name(settings_.studio_broadcast_name);
-            monitor_server_->set_wifi_redundancy(settings_.fec_and_wifi_redundancy, settings_.wifi_stagger_us);
-            monitor_server_->set_multichannel_flow(settings_.monitor_flow_enabled,
-                                                   uint8_t(settings_.monitor_flow_channels));
-            monitor_server_->set_network_interfaces(settings_.primary_nic_ip, settings_.secondary_nic_ip);
+            old_mon = swap_monitor_server_locked();
+        } else if (auto mon = get_monitor_server()) {
+            mon->set_studio_name(settings_.studio_broadcast_name);
+            mon->set_wifi_redundancy(settings_.fec_and_wifi_redundancy, settings_.wifi_stagger_us);
+            mon->set_multichannel_flow(settings_.monitor_flow_enabled,
+                                       uint8_t(settings_.monitor_flow_channels));
+            mon->set_network_interfaces(settings_.primary_nic_ip, settings_.secondary_nic_ip);
         }
 
         if (need_grid_restart) {
@@ -1106,10 +1146,20 @@ void AudioServerEngine::apply_settings(const ProtocolSettings& next, bool broadc
                                                  : cl::grid::L2AudioFormat::kPcm24Packed);
             }
         }
+    }
 
-        if (broadcast_control_sync && settings_.control_sync_enabled) {
-            broadcast_control_sync_locked();
-        }
+    // Perform thread-joining restarts OUTSIDE state_mu_ to prevent deadlock with ControlSync callbacks!
+    if (old_mon) old_mon->stop();
+    if (need_rx_restart) {
+        stop_aoip_receiver_unlocked();
+        start_aoip_receiver_with_config(clean);
+    }
+    if (need_disc_restart && running_.load(std::memory_order_acquire)) {
+        restart_discovery_responder(clean);
+    }
+    if (broadcast_control_sync && clean.control_sync_enabled) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        broadcast_control_sync_locked();
     }
     {
         std::lock_guard<std::mutex> tlk(tel_mu_);
@@ -1122,7 +1172,7 @@ void AudioServerEngine::apply_settings(const ProtocolSettings& next, bool broadc
         tel_.codec_short_label = codec_display_name(clean.audio_format);
         tel_.transport_short = transport_short_name(clean.transport);
     }
-    save_state();
+    mark_state_dirty();
 }
 
 void AudioServerEngine::broadcast_control_sync_locked() {
@@ -1152,6 +1202,21 @@ void AudioServerEngine::broadcast_control_sync_locked() {
 
 void AudioServerEngine::handle_incoming_control_sync(const cl::ControlSyncPayload& cs) {
     if (cs.origin_id == local_origin_id_) return;
+    // Defer application to server_loop() so AudioSender/AudioReceiver callbacks never
+    // re-enter net_mu_ / state_mu_ or block real-time audio threads.
+    std::lock_guard<std::mutex> lk(cs_pending_mu_);
+    cs_pending_payload_ = cs;
+    cs_pending_ = true;
+}
+
+void AudioServerEngine::process_pending_control_sync() {
+    cl::ControlSyncPayload cs{};
+    {
+        std::lock_guard<std::mutex> lk(cs_pending_mu_);
+        if (!cs_pending_) return;
+        cs = cs_pending_payload_;
+        cs_pending_ = false;
+    }
     ProtocolSettings updated;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -1196,7 +1261,7 @@ void AudioServerEngine::set_ui_prefs(const UiPreferences& prefs) {
         ui_prefs_.matrix_gain_db = std::clamp(ui_prefs_.matrix_gain_db, -24.0f, 6.0f);
         if (mon_out_changed) rebuild_matrix_slots_locked();
     }
-    save_state();
+    mark_state_dirty();
 }
 
 std::vector<HostNode> AudioServerEngine::hosts() const {
@@ -1256,8 +1321,9 @@ std::string AudioServerEngine::add_nva_hub(const std::string& name, const std::s
         }
         ui_prefs_.matrix_block_id = id;
         sync_received_device_badges_locked();
+        rebuild_peer_links_locked();
     }
-    save_state();
+    mark_state_dirty();
     return id;
 }
 
@@ -1282,7 +1348,7 @@ bool AudioServerEngine::edit_host(const std::string& host_id, const std::string&
             rebuild_peer_links_locked();
         }
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -1330,7 +1396,7 @@ bool AudioServerEngine::remove_host(const std::string& host_id) {
         sync_received_device_badges_locked();
         rebuild_peer_links_locked();
     }
-    save_state();
+    mark_state_dirty();
     return true;
 }
 
@@ -1348,7 +1414,7 @@ bool AudioServerEngine::set_host_enabled(const std::string& host_id, bool enable
             }
         }
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -1375,15 +1441,20 @@ bool AudioServerEngine::set_host_received_expanded(const std::string& host_id, b
 }
 
 bool AudioServerEngine::set_host_canvas_pos(const std::string& host_id, float x, float y) {
-    std::lock_guard<std::mutex> lk(state_mu_);
-    for (auto& h : hosts_) {
-        if (h.id == host_id) {
-            h.canvas_x = x;
-            h.canvas_y = y;
-            return true;
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        for (auto& h : hosts_) {
+            if (h.id == host_id) {
+                h.canvas_x = x;
+                h.canvas_y = y;
+                ok = true;
+                break;
+            }
         }
     }
-    return false;
+    if (ok) mark_state_dirty();
+    return ok;
 }
 
 void AudioServerEngine::auto_layout_canvas() {
@@ -1420,7 +1491,7 @@ std::string AudioServerEngine::add_remote_host(const std::string& name, const st
         h.name = name.empty() ? ("Remote-" + os + " (" + ip + ")") : name;
         h.ip = ip;
         h.rx_port = rx_port ? rx_port : cl::kAudioStreamPort;
-        h.tx_port = tx_port ? tx_port : cl::kAudioDuplexListenPort;
+        h.tx_port = tx_port ? tx_port : h.rx_port;
         h.os = os.empty() ? "Windows" : os;
         h.is_manual = true;
         h.custom_icon = custom_icon;
@@ -1671,13 +1742,14 @@ bool AudioServerEngine::remove_device(const std::string& host_id, const std::str
                         }
                     }
                     sync_received_device_badges_locked();
+                    rebuild_peer_links_locked();
                     removed = true;
                     break;
                 }
             }
         }
     }
-    if (removed) save_state();
+    if (removed) mark_state_dirty();
     return removed;
 }
 
@@ -1698,7 +1770,7 @@ bool AudioServerEngine::set_device_enabled(const std::string& host_id, const std
             }
         }
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -1888,7 +1960,7 @@ bool AudioServerEngine::set_device_channel_route(const std::string& host_id,
         }
         if (ok && host_id == "host_local") sync_local_channel_routes_to_matrix_locked();
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -1910,7 +1982,7 @@ bool AudioServerEngine::remove_device_channel_route(const std::string& host_id,
         }
         if (ok && host_id == "host_local") sync_local_channel_routes_to_matrix_locked();
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -1936,7 +2008,7 @@ bool AudioServerEngine::toggle_device_channel_route_mute(const std::string& host
         }
         if (ok && host_id == "host_local") sync_local_channel_routes_to_matrix_locked();
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -2027,6 +2099,7 @@ std::string AudioServerEngine::add_route(const std::string& src_host_id, const s
                 if (r.is_block_link && r.src_host_id == src_host_id && r.dst_host_id == dst_host_id) {
                     if (bidirectional) r.bidirectional = true;
                     sync_received_device_badges_locked();
+                    rebuild_peer_links_locked();
                     id = r.id;
                     merged_existing = true;
                     break;
@@ -2035,6 +2108,7 @@ std::string AudioServerEngine::add_route(const std::string& src_host_id, const s
                 if (r.is_block_link && r.src_host_id == dst_host_id && r.dst_host_id == src_host_id) {
                     r.bidirectional = true;
                     sync_received_device_badges_locked();
+                    rebuild_peer_links_locked();
                     id = r.id;
                     merged_existing = true;
                     break;
@@ -2094,7 +2168,7 @@ std::string AudioServerEngine::add_route(const std::string& src_host_id, const s
             rebuild_peer_links_locked();
         }
     }
-    save_state();
+    mark_state_dirty();
     return id;
 }
 
@@ -2117,9 +2191,12 @@ bool AudioServerEngine::update_route(const std::string& route_id, float gain_db,
                 break;
             }
         }
-        if (ok) sync_received_device_badges_locked();
+        if (ok) {
+            sync_received_device_badges_locked();
+            rebuild_peer_links_locked();
+        }
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -2134,9 +2211,12 @@ bool AudioServerEngine::set_route_bidirectional(const std::string& route_id, boo
                 break;
             }
         }
-        if (ok) sync_received_device_badges_locked();
+        if (ok) {
+            sync_received_device_badges_locked();
+            rebuild_peer_links_locked();
+        }
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -2151,9 +2231,12 @@ bool AudioServerEngine::reverse_route_direction(const std::string& route_id) {
                 break;
             }
         }
-        if (ok) sync_received_device_badges_locked();
+        if (ok) {
+            sync_received_device_badges_locked();
+            rebuild_peer_links_locked();
+        }
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -2169,7 +2252,7 @@ bool AudioServerEngine::set_route_color(const std::string& route_id, int color_i
             }
         }
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -2187,7 +2270,7 @@ bool AudioServerEngine::remove_route(const std::string& route_id) {
             rebuild_peer_links_locked();
         }
     }
-    if (ok) save_state();
+    if (ok) mark_state_dirty();
     return ok;
 }
 
@@ -2208,8 +2291,9 @@ void AudioServerEngine::clear_routes(bool midi_only_filter, bool audio_only_filt
                           routes_.end());
         }
         sync_received_device_badges_locked();
+        rebuild_peer_links_locked();
     }
-    save_state();
+    mark_state_dirty();
 }
 
 void AudioServerEngine::sync_received_device_badges_locked() {
@@ -2367,11 +2451,14 @@ std::vector<MixerChannel> AudioServerEngine::mixer_channels() const {
 
 void AudioServerEngine::set_mixer_channel(int ch, const MixerChannel& val) {
     if (ch < 0 || ch >= kMaxServerChannels) return;
+    std::string ch_name;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         mixer_channels_[size_t(ch)] = val;
         mixer_channels_[size_t(ch)].gain_db = std::clamp(val.gain_db, -60.0f, 6.0f);
         mixer_channels_[size_t(ch)].pan = std::clamp(val.pan, -1.0f, 1.0f);
+        ch_name = mixer_channels_[size_t(ch)].name;
+        sync_rt_mixer_atomics_locked(ch);
 
         patchbay_.set_mute(ch, val.mute);
         patchbay_.set_solo(ch, val.solo);
@@ -2382,10 +2469,11 @@ void AudioServerEngine::set_mixer_channel(int ch, const MixerChannel& val) {
         mix.mute = val.mute;
         mix.solo = val.solo;
         local_monitor_bus_.set_channel_mix(ch, mix);
-        if (monitor_server_) {
-            monitor_server_->set_channel_name(ch, val.name);
-        }
     }
+    if (auto mon = get_monitor_server()) {
+        mon->set_channel_name(ch, ch_name);
+    }
+    mark_state_dirty();
 }
 
 std::vector<MixerChannel> AudioServerEngine::device_mixer_strips(const std::string& device_id,
@@ -2422,7 +2510,7 @@ void AudioServerEngine::set_device_mixer_strip(const std::string& device_id, int
             strips[size_t(ch)].pan = std::clamp(val.pan, -1.0f, 1.0f);
         }
     }
-    save_state();
+    mark_state_dirty();
 }
 
 void AudioServerEngine::reset_device_mixer_strips(const std::string& device_id) {
@@ -2437,7 +2525,7 @@ void AudioServerEngine::reset_device_mixer_strips(const std::string& device_id) 
             }
         }
     }
-    save_state();
+    mark_state_dirty();
 }
 
 float AudioServerEngine::master_gain_db() const {
@@ -2451,16 +2539,19 @@ bool AudioServerEngine::master_mute() const {
 }
 
 void AudioServerEngine::set_master_gain_mute(float gain_db, bool mute) {
-    std::lock_guard<std::mutex> lk(state_mu_);
-    master_gain_db_ = std::clamp(gain_db, -60.0f, 6.0f);
-    master_mute_ = mute;
-    auto dsp = local_monitor_bus_.dsp();
-    dsp.master_volume_db = master_gain_db_;
-    dsp.master_mute = master_mute_;
-    local_monitor_bus_.set_dsp(dsp);
-    if (settings_.control_sync_enabled) {
-        broadcast_control_sync_locked();
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        master_gain_db_ = std::clamp(gain_db, -60.0f, 6.0f);
+        master_mute_ = mute;
+        auto dsp = local_monitor_bus_.dsp();
+        dsp.master_volume_db = master_gain_db_;
+        dsp.master_mute = master_mute_;
+        local_monitor_bus_.set_dsp(dsp);
+        if (settings_.control_sync_enabled) {
+            broadcast_control_sync_locked();
+        }
     }
+    mark_state_dirty();
 }
 
 void AudioServerEngine::reset_mixer() {
@@ -2474,6 +2565,7 @@ void AudioServerEngine::reset_mixer() {
             cl::PersonalMonitorChannelMix mix{};
             local_monitor_bus_.set_channel_mix(i, mix);
         }
+        sync_all_rt_atomics_locked();
         patchbay_.clear_mute_solo();
         master_gain_db_ = 0.0f;
         master_mute_ = false;
@@ -2482,7 +2574,7 @@ void AudioServerEngine::reset_mixer() {
         dsp.master_mute = false;
         local_monitor_bus_.set_dsp(dsp);
     }
-    save_state();
+    mark_state_dirty();
 }
 
 MonitorDspState AudioServerEngine::monitor_dsp() const {
@@ -2512,17 +2604,15 @@ void AudioServerEngine::set_monitor_dsp(const MonitorDspState& dsp) {
         p.master_mute = master_mute_;
         local_monitor_bus_.set_dsp(p);
     }
-    save_state();
+    mark_state_dirty();
 }
 
 void AudioServerEngine::set_monitor_client_mute(int slot, bool muted) {
-    std::lock_guard<std::mutex> lk(state_mu_);
-    if (monitor_server_) monitor_server_->set_client_mute(slot, muted);
+    if (auto mon = get_monitor_server()) mon->set_client_mute(slot, muted);
 }
 
 void AudioServerEngine::set_monitor_client_bitrate(int slot, uint16_t kbps) {
-    std::lock_guard<std::mutex> lk(state_mu_);
-    if (monitor_server_) monitor_server_->set_client_bitrate(slot, kbps);
+    if (auto mon = get_monitor_server()) mon->set_client_bitrate(slot, kbps);
 }
 
 std::vector<LatencyPreset> AudioServerEngine::latency_presets() const {
@@ -2660,6 +2750,68 @@ void AudioServerEngine::apply_builtin_matrix_preset(int preset_index) {
     matrix_.apply_preset(preset_index, 1, 0, 2);
 }
 
+bool AudioServerEngine::has_outgoing_route_to_locked(const std::string& dst_host_id) const {
+    if (dst_host_id.empty() || dst_host_id == "host_local") return false;
+    // Collect hosts reachable directly from host_local (including via NVA Hubs)
+    std::set<std::string> reachable_from_local = {"host_local"};
+    bool expanded = true;
+    while (expanded) {
+        expanded = false;
+        for (const auto& r : routes_) {
+            if (r.mute) continue;
+            if (reachable_from_local.count(r.src_host_id) > 0 &&
+                reachable_from_local.count(r.dst_host_id) == 0) {
+                if (r.dst_host_id == dst_host_id) return true;
+                // Propagate transitively through NVA Hubs
+                for (const auto& h : hosts_) {
+                    if (h.id == r.dst_host_id && h.is_nva_hub && h.enabled) {
+                        reachable_from_local.insert(h.id);
+                        expanded = true;
+                        break;
+                    }
+                }
+            }
+            if (r.is_block_link && r.bidirectional &&
+                reachable_from_local.count(r.dst_host_id) > 0 &&
+                reachable_from_local.count(r.src_host_id) == 0) {
+                if (r.src_host_id == dst_host_id) return true;
+                for (const auto& h : hosts_) {
+                    if (h.id == r.src_host_id && h.is_nva_hub && h.enabled) {
+                        reachable_from_local.insert(h.id);
+                        expanded = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::string AudioServerEngine::monitor_device_id_for_matrix_locked(bool& out_is_asio) const {
+    out_is_asio = false;
+    const std::string& uid = ui_prefs_.active_monitor_output_uid;
+    if (uid.empty()) return {};
+#if defined(_WIN32)
+    // On Windows, libcrosslink_core WasapiSlotBackend::pick_device() matches PKEY_Device_FriendlyName
+    // (d.name), and ExternalAsioSlotBackend matches the raw ASIO driver name without " (ASIO)".
+    for (const auto& d : os_audio_) {
+        if (d.uid == uid || d.name == uid) {
+            if (d.is_asio) {
+                out_is_asio = true;
+                const std::string suffix = " (ASIO)";
+                if (d.name.size() > suffix.size() &&
+                    d.name.compare(d.name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                    return d.name.substr(0, d.name.size() - suffix.size());
+                }
+            }
+            return d.name;
+        }
+    }
+#endif
+    return uid;
+}
+
 void AudioServerEngine::rebuild_matrix_slots_locked() {
     matrix_.clear_slots();
     matrix_.set_feedback_guard(settings_.feedback_loop_guard);
@@ -2685,12 +2837,14 @@ void AudioServerEngine::rebuild_matrix_slots_locked() {
     net.active = true;
     matrix_.add_slot(net);
 
+    bool mon_is_asio = false;
+    const std::string mon_dev_id = monitor_device_id_for_matrix_locked(mon_is_asio);
     cl::MatrixSlotConfig mon;
     mon.id = 2;
-    mon.type = cl::MatrixSlotType::kSystemAudio;
+    mon.type = mon_is_asio ? cl::MatrixSlotType::kExternalAsio : cl::MatrixSlotType::kSystemAudio;
     mon.role = cl::MatrixSlotRole::kOutput;
     mon.name = "Monitor Out";
-    mon.device_id = ui_prefs_.active_monitor_output_uid;
+    mon.device_id = mon_dev_id;
     mon.channels = 2;
     mon.buffer_size = settings_.matrix_buffer_frames;
     mon.active = false;
@@ -2734,8 +2888,8 @@ void AudioServerEngine::rebuild_matrix_slots_locked() {
     matrix_.set_network_io(
         [this](const float* const* planes, uint32_t channels, uint32_t frames) {
             if (streaming_paused_.load(std::memory_order_acquire)) return;
-            if (monitor_server_ && monitor_server_->is_running()) {
-                monitor_server_->process_and_send(planes, int(channels), frames);
+            if (auto mon_srv = get_monitor_server(); mon_srv && mon_srv->is_running()) {
+                mon_srv->process_and_send(planes, int(channels), frames);
             }
             std::lock_guard<std::mutex> nlk(net_mu_);
             for (auto& pl : peer_links_) {
@@ -2757,22 +2911,25 @@ void AudioServerEngine::rebuild_matrix_slots_locked() {
         });
 }
 
-void AudioServerEngine::restart_aoip_receiver_locked() {
+void AudioServerEngine::stop_aoip_receiver_unlocked() {
     aoip_rx_stop_.store(true, std::memory_order_release);
-    if (aoip_rx_thread_.joinable()) aoip_rx_thread_.join();
-
+    if (aoip_rx_thread_.joinable() && aoip_rx_thread_.get_id() != std::this_thread::get_id()) {
+        aoip_rx_thread_.join();
+    }
     std::lock_guard<std::mutex> nlk(net_mu_);
     aoip_rx_.reset();
+}
 
-    const uint32_t native_sr = uint32_t(to_native_sample_rate(settings_.sample_rate));
-    const uint32_t native_lat = uint32_t(std::clamp(settings_.buffer_latency_ms, 2, 2000));
+void AudioServerEngine::start_aoip_receiver_with_config(const ProtocolSettings& cfg) {
+    const uint32_t native_sr = uint32_t(to_native_sample_rate(cfg.sample_rate));
+    const uint32_t native_lat = uint32_t(std::clamp(cfg.buffer_latency_ms, 2, 2000));
 
     cl::AudioReceiverConfig rcfg;
-    rcfg.bind_ip = settings_.primary_nic_ip.empty() ? "0.0.0.0" : settings_.primary_nic_ip;
-    rcfg.bind_port = settings_.aoip_rx_port;
+    rcfg.bind_ip = cfg.primary_nic_ip.empty() ? "0.0.0.0" : cfg.primary_nic_ip;
+    rcfg.bind_port = cfg.aoip_rx_port;
     rcfg.sample_rate = native_sr;
     rcfg.latency_ms = native_lat;
-    rcfg.adaptive_jitter = (settings_.latency_mode == LatencyMode::kAdaptive);
+    rcfg.adaptive_jitter = (cfg.latency_mode == LatencyMode::kAdaptive);
 
     auto rx = std::make_unique<cl::AudioReceiver>(rcfg);
     if (!rx->init()) {
@@ -2780,17 +2937,16 @@ void AudioServerEngine::restart_aoip_receiver_locked() {
         rx = std::make_unique<cl::AudioReceiver>(rcfg);
         rx->init();
     }
-    rx->audio_matrix().set_adaptive_jitter(settings_.latency_mode == LatencyMode::kAdaptive, 2,
-                                           uint32_t(settings_.adaptive_max_ms));
+    rx->audio_matrix().set_adaptive_jitter(cfg.latency_mode == LatencyMode::kAdaptive, 2,
+                                           uint32_t(cfg.adaptive_max_ms));
     rx->set_deterministic_playout(
-        settings_.deterministic_playout ||
-            settings_.clock_sync_mode == ClockSyncMode::kDeterministicPlayout,
-        settings_.max_resample_ppm);
-    rx->audio_matrix().set_max_resample_ppm(settings_.max_resample_ppm);
-    rx->audio_matrix().set_atomic_frame_lock(settings_.atomic_frame_lock);
-    rx->audio_matrix().set_underrun_prefill(settings_.underrun_prefill,
-                                            uint32_t(settings_.underrun_prefill_pct));
-    rx->set_midi_only(settings_.stream_type == StreamTypeMode::kMidiOnly);
+        cfg.deterministic_playout || cfg.clock_sync_mode == ClockSyncMode::kDeterministicPlayout,
+        cfg.max_resample_ppm);
+    rx->audio_matrix().set_max_resample_ppm(cfg.max_resample_ppm);
+    rx->audio_matrix().set_atomic_frame_lock(cfg.atomic_frame_lock);
+    rx->audio_matrix().set_underrun_prefill(cfg.underrun_prefill,
+                                            uint32_t(cfg.underrun_prefill_pct));
+    rx->set_midi_only(cfg.stream_type == StreamTypeMode::kMidiOnly);
     rx->set_control_sync_callback([this](const cl::ControlSyncPayload& cs) {
         handle_incoming_control_sync(cs);
     });
@@ -2798,7 +2954,10 @@ void AudioServerEngine::restart_aoip_receiver_locked() {
         matrix_.inject_midi_event(2, ev.status, ev.data1, ev.data2, ev.media_ts_us);
     });
 
-    aoip_rx_ = std::move(rx);
+    {
+        std::lock_guard<std::mutex> nlk(net_mu_);
+        aoip_rx_ = std::move(rx);
+    }
     aoip_rx_stop_.store(false, std::memory_order_release);
     aoip_rx_thread_ = std::thread([this]() {
         cl::AudioReceiver* raw = nullptr;
@@ -2810,30 +2969,73 @@ void AudioServerEngine::restart_aoip_receiver_locked() {
     });
 }
 
-void AudioServerEngine::restart_monitor_server_locked() {
-    if (monitor_server_) {
-        monitor_server_->stop();
-        monitor_server_.reset();
-    }
-    if (!settings_.monitor_server_enabled) return;
+std::shared_ptr<cl::PersonalMonitorServer> AudioServerEngine::get_monitor_server() const {
+    std::lock_guard<std::mutex> mlk(mon_mu_);
+    return monitor_server_;
+}
 
-    monitor_server_ =
-        std::make_unique<cl::PersonalMonitorServer>(uint32_t(to_native_sample_rate(settings_.sample_rate)));
-    monitor_server_->set_studio_name(settings_.studio_broadcast_name);
-    for (int i = 0; i < kMaxServerChannels; ++i) {
-        monitor_server_->set_channel_name(i, mixer_channels_[size_t(i)].name);
+std::shared_ptr<cl::PersonalMonitorServer> AudioServerEngine::swap_monitor_server_locked() {
+    std::shared_ptr<cl::PersonalMonitorServer> next_srv;
+    if (settings_.monitor_server_enabled) {
+        next_srv = std::make_shared<cl::PersonalMonitorServer>(
+            uint32_t(to_native_sample_rate(settings_.sample_rate)));
+        next_srv->set_studio_name(settings_.studio_broadcast_name);
+        for (int i = 0; i < kMaxServerChannels; ++i) {
+            next_srv->set_channel_name(i, mixer_channels_[size_t(i)].name);
+        }
+        next_srv->set_wifi_redundancy(settings_.fec_and_wifi_redundancy, settings_.wifi_stagger_us);
+        next_srv->set_multichannel_flow(settings_.monitor_flow_enabled,
+                                        uint8_t(settings_.monitor_flow_channels));
+        if (!settings_.primary_nic_ip.empty() || !settings_.secondary_nic_ip.empty()) {
+            next_srv->set_network_interfaces(settings_.primary_nic_ip, settings_.secondary_nic_ip);
+        }
+        next_srv->set_primary_link_down(primary_link_down_sim_.load(std::memory_order_acquire));
+        const std::string bind_ip = settings_.primary_nic_ip.empty() ? "0.0.0.0" : settings_.primary_nic_ip;
+        if (!next_srv->start(settings_.monitor_port, bind_ip, 0)) {
+            next_srv->start(0, bind_ip, 0);
+        }
     }
-    monitor_server_->set_wifi_redundancy(settings_.fec_and_wifi_redundancy, settings_.wifi_stagger_us);
-    monitor_server_->set_multichannel_flow(settings_.monitor_flow_enabled,
-                                           uint8_t(settings_.monitor_flow_channels));
-    if (!settings_.primary_nic_ip.empty() || !settings_.secondary_nic_ip.empty()) {
-        monitor_server_->set_network_interfaces(settings_.primary_nic_ip, settings_.secondary_nic_ip);
+    std::shared_ptr<cl::PersonalMonitorServer> old_srv;
+    {
+        std::lock_guard<std::mutex> mlk(mon_mu_);
+        old_srv = std::move(monitor_server_);
+        monitor_server_ = std::move(next_srv);
     }
-    monitor_server_->set_primary_link_down(primary_link_down_sim_.load(std::memory_order_acquire));
-    const std::string bind_ip = settings_.primary_nic_ip.empty() ? "0.0.0.0" : settings_.primary_nic_ip;
-    if (!monitor_server_->start(settings_.monitor_port, bind_ip, 0)) {
-        monitor_server_->start(0, bind_ip, 0);
+    return old_srv;
+}
+
+void AudioServerEngine::restart_discovery_responder(const ProtocolSettings& cfg) {
+    std::lock_guard<std::mutex> dlk(disc_mu_);
+    if (discovery_responder_) {
+        discovery_responder_->stop();
+        discovery_responder_.reset();
     }
+    auto resp = std::make_unique<cl::AudioDiscoveryResponder>();
+    if (!cfg.primary_nic_ip.empty() || !cfg.secondary_nic_ip.empty()) {
+        resp->set_network_interfaces(cfg.primary_nic_ip, cfg.secondary_nic_ip);
+    }
+    resp->set_aoip_provider([this]() {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        cl::AoipAnnounce a;
+        a.enabled = true;
+        a.hostname = cl::local_host_name();
+        a.audio_driver = settings_.studio_broadcast_name.empty() ? "CrossLink Controller"
+                                                                 : settings_.studio_broadcast_name;
+        a.driver_connected = true;
+        a.channels = uint16_t(std::clamp(settings_.stream_channels, 2, 64));
+        const uint16_t actual_rx = bound_aoip_rx_port();
+        a.rx_port = actual_rx ? actual_rx : settings_.aoip_rx_port;
+        a.tx_port = settings_.aoip_tx_port;
+        a.duplex = true;
+        return a;
+    });
+    const uint16_t actual_rx = bound_aoip_rx_port();
+    const uint16_t announce_port = actual_rx ? actual_rx : cfg.aoip_rx_port;
+    const std::string display = cfg.studio_broadcast_name.empty()
+                                    ? ("CrossLink Controller (" + cl::local_device_name() + ")")
+                                    : cfg.studio_broadcast_name;
+    resp->start(announce_port, display, cfg.discovery_port);
+    discovery_responder_ = std::move(resp);
 }
 
 void AudioServerEngine::restart_grid_node_locked() {
@@ -2929,12 +3131,14 @@ void AudioServerEngine::rebuild_peer_links_locked() {
             handle_incoming_control_sync(cs);
         });
 
+        const bool routed = has_outgoing_route_to_locked(h.id);
         PeerLink pl;
         pl.host_id = h.id;
         pl.ip = h.ip;
         pl.port = scfg.dest_port;
         pl.sender = std::move(sender);
-        pl.active = !paused;
+        pl.audio_routed = routed;
+        pl.active = !paused && routed;
         peer_links_.push_back(std::move(pl));
     }
 }
@@ -3073,10 +3277,11 @@ void AudioServerEngine::channel_test_loop() {
             continue;
         }
 
-        const ProtocolSettings live_cfg = settings();
-        const int active_ch = std::min(n_ch, std::clamp(live_cfg.stream_channels, 2, 64));
-        const bool send_audio = (live_cfg.stream_type != StreamTypeMode::kMidiOnly);
-        const bool send_midi = (live_cfg.stream_type != StreamTypeMode::kAudioOnly);
+        // Zero-contention RT reads: lock-free atomics instead of locking state_mu_ 65x per 5 ms block!
+        const int active_ch = std::min(n_ch, std::clamp(rt_stream_channels_.load(std::memory_order_relaxed), 2, 64));
+        const auto live_st = StreamTypeMode(rt_stream_type_.load(std::memory_order_relaxed));
+        const bool send_audio = (live_st != StreamTypeMode::kMidiOnly);
+        const bool send_midi = (live_st != StreamTypeMode::kAudioOnly);
 
         env_phase += double(kBlockFrames) / double(sr);
 
@@ -3120,8 +3325,8 @@ void AudioServerEngine::channel_test_loop() {
             }
         }
 
-        if (monitor_server_ && monitor_server_->is_running()) {
-            monitor_server_->process_and_send(rx_cptrs.data(), active_ch, kBlockFrames);
+        if (auto mon_srv = get_monitor_server(); mon_srv && mon_srv->is_running()) {
+            mon_srv->process_and_send(rx_cptrs.data(), active_ch, kBlockFrames);
         }
 
         local_monitor_bus_.process_block(rx_cptrs.data(), active_ch, mon_l.data(), mon_r.data(),
@@ -3141,14 +3346,9 @@ void AudioServerEngine::channel_test_loop() {
             float pk = 0.0f;
             const float* p = rx_planes[size_t(c)].data();
             for (uint32_t i = 0; i < kBlockFrames; ++i) pk = std::max(pk, std::fabs(p[i]));
-            MixerChannel mc;
-            {
-                std::lock_guard<std::mutex> slk(state_mu_);
-                mc = mixer_channels_[size_t(c)];
-            }
-            const float lin_g = mc.mute ? 0.0f : std::pow(10.0f, mc.gain_db / 20.0f);
-            const float pan_l = std::cos((mc.pan + 1.0f) * 0.25f * 3.14159265f);
-            const float pan_r = std::sin((mc.pan + 1.0f) * 0.25f * 3.14159265f);
+            const float lin_g = rt_mix_gain_lin_[size_t(c)].load(std::memory_order_relaxed);
+            const float pan_l = rt_mix_pan_l_[size_t(c)].load(std::memory_order_relaxed);
+            const float pan_r = rt_mix_pan_r_[size_t(c)].load(std::memory_order_relaxed);
             ch_pk_l[size_t(c)] = linear_to_dbfs(pk * lin_g * pan_l * 1.414f);
             ch_pk_r[size_t(c)] = linear_to_dbfs(pk * lin_g * pan_r * 1.414f);
         }
@@ -3204,12 +3404,13 @@ void AudioServerEngine::server_loop() {
                 if (pl.sender) pl.sender->service_control_try();
             }
         }
+        process_pending_control_sync();
 
-        if (monitor_server_ && monitor_server_->is_running()) {
-            monitor_server_->poll_control();
+        if (auto mon_srv = get_monitor_server(); mon_srv && mon_srv->is_running()) {
+            mon_srv->poll_control();
             if (now - last_mon_sync_us >= 500000) {
                 last_mon_sync_us = now;
-                const auto mclients = monitor_server_->clients();
+                const auto mclients = mon_srv->clients();
                 std::lock_guard<std::mutex> slk(state_mu_);
                 for (const auto& mc : mclients) {
                     if (!mc.connected) continue;
@@ -3265,6 +3466,7 @@ void AudioServerEngine::server_loop() {
             sample_telemetry(now);
         }
 
+        flush_dirty_state_if_due(now, false);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
@@ -3340,6 +3542,8 @@ void AudioServerEngine::sample_telemetry(uint64_t now_us) {
         }
     }
 
+    std::array<float, kMaxServerChannels> rx_meter_dbfs{};
+    rx_meter_dbfs.fill(-120.0f);
     {
         std::lock_guard<std::mutex> nlk(net_mu_);
         for (const auto& pl : peer_links_) {
@@ -3359,6 +3563,12 @@ void AudioServerEngine::sample_telemetry(uint64_t now_us) {
             midi_rx += aoip_rx_->midi_stats().events_unique;
             cs_tx += aoip_rx_->control_sync_tx_count();
             cs_rx += aoip_rx_->control_sync_rx_count();
+            if (!paused) {
+                for (int c = 0; c < kMaxServerChannels; ++c) {
+                    const auto m = aoip_rx_->audio_matrix().meter(uint16_t(c));
+                    if (m.active) rx_meter_dbfs[size_t(c)] = m.level_dbfs;
+                }
+            }
             if (!have_live_stream && !paused && aoip_rx_->audio_packets_rx() > 0) {
                 const double el = aoip_rx_->effective_latency_ms();
                 if (el > 0.05) eff_lat_ms = el;
@@ -3405,11 +3615,11 @@ void AudioServerEngine::sample_telemetry(uint64_t now_us) {
 
     std::vector<MonitorClientSnapshot> mon_clients;
     uint64_t mon_paced = 0, mon_flow_tx = 0, mon_dup_tx = 0;
-    if (monitor_server_) {
-        mon_paced = monitor_server_->paced_chunks();
-        mon_flow_tx = monitor_server_->flow_packets_tx();
-        mon_dup_tx = monitor_server_->dup_packets_tx();
-        for (const auto& c : monitor_server_->clients()) {
+    if (auto mon_srv = get_monitor_server()) {
+        mon_paced = mon_srv->paced_chunks();
+        mon_flow_tx = mon_srv->flow_packets_tx();
+        mon_dup_tx = mon_srv->dup_packets_tx();
+        for (const auto& c : mon_srv->clients()) {
             MonitorClientSnapshot snap;
             snap.slot = c.slot;
             snap.client_id = c.client_id;
@@ -3570,14 +3780,7 @@ void AudioServerEngine::sample_telemetry(uint64_t now_us) {
 
     if (!test_active_.load(std::memory_order_acquire) || paused) {
         for (int c = 0; c < kMaxServerChannels; ++c) {
-            float lvl = -120.0f;
-            if (!paused) {
-                std::lock_guard<std::mutex> nlk(net_mu_);
-                if (aoip_rx_) {
-                    const auto m = aoip_rx_->audio_matrix().meter(uint16_t(c));
-                    if (m.active) lvl = m.level_dbfs;
-                }
-            }
+            const float lvl = paused ? -120.0f : rx_meter_dbfs[size_t(c)];
             tel_.ch_peak_l[size_t(c)] =
                 lvl > tel_.ch_peak_l[size_t(c)] ? lvl : std::max(-120.0f, tel_.ch_peak_l[size_t(c)] - 6.0f);
             tel_.ch_peak_r[size_t(c)] = tel_.ch_peak_l[size_t(c)];
@@ -3645,7 +3848,94 @@ void AudioServerEngine::reset_telemetry_counters() {
     tel_.hist_dropout.fill(0);
 }
 
+uint16_t AudioServerEngine::bound_aoip_rx_port() const {
+    std::lock_guard<std::mutex> nlk(net_mu_);
+    return aoip_rx_ ? aoip_rx_->local_port() : 0;
+}
+
+uint16_t AudioServerEngine::bound_monitor_port() const {
+    if (auto mon = get_monitor_server()) return mon->bound_port();
+    return 0;
+}
+
+size_t AudioServerEngine::active_peer_link_count() const {
+    std::lock_guard<std::mutex> nlk(net_mu_);
+    size_t n = 0;
+    for (const auto& pl : peer_links_) {
+        if (pl.sender && pl.active) ++n;
+    }
+    return n;
+}
+
+void AudioServerEngine::push_network_audio_to_peers(const float* const* planes, uint32_t channels,
+                                                    uint32_t frames) {
+    if (!planes || channels == 0 || frames == 0) return;
+    if (streaming_paused_.load(std::memory_order_acquire)) return;
+    if (auto mon_srv = get_monitor_server(); mon_srv && mon_srv->is_running()) {
+        mon_srv->process_and_send(planes, int(channels), frames);
+    }
+    std::lock_guard<std::mutex> nlk(net_mu_);
+    for (auto& pl : peer_links_) {
+        if (!pl.sender || !pl.active) continue;
+        for (uint32_t ch = 0; ch < channels; ++ch) {
+            if (planes[ch]) {
+                pl.sender->push_audio_channel(uint16_t(ch), planes[ch], frames,
+                                              cl::AudioFormat2::kFloat32);
+            }
+        }
+    }
+}
+
+void AudioServerEngine::push_network_midi_to_peers(uint8_t status, uint8_t d1, uint8_t d2, uint8_t port) {
+    if (streaming_paused_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> nlk(net_mu_);
+    for (auto& pl : peer_links_) {
+        if (pl.sender && pl.active) {
+            pl.sender->push_midi(status, d1, d2, port, pl.sender->master_us_now());
+        }
+    }
+}
+
+void AudioServerEngine::sync_rt_mixer_atomics_locked(int ch) {
+    if (ch < 0 || ch >= kMaxServerChannels) return;
+    const auto& mc = mixer_channels_[size_t(ch)];
+    const float lin_g = mc.mute ? 0.0f : std::pow(10.0f, mc.gain_db / 20.0f);
+    const float pan_l = std::cos((mc.pan + 1.0f) * 0.25f * 3.14159265f);
+    const float pan_r = std::sin((mc.pan + 1.0f) * 0.25f * 3.14159265f);
+    rt_mix_gain_lin_[size_t(ch)].store(lin_g, std::memory_order_relaxed);
+    rt_mix_pan_l_[size_t(ch)].store(pan_l, std::memory_order_relaxed);
+    rt_mix_pan_r_[size_t(ch)].store(pan_r, std::memory_order_relaxed);
+}
+
+void AudioServerEngine::sync_all_rt_atomics_locked() {
+    rt_stream_channels_.store(std::clamp(settings_.stream_channels, 2, 64), std::memory_order_relaxed);
+    rt_stream_type_.store(int(settings_.stream_type), std::memory_order_relaxed);
+    for (int ch = 0; ch < kMaxServerChannels; ++ch) {
+        sync_rt_mixer_atomics_locked(ch);
+    }
+}
+
+void AudioServerEngine::mark_state_dirty() {
+    state_dirty_us_.store(cl::now_us(), std::memory_order_relaxed);
+    state_dirty_.store(true, std::memory_order_release);
+}
+
+void AudioServerEngine::flush_dirty_state_if_due(uint64_t now_us, bool force) {
+    if (!state_dirty_.load(std::memory_order_acquire)) return;
+    constexpr uint64_t kDebounceUs = 400000;  // 400 ms after last UI mutation
+    const uint64_t since = state_dirty_us_.load(std::memory_order_relaxed);
+    if (!force && now_us >= since && (now_us - since) < kDebounceUs) return;
+    if (state_dirty_.exchange(false, std::memory_order_acq_rel)) {
+        export_state_to(state_path_);
+    }
+}
+
+void AudioServerEngine::flush_pending_state() {
+    flush_dirty_state_if_due(cl::now_us(), true);
+}
+
 bool AudioServerEngine::save_state() {
+    state_dirty_.store(false, std::memory_order_release);
     return export_state_to(state_path_);
 }
 
@@ -3713,8 +4003,10 @@ bool AudioServerEngine::import_state_from(const std::filesystem::path& path) {
         routes_ = ps.routes;
         sync_received_device_badges_locked();
         sync_local_channel_routes_to_matrix_locked();
+        sync_all_rt_atomics_locked();
     }
     apply_settings(ps.settings, true);
+    save_state();
     return true;
 }
 

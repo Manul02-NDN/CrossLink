@@ -12,6 +12,7 @@
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <thread>
 #endif
 
 #if defined(CL_SERVER_HAVE_ALSA)
@@ -32,13 +33,10 @@ std::string win_wide_to_utf8(const wchar_t* ws) {
 }
 
 void enumerate_wasapi_direction(EDataFlow flow, std::map<std::string, OsAudioDevice>& by_name) {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool need_uninit = SUCCEEDED(hr);
     IMMDeviceEnumerator* en = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) ||
         !en) {
-        if (need_uninit) CoUninitialize();
         return;
     }
 
@@ -103,6 +101,8 @@ void enumerate_wasapi_direction(EDataFlow flow, std::map<std::string, OsAudioDev
                 entry.input_channels = ch;
                 entry.is_default_in = (uid == default_id);
             } else {
+                // Prefer Render endpoint UID when both Capture & Render share a friendly name.
+                if (!uid.empty()) entry.uid = uid;
                 entry.output_channels = ch;
                 entry.is_default_out = (uid == default_id);
             }
@@ -110,7 +110,6 @@ void enumerate_wasapi_direction(EDataFlow flow, std::map<std::string, OsAudioDev
         col->Release();
     }
     en->Release();
-    if (need_uninit) CoUninitialize();
 }
 }  // namespace
 #endif
@@ -147,8 +146,16 @@ std::vector<OsAudioDevice> enumerate_os_audio_devices() {
     }
 #elif defined(_WIN32)
     std::map<std::string, OsAudioDevice> by_name;
-    enumerate_wasapi_direction(eCapture, by_name);
-    enumerate_wasapi_direction(eRender, by_name);
+    // Run WASAPI MTA COM enumeration on a dedicated helper thread so we never pollute
+    // the main UI thread's COM STA apartment before SDL_Init() / OleInitialize().
+    std::thread wasapi_thr([&]() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool need_uninit = SUCCEEDED(hr);
+        enumerate_wasapi_direction(eCapture, by_name);
+        enumerate_wasapi_direction(eRender, by_name);
+        if (need_uninit) CoUninitialize();
+    });
+    wasapi_thr.join();
     for (auto& [k, v] : by_name) {
         result.push_back(std::move(v));
     }
@@ -258,8 +265,8 @@ std::vector<OsNetAdapter> enumerate_os_network_adapters(bool include_disconnecte
 
 std::string detect_primary_ipv4() {
     const auto nics = enumerate_os_network_adapters(false);
-    // Prefer wired Ethernet, then USB Ethernet, then Wi-Fi.
-    for (const char* pref : {"Ethernet", "USB-Eth", "Wi-Fi"}) {
+    // Prefer wired Ethernet, then USB Ethernet (USB-LAN), then Wi-Fi.
+    for (const char* pref : {"Ethernet", "USB-LAN", "Wi-Fi"}) {
         for (const auto& n : nics) {
             if (n.is_up && !n.ipv4.empty() && n.type_tag == pref) {
                 return n.ipv4;

@@ -20,6 +20,15 @@ ImFont* try_load_first(ImGuiIO& io, const std::vector<std::string>& candidates, 
         std::error_code ec;
         if (std::filesystem::exists(p, ec)) {
             if (ImFont* f = io.Fonts->AddFontFromFileTTF(p.c_str(), base_size, &cfg)) {
+#if defined(_WIN32)
+                // Merge Segoe UI Symbol so studio glyphs (↔, →, ←, ▾, ▸, ●, −) render cleanly on Windows.
+                const std::string sym_path = "C:/Windows/Fonts/seguisym.ttf";
+                if (std::filesystem::exists(sym_path, ec)) {
+                    ImFontConfig mcfg = cfg;
+                    mcfg.MergeMode = true;
+                    io.Fonts->AddFontFromFileTTF(sym_path.c_str(), base_size, &mcfg);
+                }
+#endif
                 return f;
             }
         }

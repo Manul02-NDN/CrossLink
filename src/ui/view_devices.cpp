@@ -37,8 +37,13 @@ void draw_device_row(AudioServerEngine& engine, const std::vector<HostNode>& all
                      const StudioPalette& pal, const StudioFonts& fonts, float s, float avail_w) {
     ImGui::PushID(dev.id.c_str());
     const float row_h = 54.0f * s;
-    const auto channels = engine.resolve_device_channels(host.id, dev.id);
-    const int ch_count = std::max(1, int(channels.size()));
+    // Only lock engine & resolve detailed per-channel labels when expanded or combined.
+    std::vector<DeviceChannelInfo> channels;
+    int ch_count = std::max(1, dev.channels);
+    if (dev.expanded || dev.category == DeviceCategory::kCombined) {
+        channels = engine.resolve_device_channels(host.id, dev.id);
+        ch_count = std::max(1, int(channels.size()));
+    }
 
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();

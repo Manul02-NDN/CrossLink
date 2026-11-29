@@ -35,6 +35,23 @@ struct PortRef {
     ImVec2 screen_pos{};
 };
 
+struct CachedWireDraw {
+    std::string route_id;
+    std::vector<ImVec2> poly;
+    ImVec2 mid_pt{};
+    ImVec2 p1{}, p2{};
+    float rim_tip_x = 0.0f;
+    float start_rim_x = 0.0f;
+    float dir1 = 1.0f;
+    float dir2 = 1.0f;
+};
+
+struct WireRouteCache {
+    uint64_t signature = 0;
+    bool valid = false;
+    std::vector<CachedWireDraw> wires;
+};
+
 struct RoutingCanvasState {
     bool dragging_node = false;
     bool drag_moved = false;
@@ -66,6 +83,9 @@ struct RoutingCanvasState {
     int mx_ch_bank = 0;  // 0..3 for 64ch paging in inside-block matrix
     int mx_hover_r = -1;
     int mx_hover_c = -1;
+
+    // Cached routed wire polylines (invalidated only on layout/route/zoom/pan changes)
+    WireRouteCache wire_cache;
 };
 
 RoutingCanvasState& rstate() {
@@ -95,13 +115,12 @@ struct OrthoSeg {
     float len = 0;
 };
 
-std::vector<OrthoSeg> pts_to_segs(const std::vector<ImVec2>& pts) {
-    std::vector<OrthoSeg> out;
-    if (pts.size() < 2) return out;
-    out.reserve(pts.size() - 1);
-    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+size_t pts_to_segs_buf(const ImVec2* pts, size_t n_pts, OrthoSeg* out_segs) {
+    if (n_pts < 2) return 0;
+    const size_t n_segs = n_pts - 1;
+    for (size_t i = 0; i < n_segs; ++i) {
         const ImVec2 a = pts[i], b = pts[i + 1];
-        OrthoSeg seg;
+        OrthoSeg& seg = out_segs[i];
         seg.horiz = std::fabs(a.y - b.y) <= std::fabs(a.x - b.x);
         seg.x = seg.horiz ? 0.0f : a.x;
         seg.y = seg.horiz ? a.y : 0.0f;
@@ -110,12 +129,11 @@ std::vector<OrthoSeg> pts_to_segs(const std::vector<ImVec2>& pts) {
         seg.y_min = std::min(a.y, b.y);
         seg.y_max = std::max(a.y, b.y);
         seg.len = std::hypot(b.x - a.x, b.y - a.y);
-        out.push_back(seg);
     }
-    return out;
+    return n_segs;
 }
 
-double eval_candidate_segs(const std::vector<OrthoSeg>& segs, const std::vector<OrthoSeg>& placed,
+double eval_candidate_segs(const OrthoSeg* segs, size_t n_segs, const std::vector<OrthoSeg>& placed,
                            const std::vector<NodeBox>& all_boxes, const std::string& ex_a,
                            const std::string& ex_b, float scale) {
     int crossings = 0, overlaps = 0, near_touch = 0, card_hits = 0;
@@ -124,7 +142,8 @@ double eval_candidate_segs(const std::vector<OrthoSeg>& segs, const std::vector<
     const float sep = 9.5f * scale;
     const float near_d = 7.0f * scale;
 
-    for (const auto& s : segs) {
+    for (size_t si = 0; si < n_segs; ++si) {
+        const auto& s = segs[si];
         total_len += s.len;
         for (const auto& b : all_boxes) {
             if (b.id == ex_a || b.id == ex_b) continue;
@@ -165,7 +184,21 @@ double eval_candidate_segs(const std::vector<OrthoSeg>& segs, const std::vector<
         }
     }
     return double(crossings) * 120000.0 + double(overlaps) * 90000.0 + double(near_touch) * 12000.0 +
-           double(card_hits) * 250000.0 + total_len + double(segs.size()) * 14.0;
+           double(card_hits) * 250000.0 + total_len + double(n_segs) * 14.0;
+}
+
+inline uint64_t fnv_mix_u64(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ull;
+    return h;
+}
+
+inline uint64_t fnv_mix_str(uint64_t h, const std::string& s) {
+    for (unsigned char c : s) {
+        h ^= uint64_t(c);
+        h *= 1099511628211ull;
+    }
+    return fnv_mix_u64(h, 0xFFull);
 }
 
 // Builds rounded polyline points (quadratic corner fillets matching roundedPolyPath in app.js)
@@ -320,9 +353,14 @@ void render_network_matrix(AudioServerEngine& engine, UiNavigationState& nav, co
         if (!blk_open) continue;
         for (const auto* d : devs) {
             const bool dev_open = st.mx_net_dev_open[d->id];
-            const auto chs = engine.resolve_device_channels(h.id, d->id);
+            std::vector<DeviceChannelInfo> chs;
+            int ch_n = std::max(1, d->channels);
+            if (dev_open || d->category == DeviceCategory::kCombined) {
+                chs = engine.resolve_device_channels(h.id, d->id);
+                ch_n = std::max(1, int(chs.size()));
+            }
             rows.push_back({RowEntry::kDevice, h.id, d->id, d->name,
-                            std::to_string(chs.size()) + " кан.", h.enabled && d->enabled, dev_open,
+                            std::to_string(ch_n) + " кан.", h.enabled && d->enabled, dev_open,
                             d->category});
             if (dev_open) {
                 const int lim = std::min(int(chs.size()), 16);
@@ -2072,107 +2110,184 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
     group_spread(true, 12.0f);
     group_spread(false, 10.0f);
 
-    // Precompute open horizontal highways
-    float global_top = c0.y + 40.0f * sz, global_bot = c0.y + 500.0f * sz;
-    if (!node_boxes.empty()) {
-        global_top = node_boxes[0].top;
-        global_bot = node_boxes[0].bottom;
-        for (const auto& b : node_boxes) {
-            global_top = std::min(global_top, b.top);
-            global_bot = std::max(global_bot, b.bottom);
-        }
-    }
-    std::vector<float> highway_ys = {
-        global_top - 16.0f * sz, global_top - 28.0f * sz, global_top - 40.0f * sz,
-        global_bot + 16.0f * sz, global_bot + 28.0f * sz, global_bot + 40.0f * sz, global_bot + 52.0f * sz};
-    auto sorted_boxes = node_boxes;
-    std::sort(sorted_boxes.begin(), sorted_boxes.end(),
-              [](const NodeBox& a, const NodeBox& b) { return a.top < b.top; });
-    for (size_t i = 0; i + 1 < sorted_boxes.size(); ++i) {
-        const float gap = sorted_boxes[i + 1].top - sorted_boxes[i].bottom;
-        if (gap >= 14.0f * sz) {
-            const float mid = (sorted_boxes[i].bottom + sorted_boxes[i + 1].top) * 0.5f;
-            highway_ys.push_back(mid);
-            if (gap >= 28.0f * sz) {
-                highway_ys.push_back(mid - 10.0f * sz);
-                highway_ys.push_back(mid + 10.0f * sz);
-            }
-        }
-    }
-
-    // Sort shorter wires first
+    // Sort shorter wires first (deterministic order before caching signature)
     std::sort(wire_items.begin(), wire_items.end(), [](const WireItem& a, const WireItem& b) {
         return (std::fabs(a.p1.x - a.p2.x) + std::fabs(a.p1.y - a.p2.y)) <
                (std::fabs(b.p1.x - b.p2.x) + std::fabs(b.p1.y - b.p2.y));
     });
 
-    std::vector<OrthoSeg> placed_segs;
-    std::string hit_route_id;
-    float best_hit_dist = 10.0f * sz;
+    // Build geometry signature so steady-state 60/120 FPS rendering reuses cached routed polylines
+    // with ZERO candidate routing and ZERO heap allocations per frame!
+    uint64_t geo_sig = 14695981039346656037ull;
+    geo_sig = fnv_mix_u64(geo_sig, uint64_t(filter_midi ? 1 : 0));
+    geo_sig = fnv_mix_u64(geo_sig, uint64_t(prefs.smooth_cables ? 1 : 0));
+    geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(sz * 1000.0f)));
+    geo_sig = fnv_mix_u64(geo_sig, uint64_t(node_boxes.size()));
+    geo_sig = fnv_mix_u64(geo_sig, uint64_t(wire_items.size()));
+    for (const auto& b : node_boxes) {
+        geo_sig = fnv_mix_str(geo_sig, b.id);
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(b.left * 4.0f)));
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(b.top * 4.0f)));
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(b.right * 4.0f)));
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(b.bottom * 4.0f)));
+    }
+    for (const auto& wi : wire_items) {
+        geo_sig = fnv_mix_str(geo_sig, wi.r->id);
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t((wi.r->is_block_link ? 1 : 0) |
+                                                (wi.r->bidirectional ? 2 : 0) |
+                                                (wi.src_left ? 4 : 0) | (wi.dst_left ? 8 : 0)));
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(wi.p1.x * 4.0f)));
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(wi.p1.y * 4.0f)));
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(wi.p2.x * 4.0f)));
+        geo_sig = fnv_mix_u64(geo_sig, uint64_t(std::lrint(wi.p2.y * 4.0f)));
+    }
+
     const float fillet_r = (prefs.smooth_cables ? 28.0f : 11.0f) * sz;
 
-    for (const auto& wi : wire_items) {
-        const PatchRoute& r = *wi.r;
-        const float dir1 = wi.src_left ? -1.0f : 1.0f;
-        const float dir2 = wi.dst_left ? 1.0f : -1.0f;
-        const float rim_tip_x = wi.p2.x - dir2 * wi.dst_r;
-        const float end_x = rim_tip_x - dir2 * 5.0f * sz;
-        const float start_rim_x = wi.p1.x + dir1 * wi.src_r;
-        const float begin_x = (r.is_block_link && r.bidirectional) ? (start_rim_x + dir1 * 5.0f * sz) : wi.p1.x;
+    if (!st.wire_cache.valid || st.wire_cache.signature != geo_sig) {
+        st.wire_cache.wires.clear();
+        st.wire_cache.wires.reserve(wire_items.size());
 
-        std::vector<std::vector<ImVec2>> candidates;
-        if (wi.src_left == wi.dst_left) {
-            const float base_gut = std::max(wi.sb->right, wi.db->right) + 18.0f * sz;
-            for (int k = 0; k < 10; ++k) {
-                const float xg = base_gut + float(k) * 12.0f * sz;
-                candidates.push_back({{begin_x, wi.p1.y}, {xg, wi.p1.y}, {xg, wi.p2.y}, {end_x, wi.p2.y}});
+        // Precompute open horizontal highways only on cache miss
+        float global_top = c0.y + 40.0f * sz, global_bot = c0.y + 500.0f * sz;
+        if (!node_boxes.empty()) {
+            global_top = node_boxes[0].top;
+            global_bot = node_boxes[0].bottom;
+            for (const auto& b : node_boxes) {
+                global_top = std::min(global_top, b.top);
+                global_bot = std::max(global_bot, b.bottom);
             }
-        } else {
-            const float corr_min = !wi.src_left ? wi.sb->right : wi.db->right;
-            const float corr_max = !wi.src_left ? wi.db->left : wi.sb->left;
-            if (std::fabs(wi.p2.y - wi.p1.y) < 3.0f * sz) {
-                candidates.push_back({{begin_x, wi.p1.y}, {end_x, wi.p2.y}});
-            }
-            if (corr_max - corr_min >= 18.0f * sz) {
-                const float mid = (corr_min + corr_max) * 0.5f;
-                std::vector<float> xmids = {mid};
-                for (float off = 8.0f * sz; off <= (corr_max - corr_min) * 0.5f - 8.0f * sz; off += 8.0f * sz) {
-                    xmids.push_back(mid - off);
-                    xmids.push_back(mid + off);
-                }
-                for (float xm : xmids) {
-                    candidates.push_back({{begin_x, wi.p1.y}, {xm, wi.p1.y}, {xm, wi.p2.y}, {end_x, wi.p2.y}});
-                }
-            }
-            const float stubs[6] = {14.0f, 24.0f, 34.0f, 44.0f, 54.0f, 66.0f};
-            for (float hy : highway_ys) {
-                for (float st_v : stubs) {
-                    const float sx = begin_x + dir1 * st_v * sz;
-                    const float ex = end_x - dir2 * st_v * sz;
-                    candidates.push_back({{begin_x, wi.p1.y}, {sx, wi.p1.y}, {sx, hy}, {ex, hy},
-                                          {ex, wi.p2.y}, {end_x, wi.p2.y}});
+        }
+        std::vector<float> highway_ys = {
+            global_top - 16.0f * sz, global_top - 28.0f * sz, global_top - 40.0f * sz,
+            global_bot + 16.0f * sz, global_bot + 28.0f * sz, global_bot + 40.0f * sz,
+            global_bot + 52.0f * sz};
+        auto sorted_boxes = node_boxes;
+        std::sort(sorted_boxes.begin(), sorted_boxes.end(),
+                  [](const NodeBox& a, const NodeBox& b) { return a.top < b.top; });
+        for (size_t i = 0; i + 1 < sorted_boxes.size(); ++i) {
+            const float gap = sorted_boxes[i + 1].top - sorted_boxes[i].bottom;
+            if (gap >= 14.0f * sz) {
+                const float mid = (sorted_boxes[i].bottom + sorted_boxes[i + 1].top) * 0.5f;
+                highway_ys.push_back(mid);
+                if (gap >= 28.0f * sz) {
+                    highway_ys.push_back(mid - 10.0f * sz);
+                    highway_ys.push_back(mid + 10.0f * sz);
                 }
             }
         }
 
-        std::vector<ImVec2> best_pts = candidates.empty()
-                                           ? std::vector<ImVec2>{{begin_x, wi.p1.y}, {end_x, wi.p2.y}}
-                                           : candidates[0];
-        double best_score = std::numeric_limits<double>::infinity();
-        std::vector<OrthoSeg> best_segs;
-        for (const auto& cand : candidates) {
-            auto segs = pts_to_segs(cand);
-            const double sc = eval_candidate_segs(segs, placed_segs, node_boxes, r.src_host_id,
-                                                  r.dst_host_id, sz);
-            if (sc < best_score) {
-                best_score = sc;
-                best_pts = cand;
-                best_segs = std::move(segs);
+        std::vector<OrthoSeg> placed_segs;
+        placed_segs.reserve(wire_items.size() * 5);
+        std::vector<ImVec2> best_pts_vec;
+        best_pts_vec.reserve(6);
+
+        for (const auto& wi : wire_items) {
+            const PatchRoute& r = *wi.r;
+            const float dir1 = wi.src_left ? -1.0f : 1.0f;
+            const float dir2 = wi.dst_left ? 1.0f : -1.0f;
+            const float rim_tip_x = wi.p2.x - dir2 * wi.dst_r;
+            const float end_x = rim_tip_x - dir2 * 5.0f * sz;
+            const float start_rim_x = wi.p1.x + dir1 * wi.src_r;
+            const float begin_x =
+                (r.is_block_link && r.bidirectional) ? (start_rim_x + dir1 * 5.0f * sz) : wi.p1.x;
+
+            // Stack-allocated candidate evaluator (zero heap allocations inside inner loop!)
+            ImVec2 best_pts[6] = {{begin_x, wi.p1.y}, {end_x, wi.p2.y}};
+            size_t best_n_pts = 2;
+            OrthoSeg best_segs[5]{};
+            size_t best_n_segs = 0;
+            double best_score = std::numeric_limits<double>::infinity();
+
+            auto consider = [&](const ImVec2* pts, size_t n_pts) {
+                OrthoSeg segs[5];
+                const size_t n_segs = pts_to_segs_buf(pts, n_pts, segs);
+                const double sc = eval_candidate_segs(segs, n_segs, placed_segs, node_boxes, r.src_host_id,
+                                                      r.dst_host_id, sz);
+                if (sc < best_score) {
+                    best_score = sc;
+                    best_n_pts = n_pts;
+                    for (size_t i = 0; i < n_pts; ++i) best_pts[i] = pts[i];
+                    best_n_segs = n_segs;
+                    for (size_t i = 0; i < n_segs; ++i) best_segs[i] = segs[i];
+                }
+            };
+
+            if (wi.src_left == wi.dst_left) {
+                const float base_gut = std::max(wi.sb->right, wi.db->right) + 18.0f * sz;
+                for (int k = 0; k < 10; ++k) {
+                    const float xg = base_gut + float(k) * 12.0f * sz;
+                    const ImVec2 c4[4] = {{begin_x, wi.p1.y}, {xg, wi.p1.y}, {xg, wi.p2.y}, {end_x, wi.p2.y}};
+                    consider(c4, 4);
+                }
+            } else {
+                const float corr_min = !wi.src_left ? wi.sb->right : wi.db->right;
+                const float corr_max = !wi.src_left ? wi.db->left : wi.sb->left;
+                if (std::fabs(wi.p2.y - wi.p1.y) < 3.0f * sz) {
+                    const ImVec2 c2[2] = {{begin_x, wi.p1.y}, {end_x, wi.p2.y}};
+                    consider(c2, 2);
+                }
+                if (corr_max - corr_min >= 18.0f * sz) {
+                    const float mid = (corr_min + corr_max) * 0.5f;
+                    auto eval_xm = [&](float xm) {
+                        const ImVec2 c4[4] = {{begin_x, wi.p1.y}, {xm, wi.p1.y}, {xm, wi.p2.y}, {end_x, wi.p2.y}};
+                        consider(c4, 4);
+                    };
+                    eval_xm(mid);
+                    for (float off = 8.0f * sz; off <= (corr_max - corr_min) * 0.5f - 8.0f * sz;
+                         off += 8.0f * sz) {
+                        eval_xm(mid - off);
+                        eval_xm(mid + off);
+                    }
+                }
+                const float stubs[6] = {14.0f, 24.0f, 34.0f, 44.0f, 54.0f, 66.0f};
+                for (float hy : highway_ys) {
+                    for (float st_v : stubs) {
+                        const float sx = begin_x + dir1 * st_v * sz;
+                        const float ex = end_x - dir2 * st_v * sz;
+                        const ImVec2 c6[6] = {{begin_x, wi.p1.y}, {sx, wi.p1.y}, {sx, hy},
+                                              {ex, hy},           {ex, wi.p2.y}, {end_x, wi.p2.y}};
+                        consider(c6, 6);
+                    }
+                }
+            }
+
+            for (size_t i = 0; i < best_n_segs; ++i) placed_segs.push_back(best_segs[i]);
+
+            best_pts_vec.assign(best_pts, best_pts + best_n_pts);
+            CachedWireDraw cwd;
+            cwd.route_id = r.id;
+            cwd.poly = build_rounded_polyline(best_pts_vec, fillet_r);
+            const size_t mid_i = best_n_pts / 2;
+            const ImVec2 la = best_pts[mid_i > 0 ? mid_i - 1 : 0];
+            const ImVec2 lb = best_pts[std::min(mid_i, best_n_pts - 1)];
+            cwd.mid_pt = ImVec2((la.x + lb.x) * 0.5f, (la.y + lb.y) * 0.5f);
+            cwd.p1 = wi.p1;
+            cwd.p2 = wi.p2;
+            cwd.rim_tip_x = rim_tip_x;
+            cwd.start_rim_x = start_rim_x;
+            cwd.dir1 = dir1;
+            cwd.dir2 = dir2;
+            st.wire_cache.wires.push_back(std::move(cwd));
+        }
+
+        st.wire_cache.signature = geo_sig;
+        st.wire_cache.valid = true;
+    }
+
+    std::string hit_route_id;
+    float best_hit_dist = 10.0f * sz;
+    for (const auto& cwd : st.wire_cache.wires) {
+        const PatchRoute* rp = nullptr;
+        for (const auto& r_cand : routes) {
+            if (r_cand.id == cwd.route_id) {
+                rp = &r_cand;
+                break;
             }
         }
-        placed_segs.insert(placed_segs.end(), best_segs.begin(), best_segs.end());
-
-        const auto poly = build_rounded_polyline(best_pts, fillet_r);
+        if (!rp) continue;
+        const PatchRoute& r = *rp;
+        const auto& poly = cwd.poly;
         const float dist = polyline_hit_dist(poly, mp);
         if (dist < best_hit_dist) {
             best_hit_dist = dist;
@@ -2198,16 +2313,13 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
                                  (sel || hov_w ? 3.2f : 2.2f) * sz);
             }
         }
-        draw_arrow_head(cdl, ImVec2(rim_tip_x, wi.p2.y), ImVec2(dir2, 0.0f), 8.0f * sz, 4.2f * sz, col);
+        draw_arrow_head(cdl, ImVec2(cwd.rim_tip_x, cwd.p2.y), ImVec2(cwd.dir2, 0.0f), 8.0f * sz, 4.2f * sz, col);
         if (r.is_block_link && r.bidirectional) {
-            draw_arrow_head(cdl, ImVec2(start_rim_x, wi.p1.y), ImVec2(-dir1, 0.0f), 8.0f * sz, 4.2f * sz, col);
+            draw_arrow_head(cdl, ImVec2(cwd.start_rim_x, cwd.p1.y), ImVec2(-cwd.dir1, 0.0f), 8.0f * sz,
+                            4.2f * sz, col);
         }
 
-        // Midpoint label & <-> bidirectional chip
-        const size_t mid_i = best_pts.size() / 2;
-        const ImVec2 la = best_pts[mid_i > 0 ? mid_i - 1 : 0];
-        const ImVec2 lb = best_pts[std::min(mid_i, best_pts.size() - 1)];
-        const ImVec2 mid_pt{(la.x + lb.x) * 0.5f, (la.y + lb.y) * 0.5f};
+        const ImVec2 mid_pt = cwd.mid_pt;
 
         if (r.is_block_link && r.bidirectional && in_focus) {
             cdl->AddRectFilled(ImVec2(mid_pt.x - 11.0f * sz, mid_pt.y - 9.0f * sz),

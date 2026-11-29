@@ -107,7 +107,7 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
             const auto cfg = engine.settings();
             const uint16_t def_p = protocol_default_port(cfg.transport);
             ip_rx_port = def_p > 0 ? int(def_p) : 5004;
-            ip_tx_port = ip_rx_port + 1;
+            ip_tx_port = ip_rx_port;
             ip_icon.clear();
             ImGui::OpenPopup("Підключити за IP і портом");
         }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CrossLinkController VERSION 3.1.0 LANGUAGES CXX)
+project(CrossLinkController VERSION 3.1.1 LANGUAGES CXX)
 
 if(APPLE)
     enable_language(OBJCXX)
@@ -14,6 +14,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(CROSSLINK_CONTROLLER_BUILD_TESTS "Build CrossLink Controller automated test suite" ON)
+option(CROSSLINK_BUILD_DRIVERS "Build 64ch OS virtual DAW audio drivers (Windows ASIO / macOS CoreAudio HAL / Linux JACK)" ON)
 
 include(FetchContent)
 find_package(Threads REQUIRED)
@@ -164,13 +165,87 @@ if(APPLE)
     )
 endif()
 
-# ---- 7. Automated Tests ----
+# ---- 7. 64-Channel OS Virtual DAW Audio Drivers (CrossLinkAudioBus_v1 SHM) ----
+# Self-contained (zero crosslink_core dependency) so DAWs / coreaudiod load them cleanly.
+if(CROSSLINK_BUILD_DRIVERS)
+    if(APPLE)
+        add_library(CrossLinkAudio MODULE
+            drivers/macos/hal/CrossLinkAudioDriver.cpp
+            "${CROSSLINK_CORE_ROOT}/src/crosslink/audio/shm_audio_bridge.cpp"
+        )
+        set_target_properties(CrossLinkAudio PROPERTIES
+            BUNDLE TRUE
+            BUNDLE_EXTENSION driver
+            OUTPUT_NAME CrossLinkAudio
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/drivers/macos/hal/Info.plist.in"
+            OSX_ARCHITECTURES "arm64;x86_64"
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
+        )
+        target_include_directories(CrossLinkAudio PRIVATE
+            "${CROSSLINK_CORE_ROOT}/src/crosslink"
+            "${CROSSLINK_CORE_ROOT}/src"
+        )
+        target_compile_options(CrossLinkAudio PRIVATE -Wall -Wextra -O2)
+        target_link_libraries(CrossLinkAudio PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
+    elseif(WIN32)
+        add_library(CrossLinkASIO SHARED
+            drivers/windows/asio/crosslink_asio.cpp
+            drivers/windows/asio/crosslink_asio.def
+            "${CROSSLINK_CORE_ROOT}/src/crosslink/audio/shm_audio_bridge.cpp"
+        )
+        target_include_directories(CrossLinkASIO PRIVATE
+            "${CROSSLINK_CORE_ROOT}/src/crosslink"
+            "${CROSSLINK_CORE_ROOT}/src"
+        )
+        target_link_libraries(CrossLinkASIO PRIVATE winmm advapi32 ole32 user32)
+        set_target_properties(CrossLinkASIO PROPERTIES
+            OUTPUT_NAME CrossLinkASIO
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+        )
+        if(MSVC)
+            target_compile_options(CrossLinkASIO PRIVATE /W4 /utf-8 /permissive-)
+            target_compile_definitions(CrossLinkASIO PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+        endif()
+    else()
+        add_executable(crosslink-audio-bridge
+            drivers/linux/jack_pw/crosslink_audio_bridge.cpp
+            "${CROSSLINK_CORE_ROOT}/src/crosslink/audio/shm_audio_bridge.cpp"
+        )
+        target_include_directories(crosslink-audio-bridge PRIVATE
+            "${CROSSLINK_CORE_ROOT}/src/crosslink"
+            "${CROSSLINK_CORE_ROOT}/src"
+        )
+        target_link_libraries(crosslink-audio-bridge PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+        find_library(_CL_RT_LIB rt)
+        if(_CL_RT_LIB)
+            target_link_libraries(crosslink-audio-bridge PRIVATE ${_CL_RT_LIB})
+        endif()
+        target_compile_options(crosslink-audio-bridge PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
+# ---- 8. Automated Tests ----
 if(CROSSLINK_CONTROLLER_BUILD_TESTS)
     enable_testing()
     add_executable(crosslink_controller_tests
         tests/test_crosslink_server.cpp
     )
     target_link_libraries(crosslink_controller_tests PRIVATE crosslink_controller_engine)
+    if(CROSSLINK_BUILD_DRIVERS)
+        if(APPLE AND TARGET CrossLinkAudio)
+            add_dependencies(crosslink_controller_tests CrossLinkAudio)
+            target_compile_definitions(crosslink_controller_tests PRIVATE
+                CROSSLINK_HAL_DRIVER_BIN="$<TARGET_FILE:CrossLinkAudio>"
+            )
+            target_link_libraries(crosslink_controller_tests PRIVATE "-framework CoreAudio" "-framework CoreFoundation")
+        elseif(WIN32 AND TARGET CrossLinkASIO)
+            add_dependencies(crosslink_controller_tests CrossLinkASIO)
+            target_compile_definitions(crosslink_controller_tests PRIVATE
+                CROSSLINK_ASIO_DLL_PATH="$<TARGET_FILE:CrossLinkASIO>"
+            )
+        endif()
+    endif()
     if(MSVC)
         target_compile_options(crosslink_controller_tests PRIVATE /W4 /utf-8 /permissive-)
     else()

@@ -45,7 +45,9 @@ SDL_Renderer* create_native_gpu_renderer(SDL_Window* win, std::string& out_drive
 bool save_renderer_bmp(SDL_Renderer* renderer, const std::filesystem::path& out_path) {
     SDL_Surface* surf = SDL_RenderReadPixels(renderer, nullptr);
     if (!surf) return false;
-    const bool ok = SDL_SaveBMP(surf, out_path.string().c_str());
+    const auto u8 = out_path.u8string();
+    const std::string utf8_path(u8.begin(), u8.end());
+    const bool ok = SDL_SaveBMP(surf, utf8_path.c_str());
     SDL_DestroySurface(surf);
     return ok;
 }
@@ -173,6 +175,19 @@ int main(int argc, char** argv) {
                 ev.window.windowID == SDL_GetWindowID(window)) {
                 done = true;
             }
+        }
+
+        if (!capture_mode && (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0) {
+            SDL_Event wait_ev;
+            if (SDL_WaitEventTimeout(&wait_ev, 50)) {
+                ImGui_ImplSDL3_ProcessEvent(&wait_ev);
+                if (wait_ev.type == SDL_EVENT_QUIT) done = true;
+                if (wait_ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                    wait_ev.window.windowID == SDL_GetWindowID(window)) {
+                    done = true;
+                }
+            }
+            continue;
         }
 
         if (capture_mode) {

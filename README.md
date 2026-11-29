@@ -21,6 +21,19 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
+## Віртуальні 64-канальні DAW-драйвери (`CrossLinkAudioBus_v1`)
+
+Збірка автоматично компілює нативний 64-канальний віртуальний аудіодрайвер, який зв'язує будь-яку DAW (Ableton Live, Reaper, Cubase, Logic Pro, Pro Tools, FL Studio, Studio One) із `CrossLink Controller` через lock-free shared-memory шину `CrossLinkAudioBus_v1`:
+
+* **Windows (`CrossLinkASIO.dll` → `CrossLink Virtual ASIO`, 64 In / 64 Out):**
+  * Інсталятор `CrossLink-Controller-*-Windows-x64-Setup.exe` реєструє драйвер автоматично.
+  * Для портативної збірки або ручної реєстрації запустіть від адміністратора `scripts\install_windows_asio.bat` (або `regsvr32 /s build\CrossLinkASIO.dll`).
+* **macOS (`CrossLinkAudio.driver` → `CrossLink Virtual 64ch`, Universal arm64 + x86_64):**
+  * Інсталятор `CrossLink-Controller-*-macOS-arm64.pkg` встановлює застосунок і драйвер автоматично.
+  * З локальної збірки запустіть `./scripts/install_macos_driver.command` (копіює у `/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver` і перезапускає `coreaudiod`).
+* **Linux (`crosslink-audio-bridge` → `CrossLink-64ch`, JACK / PipeWire):**
+  * Запустіть `pw-jack ./build/crosslink-audio-bridge` (з `--pulse` для системного sink).
+
 ## Запуск
 
 ```bash

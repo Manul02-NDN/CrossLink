@@ -192,9 +192,15 @@ public:
     // Telemetry & Counters
     TelemetrySnapshot telemetry() const;
     void reset_telemetry_counters();
+    uint16_t bound_aoip_rx_port() const;
+    uint16_t bound_monitor_port() const;
+    size_t active_peer_link_count() const;
+    void push_network_audio_to_peers(const float* const* planes, uint32_t channels, uint32_t frames);
+    void push_network_midi_to_peers(uint8_t status, uint8_t d1, uint8_t d2, uint8_t port = 0);
 
     // Persistence
     bool save_state();
+    void flush_pending_state();
     bool export_state_to(const std::filesystem::path& path);
     bool import_state_from(const std::filesystem::path& path);
 
@@ -216,20 +222,32 @@ private:
         std::string ip;
         uint16_t port = 5004;
         std::unique_ptr<cl::AudioSender> sender;
+        bool audio_routed = false;
         bool active = false;
+        uint64_t last_seen_us = 0;
     };
 
     void init_default_topology_locked();
     void init_default_scenes_locked();
     void sync_received_device_badges_locked();
     void sync_local_channel_routes_to_matrix_locked();
+    bool has_outgoing_route_to_locked(const std::string& dst_host_id) const;
+    std::string monitor_device_id_for_matrix_locked(bool& out_is_asio) const;
     void rebuild_matrix_slots_locked();
     void rebuild_peer_links_locked();
-    void restart_aoip_receiver_locked();
-    void restart_monitor_server_locked();
+    void stop_aoip_receiver_unlocked();
+    void start_aoip_receiver_with_config(const ProtocolSettings& cfg);
+    std::shared_ptr<cl::PersonalMonitorServer> get_monitor_server() const;
+    std::shared_ptr<cl::PersonalMonitorServer> swap_monitor_server_locked();
+    void restart_discovery_responder(const ProtocolSettings& cfg);
     void restart_grid_node_locked();
     void broadcast_control_sync_locked();
     void handle_incoming_control_sync(const cl::ControlSyncPayload& cs);
+    void process_pending_control_sync();
+    void mark_state_dirty();
+    void flush_dirty_state_if_due(uint64_t now_us, bool force = false);
+    void sync_rt_mixer_atomics_locked(int ch);
+    void sync_all_rt_atomics_locked();
 
     const DeviceItem* find_device_locked(const std::string& dev_id,
                                          const HostNode** out_host = nullptr) const;
@@ -276,14 +294,30 @@ private:
     cl::MultiDeviceAudioMatrix matrix_;
     cl::ChannelPatchbay patchbay_{48000};
     cl::PersonalMonitorBus local_monitor_bus_{48000};
-    std::unique_ptr<cl::PersonalMonitorServer> monitor_server_;
+    mutable std::mutex mon_mu_;
+    std::shared_ptr<cl::PersonalMonitorServer> monitor_server_;
+    mutable std::mutex disc_mu_;
     std::unique_ptr<cl::AudioDiscoveryResponder> discovery_responder_;
 
-    std::mutex net_mu_;
+    mutable std::mutex net_mu_;
     std::unique_ptr<cl::AudioReceiver> aoip_rx_;
     std::thread aoip_rx_thread_;
     std::atomic<bool> aoip_rx_stop_{false};
     std::vector<PeerLink> peer_links_;
+
+    // Async mailbox for incoming ControlSync (avoids re-entrant net_mu_ deadlock & RT stalls)
+    std::mutex cs_pending_mu_;
+    bool cs_pending_ = false;
+    cl::ControlSyncPayload cs_pending_payload_{};
+
+    // Debounced disk persistence & zero-contention RT audio shadow atomics
+    std::atomic<bool> state_dirty_{false};
+    std::atomic<uint64_t> state_dirty_us_{0};
+    std::atomic<int> rt_stream_channels_{16};
+    std::atomic<int> rt_stream_type_{int(StreamTypeMode::kBoth)};
+    std::array<std::atomic<float>, kMaxServerChannels> rt_mix_gain_lin_{};
+    std::array<std::atomic<float>, kMaxServerChannels> rt_mix_pan_l_{};
+    std::array<std::atomic<float>, kMaxServerChannels> rt_mix_pan_r_{};
 
     // Optional CrossLink Grid L2 subsystem
     std::mutex grid_mu_;

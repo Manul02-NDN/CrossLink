@@ -38,9 +38,10 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
-      - name: Bundle CrossLink Controller.app, DMG & ZIP
+      - name: Bundle CrossLink Controller.app, CoreAudio HAL Driver, PKG, DMG & ZIP
         run: |
           APP="dist/dmg-stage/CrossLink Controller.app"
+          HAL="build/CrossLinkAudio.driver"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
           cp build/CrossLinkController "$APP/Contents/MacOS/CrossLinkController"
           SDL_LIB="$(brew --prefix sdl3)/lib/libSDL3.0.dylib"
@@ -62,17 +63,50 @@ jobs:
             <key>CFBundleShortVersionString</key><string>${V}</string>
             <key>CFBundleVersion</key><string>${V}</string>
             <key>NSMicrophoneUsageDescription</key><string>CrossLink Controller requires audio access for AoIP routing and monitoring.</string>
+            <key>NSLocalNetworkUsageDescription</key><string>CrossLink Controller communicates with CrossLink nodes (Windows, macOS, Linux, and mobile IEM clients) on your local network via UDP AoIP and discovery.</string>
+            <key>NSBonjourServices</key>
+            <array>
+              <string>_crosslink._udp</string>
+            </array>
             <key>NSHighResolutionCapable</key><true/>
           </dict></plist>
           PLIST
           codesign --force --deep --sign - "$APP"
+          codesign --force --deep --sign - "$HAL"
+
+          # Stage CoreAudio HAL 64ch virtual driver + 1-click installer inside DMG & ZIP
+          cp -R "$HAL" "dist/dmg-stage/CrossLinkAudio.driver"
+          cp scripts/install_macos_driver.command "dist/dmg-stage/Install CrossLink Audio Driver.command"
+          chmod +x "dist/dmg-stage/Install CrossLink Audio Driver.command"
+
+          # Build all-in-one macOS .pkg installer (installs App + /Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver + restarts coreaudiod)
+          mkdir -p dist/pkg-root/Applications dist/pkg-root/Library/Audio/Plug-Ins/HAL dist/pkg-scripts
+          cp -R "$APP" dist/pkg-root/Applications/
+          cp -R "$HAL" dist/pkg-root/Library/Audio/Plug-Ins/HAL/
+          cat > dist/pkg-scripts/postinstall <<'POSTINST'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          chmod -R a+rX "/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver" || true
+          chown -R root:wheel "/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver" || true
+          launchctl kickstart -kp system/com.apple.audio.coreaudiod 2>/dev/null || killall -9 coreaudiod 2>/dev/null || true
+          exit 0
+          POSTINST
+          chmod +x dist/pkg-scripts/postinstall
+          pkgbuild --root dist/pkg-root \
+            --scripts dist/pkg-scripts \
+            --identifier com.crosslink.controller.pkg \
+            --version "${V}" \
+            --install-location / \
+            "dist/CrossLink-Controller-v${V}-macOS-arm64.pkg"
+
+          ditto -c -k --sequesterRsrc dist/dmg-stage "dist/CrossLink-Controller-v${V}-macOS-arm64.zip"
           ln -s /Applications dist/dmg-stage/Applications
           hdiutil create -volname "CrossLink Controller v${V}" -srcfolder dist/dmg-stage -ov -format UDZO "dist/CrossLink-Controller-v${V}-macOS-arm64.dmg"
-          (cd dist/dmg-stage && ditto -c -k --sequesterRsrc "CrossLink Controller.app" "../CrossLink-Controller-v${V}-macOS-arm64.zip")
       - uses: actions/upload-artifact@v4
         with:
           name: crosslink-macos
           path: |
+            dist/CrossLink-Controller-v${{ needs.version.outputs.v }}-macOS-arm64.pkg
             dist/CrossLink-Controller-v${{ needs.version.outputs.v }}-macOS-arm64.dmg
             dist/CrossLink-Controller-v${{ needs.version.outputs.v }}-macOS-arm64.zip
           if-no-files-found: error
@@ -93,18 +127,22 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure
-      - name: Package Windows ZIP & Inno Setup Installer (.exe)
+      - name: Package Windows ZIP & Inno Setup Installer (.exe) with 64ch ASIO Driver
         shell: pwsh
         run: |
           $stage = "dist\CrossLink-Controller-v$env:V-Windows-x64"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "build\CrossLinkController.exe" "$stage\"
-          Get-ChildItem "build" -Filter "*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage
+          Copy-Item "build\CrossLinkASIO.dll" "$stage\"
+          Get-ChildItem "build" -Filter "*.dll" -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "CrossLinkASIO.dll" } | Copy-Item -Destination $stage
+          Copy-Item "scripts\install_windows_asio.bat" "$stage\"
+          Copy-Item "scripts\uninstall_windows_asio.bat" "$stage\"
           Copy-Item "README.md" "$stage\"
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\CrossLink-Controller-v$env:V-Windows-x64.zip" -Force
 
           $iss = @"
           [Setup]
+          AppId={{4E9B6C1A-3D2F-4F8B-A1E5-9C7D2B3A4E5F}
           AppName=CrossLink Controller
           AppVersion=$env:V
           DefaultDirName={autopf}\CrossLink Controller
@@ -115,13 +153,31 @@ jobs:
           SolidCompression=yes
           ArchitecturesAllowed=x64compatible
           ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequired=admin
+          CloseApplications=yes
+
+          [Components]
+          Name: "core"; Description: "CrossLink Controller (GUI + AoIP Engine)"; Types: full compact custom; Flags: fixed
+          Name: "asio_driver"; Description: "CrossLink Virtual ASIO Driver (64 In / 64 Out for DAWs)"; Types: full compact custom
 
           [Files]
-          Source: "$stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+          Source: "$stage\CrossLinkController.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: core
+          Source: "$stage\*.dll"; Excludes: "CrossLinkASIO.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist; Components: core
+          Source: "$stage\README.md"; DestDir: "{app}"; Flags: ignoreversion; Components: core
+          Source: "$stage\install_windows_asio.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: asio_driver
+          Source: "$stage\uninstall_windows_asio.bat"; DestDir: "{app}"; Flags: ignoreversion; Components: asio_driver
+          Source: "$stage\CrossLinkASIO.dll"; DestDir: "{app}"; Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete; Components: asio_driver
 
           [Icons]
           Name: "{group}\CrossLink Controller"; Filename: "{app}\CrossLinkController.exe"
           Name: "{autodesktop}\CrossLink Controller"; Filename: "{app}\CrossLinkController.exe"
+
+          [Run]
+          Filename: "netsh.exe"; Parameters: "advfirewall firewall add rule name=""CrossLink Controller UDP"" dir=in action=allow protocol=UDP localport=5004-5005,5020-5021"; Flags: runhidden waituntilterminated
+
+          [UninstallRun]
+          Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\CrossLinkASIO.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregCrossLinkASIO"
+          Filename: "netsh.exe"; Parameters: "advfirewall firewall delete rule name=""CrossLink Controller UDP"""; Flags: runhidden waituntilterminated; RunOnceId: "DelCrossLinkFW"
           "@
           Set-Content -Path "installer.iss" -Value $iss
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
@@ -151,6 +207,7 @@ jobs:
           STAGE="dist/CrossLink-Controller-v${V}-Linux-x86_64"
           mkdir -p "$STAGE/bin"
           cp build/CrossLinkController "$STAGE/bin/"
+          cp build/crosslink-audio-bridge "$STAGE/bin/"
           cp README.md "$STAGE/"
           cat > "$STAGE/install.sh" <<'EOF'
           #!/usr/bin/env bash
@@ -159,7 +216,8 @@ jobs:
           PREFIX="${1:-$HOME/.local}"
           mkdir -p "$PREFIX/bin"
           cp "$HERE/bin/CrossLinkController" "$PREFIX/bin/"
-          echo "[OK] Installed CrossLinkController into $PREFIX/bin"
+          cp "$HERE/bin/crosslink-audio-bridge" "$PREFIX/bin/"
+          echo "[OK] Installed CrossLinkController and crosslink-audio-bridge into $PREFIX/bin"
           EOF
           chmod +x "$STAGE/install.sh"
           tar -czf "dist/CrossLink-Controller-v${V}-Linux-x86_64.tar.gz" -C dist "CrossLink-Controller-v${V}-Linux-x86_64"
@@ -187,8 +245,8 @@ jobs:
             Unified cross-platform **CrossLink Controller** (`CLAP v1` 64ch AoIP, MIDI 2.0, Personal Monitor Bus, Grid L2 256ch) — v${{ needs.version.outputs.v }}.
 
             ### Assets
-            - **macOS (Apple Silicon):** `CrossLink-Controller-v${{ needs.version.outputs.v }}-macOS-arm64.dmg` & `.zip`
-            - **Windows (x64):** `CrossLink-Controller-v${{ needs.version.outputs.v }}-Windows-x64-Setup.exe` (installer) & `.zip`
-            - **Linux (x86_64):** `CrossLink-Controller-v${{ needs.version.outputs.v }}-Linux-x86_64.tar.gz` (with `install.sh`)
+            - **macOS (Apple Silicon + Universal CoreAudio HAL 64ch Driver):** `CrossLink-Controller-v${{ needs.version.outputs.v }}-macOS-arm64.pkg` (recommended — installs App + `CrossLink Virtual 64ch` DAW driver), `.dmg`, & `.zip`
+            - **Windows (x64 + `CrossLink Virtual ASIO` 64ch Driver):** `CrossLink-Controller-v${{ needs.version.outputs.v }}-Windows-x64-Setup.exe` (registers ASIO driver & firewall automatically) & `.zip` (includes `install_windows_asio.bat`)
+            - **Linux (x86_64 + JACK/PipeWire 64ch Bridge):** `CrossLink-Controller-v${{ needs.version.outputs.v }}-Linux-x86_64.tar.gz` (with `install.sh`)
           fail_on_unmatched_files: true
           files: release-assets/*

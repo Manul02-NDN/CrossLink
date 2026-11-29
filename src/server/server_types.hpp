@@ -114,7 +114,7 @@ struct ProtocolSettings {
     std::string primary_nic_ip;              // "" = auto
     std::string secondary_nic_ip;            // "" = disabled (non-empty = Dual-NIC 1+1 Failover)
     uint16_t aoip_tx_port = 5004;
-    uint16_t aoip_rx_port = 5005;
+    uint16_t aoip_rx_port = 5004;
     uint16_t monitor_port = 5020;
     uint16_t discovery_port = 5021;
     int mtu = 1400;
@@ -190,7 +190,7 @@ struct HostNode {
     std::string os = "macOS";       // macOS / Windows / Linux / iOS / Android / NVA Hub
     std::string ip = "127.0.0.1";
     uint16_t rx_port = 5004;
-    uint16_t tx_port = 5005;
+    uint16_t tx_port = 5004;
     bool online = true;
     bool enabled = true;
     bool expanded = true;
