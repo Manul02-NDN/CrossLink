@@ -9,8 +9,12 @@
 //   (HKCU\Software\CrossLink\ASIO  SampleFormat = "int32").
 // Registration: regsvr32 /s CrossLinkASIO.dll  ->  HKLM\SOFTWARE\ASIO\CrossLink Virtual ASIO.
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <mmsystem.h>
 #include <objbase.h>
@@ -282,9 +286,20 @@ private:
 
         while (!stop_.load(std::memory_order_acquire)) {
             ++cycle;
-            const double due_s = double(cycle) * period_s;
+            double due_s = double(cycle) * period_s;
             QueryPerformanceCounter(&now);
             const double now_s = double(now.QuadPart - t0.QuadPart) / double(freq.QuadPart);
+            if (now_s - due_s > 4.0 * period_s) {
+                // The host stalled (plugin load, debugger, sleep): re-anchor like a hardware xrun
+                // instead of firing hundreds of back-to-back bufferSwitch() calls to "catch up".
+                // The sample clock still advances by the skipped buffers so it tracks wall time.
+                const uint64_t target = uint64_t(now_s / period_s);
+                if (target > cycle) {
+                    sample_pos_.fetch_add((target - cycle) * uint64_t(n), std::memory_order_relaxed);
+                    cycle = target;
+                    due_s = double(cycle) * period_s;
+                }
+            }
             if (due_s > now_s && timer) {
                 LARGE_INTEGER rel;
                 rel.QuadPart = -LONGLONG((due_s - now_s) * 1e7);  // 100 ns units, relative
