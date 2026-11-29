@@ -118,8 +118,14 @@ private:
         skip_ws();
         if (pos_ >= s_.size()) return false;
         const char c = s_[pos_];
-        if (c == '{') return parse_object(out);
-        if (c == '[') return parse_array(out);
+        if (c == '{' || c == '[') {
+            // Bound recursion so a corrupted / hostile state file cannot overflow the stack.
+            if (depth_ >= kMaxDepth) return false;
+            ++depth_;
+            const bool ok = (c == '{') ? parse_object(out) : parse_array(out);
+            --depth_;
+            return ok;
+        }
         if (c == '"') {
             std::string str;
             if (!parse_string(str)) return false;
@@ -147,6 +153,38 @@ private:
         return false;
     }
 
+    bool read_hex4(unsigned& v) {
+        if (pos_ + 4 > s_.size()) return false;
+        v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char h = s_[pos_++];
+            v <<= 4;
+            if (h >= '0' && h <= '9') v |= unsigned(h - '0');
+            else if (h >= 'a' && h <= 'f') v |= unsigned(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') v |= unsigned(h - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
+    static void append_utf8(std::string& out, unsigned cp) {
+        if (cp < 0x80) {
+            out.push_back(char(cp));
+        } else if (cp < 0x800) {
+            out.push_back(char(0xC0 | (cp >> 6)));
+            out.push_back(char(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(char(0xE0 | (cp >> 12)));
+            out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(char(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(char(0xF0 | (cp >> 18)));
+            out.push_back(char(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(char(0x80 | (cp & 0x3F)));
+        }
+    }
+
     bool parse_string(std::string& out) {
         if (pos_ >= s_.size() || s_[pos_] != '"') return false;
         ++pos_;
@@ -167,26 +205,22 @@ private:
                     case 'r': out.push_back('\r'); break;
                     case 't': out.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4 > s_.size()) return false;
                         unsigned cp = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            const char h = s_[pos_++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= unsigned(h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= unsigned(h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= unsigned(h - 'A' + 10);
-                            else return false;
+                        if (!read_hex4(cp)) return false;
+                        // Combine UTF-16 surrogate pairs (emoji in channel/device names) into one
+                        // 4-byte UTF-8 sequence instead of two invalid 3-byte halves.
+                        if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 6 <= s_.size() && s_[pos_] == '\\' &&
+                            s_[pos_ + 1] == 'u') {
+                            const size_t save = pos_;
+                            pos_ += 2;
+                            unsigned lo = 0;
+                            if (read_hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                            } else {
+                                pos_ = save;
+                            }
                         }
-                        if (cp < 0x80) {
-                            out.push_back(char(cp));
-                        } else if (cp < 0x800) {
-                            out.push_back(char(0xC0 | (cp >> 6)));
-                            out.push_back(char(0x80 | (cp & 0x3F)));
-                        } else {
-                            out.push_back(char(0xE0 | (cp >> 12)));
-                            out.push_back(char(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(char(0x80 | (cp & 0x3F)));
-                        }
+                        append_utf8(out, cp);
                         break;
                     }
                     default: return false;
@@ -262,8 +296,10 @@ private:
         return false;
     }
 
+    static constexpr int kMaxDepth = 64;
     const std::string& s_;
     size_t pos_ = 0;
+    int depth_ = 0;
 };
 
 }  // namespace

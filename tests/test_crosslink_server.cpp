@@ -61,6 +61,16 @@ void test_json_utf8_roundtrip() {
     const auto* ch = parsed.find("channels");
     CHECK(ch && ch->is_array() && ch->arr_val.size() == 2);
     CHECK(ch->arr_val[0].str_val == "Вокал");
+
+    // Escaped input: BMP Cyrillic + an astral emoji written as a UTF-16 surrogate pair.
+    cls::JsonValue esc;
+    CHECK(cls::json_parse("{\"n\":\"\\u0412\\u043e\\u043a\\u0430\\u043b \\ud83c\\udfa4\"}", esc));
+    CHECK(esc.get_string("n") == "Вокал \xF0\x9F\x8E\xA4");
+
+    // Deeply nested garbage must be rejected instead of overflowing the stack.
+    std::string deep(100000, '[');
+    cls::JsonValue deep_v;
+    CHECK(!cls::json_parse(deep, deep_v));
 }
 
 void test_state_persistence_v2() {
