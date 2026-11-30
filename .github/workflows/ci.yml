@@ -51,3 +51,32 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    # ASan/UBSan and ThreadSanitizer over the controller tests (server engine, state store,
+    # Personal Monitor bus, ControlSync). TSan caught a socket use-after-close race here (2026-12).
+    name: Sanitizers (${{ matrix.san }}, macOS-arm64)
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - san: asan-ubsan
+            flags: -fsanitize=address,undefined -fno-omit-frame-pointer
+            env: ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+          - san: tsan
+            flags: -fsanitize=thread
+            env: TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: brew install ninja sdl3
+      - name: Configure
+        run: |
+          cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCROSSLINK_BUILD_DRIVERS=OFF \
+            -DCMAKE_C_FLAGS="${{ matrix.flags }}" -DCMAKE_CXX_FLAGS="${{ matrix.flags }}" \
+            -DCMAKE_OBJCXX_FLAGS="${{ matrix.flags }}" -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.flags }}"
+      - name: Build tests
+        run: cmake --build build-san --target crosslink_controller_tests --parallel
+      - name: Run tests
+        run: env ${{ matrix.env }} ./build-san/crosslink_controller_tests
