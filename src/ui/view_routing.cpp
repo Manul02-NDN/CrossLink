@@ -1287,19 +1287,6 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
                     }
                     studio_tooltip("Рівень гучності для нових точок комутації", pal, s);
                 }
-            } else {
-                ImGui::SameLine(0, 6.0f * s);
-                static const char* kMidiFlt[5] = {"Усі кан.", "Канал 1", "Канал 2", "Канал 10", "Канал 16"};
-                static const int kMidiVals[5] = {0, 1, 2, 10, 16};
-                int mf_i = 0;
-                for (int i = 0; i < 5; ++i) {
-                    if (kMidiVals[i] == prefs.midi_filter) mf_i = i;
-                }
-                ImGui::SetNextItemWidth(96.0f * s);
-                if (ImGui::Combo("##mx_mflt", &mf_i, kMidiFlt, 5)) {
-                    prefs.midi_filter = kMidiVals[mf_i];
-                    engine.set_ui_prefs(prefs);
-                }
             }
 
             if (!nav.bp_lt_920) {
@@ -1511,7 +1498,6 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
                 if (st.map_dev_ch_open[h.id + ":" + d.id]) {
                     const int nch = std::min(d.channels, 8);
                     bh += 24.0f + float((nch + 1) / 2) * 20.0f;
-                    if (!h.is_local && !h.is_nva_hub && !d.is_midi && d.can_resample) bh += 26.0f;
                 }
             }
             if (rx_cnt > 0) {
@@ -1558,6 +1544,39 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
         }
     }
 
+    // Pre-compute Docked Wire Inspector & Bottom-Left Floating HUD rects so clicks/drags inside
+    // either overlay NEVER click through to background nodes, cables, or canvas pan/zoom!
+    bool mouse_in_canvas_overlay = false;
+    {
+        const float hud_h_pre = 34.0f * s;
+        const float hud_x_pre = c0.x + 14.0f * s;
+        const float hud_y_pre = c1.y - hud_h_pre - 14.0f * s;
+        const float hud_w_pre = nav.bp_lt_920 ? (264.0f * s) : (486.0f * s);
+        if (mp.x >= hud_x_pre && mp.x <= hud_x_pre + hud_w_pre &&
+            mp.y >= hud_y_pre && mp.y <= hud_y_pre + hud_h_pre) {
+            mouse_in_canvas_overlay = true;
+        }
+        if (!st.selected_route_id.empty()) {
+            for (const auto& r : routes) {
+                if (r.id == st.selected_route_id) {
+                    const float iw_pre = 292.0f * s;
+                    const float ih_pre = (r.is_block_link ? 290.0f : 232.0f) * s;
+                    const ImVec2 ip_pre{c1.x - iw_pre - 14.0f * s, c0.y + 14.0f * s};
+                    if (mp.x >= ip_pre.x && mp.x <= ip_pre.x + iw_pre &&
+                        mp.y >= ip_pre.y && mp.y <= ip_pre.y + ih_pre) {
+                        mouse_in_canvas_overlay = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    const bool shield_bg_nodes = (mouse_in_canvas_overlay && !st.dragging_node && !st.dragging_wire);
+    if (shield_bg_nodes) {
+        ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 1.0f);
+        ImGui::BeginDisabled(true);
+    }
+
     // Pass 1: Measure & render all node cards
     for (const auto& h : hosts_draw) {
         ImGui::PushID(h.id.c_str());
@@ -1580,7 +1599,6 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
             if (st.map_dev_ch_open[h.id + ":" + d->id]) {
                 const int nch = std::min(d->channels, 8);
                 body_h += (24.0f + float((nch + 1) / 2) * 20.0f) * sz;
-                if (!h.is_local && !h.is_nva_hub && !d->is_midi && d->can_resample) body_h += 26.0f * sz;
             }
         }
         if (!rx_devs.empty()) {
@@ -1876,28 +1894,6 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
                     cdl->AddText(ImVec2(cx + 5.0f * sz, cy_c + 2.5f * sz), pal.text_secondary, ct.c_str());
                 }
                 ry += float((nch + 1) / 2) * 20.0f * sz + 4.0f * sz;
-
-                if (!h.is_local && !h.is_nva_hub && !d->is_midi && d->can_resample) {
-                    cdl->AddText(ImVec2(np.x + pad_n, ry + 5.0f * sz), pal.text_muted, "Частота (SRC):");
-                    ImGui::SetCursorScreenPos(ImVec2(np.x + pad_n + 86.0f * sz, ry));
-                    ImGui::SetNextItemWidth(node_w - pad_n * 2.0f - 86.0f * sz);
-                    const std::string cur_sr = d->remote_sample_rate == 0
-                                                   ? ("Авто (" + fmt_khz_short(cfg.sample_rate) + ")")
-                                                   : fmt_khz_short(d->remote_sample_rate);
-                    if (ImGui::BeginCombo("##map_src", cur_sr.c_str())) {
-                        if (ImGui::Selectable(("Авто (" + fmt_khz_short(cfg.sample_rate) + ")").c_str(),
-                                              d->remote_sample_rate == 0)) {
-                            engine.set_remote_device_sample_rate(h.id, d->id, 0);
-                        }
-                        for (int r : d->supported_rates) {
-                            if (ImGui::Selectable(fmt_khz_short(r).c_str(), d->remote_sample_rate == r)) {
-                                engine.set_remote_device_sample_rate(h.id, d->id, r);
-                            }
-                        }
-                        ImGui::EndCombo();
-                    }
-                    ry += 26.0f * sz;
-                }
                 ImGui::PopFont();
                 ry += 20.0f * sz;
             }
@@ -1984,6 +1980,10 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
         ImGui::PopFont();
 
         ImGui::PopID();
+    }
+    if (shield_bg_nodes) {
+        ImGui::EndDisabled();
+        ImGui::PopStyleVar();
     }
 
     // =========================================================================
@@ -2351,13 +2351,14 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
         }
     }
 
-    st.hovered_route_id = (!st.dragging_wire && !st.dragging_node && !ImGui::IsAnyItemHovered())
-                              ? hit_route_id
-                              : "";
+    st.hovered_route_id =
+        (!mouse_in_canvas_overlay && !st.dragging_wire && !st.dragging_node && !ImGui::IsAnyItemHovered())
+            ? hit_route_id
+            : "";
     if (!st.hovered_route_id.empty()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 
     // Wire click (select -> inspector) & double-click (delete)
-    if (!st.dragging_wire && !st.dragging_node && ImGui::IsWindowHovered() &&
+    if (!mouse_in_canvas_overlay && !st.dragging_wire && !st.dragging_node && ImGui::IsWindowHovered() &&
         ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered()) {
         if (!hit_route_id.empty()) {
             const double now_t = ImGui::GetTime();
@@ -2479,7 +2480,8 @@ void render_routing_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
     }
 
     // Canvas pan & zoom (Ctrl+Wheel or Middle-drag / empty Left-drag)
-    if (ImGui::IsWindowHovered() && !ImGui::IsAnyItemActive() && !st.dragging_wire && !st.dragging_node) {
+    if (!mouse_in_canvas_overlay && ImGui::IsWindowHovered() && !ImGui::IsAnyItemActive() &&
+        !st.dragging_wire && !st.dragging_node) {
         const float wheel = ImGui::GetIO().MouseWheel;
         if (std::fabs(wheel) > 0.01f) {
             prefs.canvas_zoom = std::clamp(prefs.canvas_zoom + wheel * 0.1f, 0.5f, 1.6f);

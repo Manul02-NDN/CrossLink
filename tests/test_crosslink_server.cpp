@@ -206,7 +206,7 @@ void test_engine_strict_routing_and_features() {
     CHECK(eng.add_virtual_channel_slot(hub2, vdev));
 
     // Strict Routing Rule 3: Block -> Block auto-merges reverse into bidirectional (<->)!
-    const std::string rem = eng.add_remote_host("Studio-Win", "192.168.1.50", 5004, 5005, "Windows", 8);
+    const std::string rem = eng.add_remote_host("Studio-Win", "198.51.100.50", 5004, 5005, "Windows", 8);
     CHECK(!rem.empty());
     CHECK(eng.send_host_block(eng.local_host_id(), rem, nullptr, false));
     CHECK(eng.send_host_block(rem, eng.local_host_id(), nullptr, false));

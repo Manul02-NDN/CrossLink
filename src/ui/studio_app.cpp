@@ -164,6 +164,7 @@ void StudioApp::render_top_bar(const TelemetrySnapshot& tel, UiPreferences& pref
     const float cy = p.y + bar_h * 0.5f;
 
     // Left: Circular studio waveform mark + "CrossLink Controller" (hidden on ultra-narrow bp_lt_680)
+    float left_end = p.x + 12.0f * s;
     if (!nav_.bp_lt_680) {
         const float logo_x = p.x + 18.0f * s;
         const float logo_r = 12.0f * s;
@@ -172,26 +173,15 @@ void StudioApp::render_top_bar(const TelemetrySnapshot& tel, UiPreferences& pref
         draw_icon(dl, IconId::kLogoWave, ImVec2(logo_x + logo_r, cy), 14.0f * s,
                   pal.is_dark ? IM_COL32(18, 18, 22, 255) : IM_COL32(252, 252, 255, 255), 1.8f);
         ImGui::PushFont(fonts_.bold, 14.5f * s);
-        const char* brand = "CrossLink Controller";
+        const char* brand = nav_.bp_lt_1160 ? "CrossLink" : "CrossLink Controller";
         const ImVec2 bsz = ImGui::CalcTextSize(brand);
-        dl->AddText(ImVec2(logo_x + logo_r * 2.0f + 9.0f * s, cy - bsz.y * 0.5f), pal.text_primary,
-                    brand);
+        const float brand_x = logo_x + logo_r * 2.0f + 9.0f * s;
+        dl->AddText(ImVec2(brand_x, cy - bsz.y * 0.5f), pal.text_primary, brand);
+        left_end = brand_x + bsz.x;
         ImGui::PopFont();
     }
 
-    // Center: Segmented Navigation [Пристрої | Комутація | Моніторинг]
-    static const char* kTabLabels[3] = {"Пристрої", "Комутація", "Моніторинг"};
-    static const IconId kTabIcons[3] = {IconId::kDevicesTab, IconId::kRoutingTab, IconId::kMonitoringTab};
-    const bool icon_only_tabs = nav_.bp_lt_920;
-    const float nav_w = calc_segmented_width(kTabLabels, 3, s, kTabIcons, icon_only_tabs);
-    const float nav_h = nav_.bp_short ? 28.0f : 32.0f;
-    ImGui::SetCursorScreenPos(ImVec2(p.x + (win_w - nav_w) * 0.5f, cy - nav_h * s * 0.5f));
-    int tab_i = int(nav_.tab);
-    if (segmented_control("##top_nav", kTabLabels, 3, &tab_i, pal, s, kTabIcons, nav_h, icon_only_tabs)) {
-        nav_.tab = ActiveTab(tab_i);
-    }
-
-    // Right status & tools cluster (right-to-left)
+    // Right status & tools cluster (right-to-left) — rendered before center nav so we know exact right_start!
     float rx = p.x + win_w - 14.0f * s;
     const float ib = 28.0f * s;
 
@@ -312,6 +302,24 @@ void StudioApp::render_top_bar(const TelemetrySnapshot& tel, UiPreferences& pref
     }
     ImGui::PopFont();
 
+    // Center: Segmented Navigation [Пристрої | Комутація | Моніторинг] with collision-free clamping!
+    static const char* kTabLabels[3] = {"Пристрої", "Комутація", "Моніторинг"};
+    static const IconId kTabIcons[3] = {IconId::kDevicesTab, IconId::kRoutingTab, IconId::kMonitoringTab};
+    const float full_nav_w = calc_segmented_width(kTabLabels, 3, s, kTabIcons, false);
+    const float avail_mid = rx - left_end - 20.0f * s;
+    const bool icon_only_tabs = nav_.bp_lt_920 || (avail_mid < full_nav_w);
+    const float nav_w = icon_only_tabs ? calc_segmented_width(kTabLabels, 3, s, kTabIcons, true) : full_nav_w;
+    const float nav_h = nav_.bp_short ? 28.0f : 32.0f;
+    const float ideal_nav_x = p.x + (win_w - nav_w) * 0.5f;
+    const float min_nav_x = left_end + 10.0f * s;
+    const float max_nav_x = std::max(min_nav_x, rx - nav_w - 10.0f * s);
+    const float nav_x = std::clamp(ideal_nav_x, min_nav_x, max_nav_x);
+    ImGui::SetCursorScreenPos(ImVec2(nav_x, cy - nav_h * s * 0.5f));
+    int tab_i = int(nav_.tab);
+    if (segmented_control("##top_nav", kTabLabels, 3, &tab_i, pal, s, kTabIcons, nav_h, icon_only_tabs)) {
+        nav_.tab = ActiveTab(tab_i);
+    }
+
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + bar_h));
 }
 
@@ -377,7 +385,8 @@ void StudioApp::render_frame() {
                      ImGuiWindowFlags_NoScrollWithMouse);
 
     if (nav_.mobile_preview_mode) {
-        ImGui::BeginChild("##mobile_stage_body", vp->WorkSize, false, 0);
+        ImGui::BeginChild("##mobile_stage_body", vp->WorkSize, false,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         render_mobile_view(engine_, nav_, modals_, pal, fonts_, s);
         ImGui::EndChild();
     } else {

@@ -56,17 +56,24 @@ void render_mobile_view(AudioServerEngine& engine, UiNavigationState& nav, Modal
         engine.set_ui_prefs(prefs);
     }
 
+    // Pinned header above scrollable stage body so [← Десктоп] never scrolls off-screen!
+    ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + top_h));
+    const float stage_h = std::max(100.0f, avail_h - top_h);
+    ImGui::BeginChild("##mobile_scroll_inner", ImVec2(avail_w, stage_h), false, 0);
+    dl = ImGui::GetWindowDrawList();
+    const ImVec2 st0 = ImGui::GetCursorScreenPos();
+
     // ---- Stage Layout: Side-by-Side (wide) or Stacked (narrow) ----
     const bool side_by_side = (avail_w >= 860.0f * s);
     const float pad_x = 24.0f * s;
     const float pad_y = 20.0f * s;
     const float phone_w = std::clamp(372.0f * s, 300.0f * s, avail_w - pad_x * 2.0f);
-    const float phone_h = std::clamp(avail_h - top_h - pad_y * 2.0f, 520.0f * s, 720.0f * s);
+    const float phone_h = std::clamp(stage_h - pad_y * 2.0f, 520.0f * s, 720.0f * s);
     const float panel_w = side_by_side ? std::clamp(avail_w - phone_w - pad_x * 3.0f, 340.0f * s, 540.0f * s)
                                        : std::max(300.0f * s, avail_w - pad_x * 2.0f);
     const float total_pair_w = side_by_side ? (phone_w + 28.0f * s + panel_w) : phone_w;
-    const float start_x = p0.x + std::max(pad_x, (avail_w - total_pair_w) * 0.5f);
-    const float start_y = p0.y + top_h + pad_y;
+    const float start_x = st0.x + std::max(pad_x, (avail_w - total_pair_w) * 0.5f);
+    const float start_y = st0.y + pad_y;
 
     // =========================================================================
     // LEFT: SMARTPHONE SIMULATOR FRAME (4 Tabs: Мережа / Мікшер / Обробка / Якість)
@@ -215,32 +222,69 @@ void render_mobile_view(AudioServerEngine& engine, UiNavigationState& nav, Modal
             ImGui::Dummy(ImVec2(1, 6.0f * s));
 
             auto strips = engine.mixer_channels();
-            const int show_n = std::min(6, int(strips.size()));
+            const int target_cnt = std::clamp(cfg.stream_channels, 8, int(strips.size()));
+            strips.resize(size_t(target_cnt));
+            const int num_banks = std::clamp((target_cnt + 7) / 8, 1, 8);
+            nav.mixer_bank = std::clamp(nav.mixer_bank, 0, num_banks - 1);
+            if (num_banks > 1) {
+                for (int b = 0; b < num_banks; ++b) {
+                    if (b > 0) ImGui::SameLine(0, 4.0f * s);
+                    char blbl[20], bid[24];
+                    std::snprintf(blbl, sizeof(blbl), "%d–%d", b * 8 + 1, std::min(target_cnt, (b + 1) * 8));
+                    std::snprintf(bid, sizeof(bid), "##mbnk_%d", b);
+                    if (studio_button(bid, blbl, pal, s, IconId::kNone, false, nav.mixer_bank == b, 20.0f, 44.0f)) {
+                        nav.mixer_bank = b;
+                    }
+                }
+                ImGui::Dummy(ImVec2(1, 4.0f * s));
+            }
+            const int base_ch = nav.mixer_bank * 8;
+            const int show_n = std::min(8, target_cnt - base_ch);
             const float strip_w = 56.0f * s;
             const float meter_h = 156.0f * s;
+
+            bool any_solo = false;
+            for (const auto& st : strips) {
+                if (st.solo) {
+                    any_solo = true;
+                    break;
+                }
+            }
 
             ImGui::BeginChild("##mob_faders_h", ImVec2(bw, meter_h + 114.0f * s), false,
                               ImGuiWindowFlags_HorizontalScrollbar);
             const ImVec2 mf0 = ImGui::GetCursorScreenPos();
             for (int i = 0; i < show_n; ++i) {
-                MixerChannel mc = strips[size_t(i)];
+                const int ch = base_ch + i;
+                MixerChannel mc = strips[size_t(ch)];
+                const bool silenced =
+                    tel.streaming_paused || mc.mute || (any_solo && !mc.solo) || master_mute;
+                const float gain_lin = std::pow(10.0f, mc.gain_db / 20.0f);
+                float pl = tel.ch_peak_l[size_t(ch % kMaxServerChannels)];
+                float pr = tel.ch_peak_r[size_t(ch % kMaxServerChannels)];
+                if (silenced) {
+                    pl = -120.0f;
+                    pr = -120.0f;
+                } else if (pl > -95.0f) {
+                    pl = std::clamp(pl + 20.0f * std::log10(std::max(0.001f, gain_lin)), -120.0f, 6.0f);
+                    pr = std::clamp(pr + 20.0f * std::log10(std::max(0.001f, gain_lin)), -120.0f, 6.0f);
+                }
                 char sid[24];
-                std::snprintf(sid, sizeof(sid), "mf_%d", i);
+                std::snprintf(sid, sizeof(sid), "mf_%d", ch);
                 ImGui::SetCursorScreenPos(ImVec2(mf0.x + float(i) * strip_w, mf0.y));
                 const auto res = vertical_fader_strip(
                     sid, mc.name.c_str(), &mc.gain_db, &mc.pan, &mc.mute, &mc.solo,
-                    tel.streaming_paused ? -120.0f : tel.ch_peak_l[size_t(i)],
-                    tel.streaming_paused ? -120.0f : tel.ch_peak_r[size_t(i)], false, pal, fonts, s,
+                    pl, pr, false, pal, fonts, s,
                     strip_w, meter_h);
                 if (res.gain_changed || res.pan_changed || res.mute_toggled || res.solo_toggled) {
-                    engine.set_mixer_channel(i, mc);
+                    engine.set_mixer_channel(ch, mc);
                 }
             }
             ImGui::SetCursorScreenPos(ImVec2(mf0.x + float(show_n) * strip_w + 6.0f * s, mf0.y));
             const auto mres = vertical_fader_strip(
                 "mf_mst", "Master", &master_db, nullptr, &master_mute, nullptr,
-                tel.streaming_paused ? -120.0f : tel.master_peak_l,
-                tel.streaming_paused ? -120.0f : tel.master_peak_r, true, pal, fonts, s, 64.0f * s,
+                (tel.streaming_paused || master_mute) ? -120.0f : tel.master_peak_l,
+                (tel.streaming_paused || master_mute) ? -120.0f : tel.master_peak_r, true, pal, fonts, s, 64.0f * s,
                 meter_h);
             if (mres.gain_changed || mres.mute_toggled) {
                 engine.set_master_gain_mute(master_db, master_mute);
@@ -289,14 +333,6 @@ void render_mobile_view(AudioServerEngine& engine, UiNavigationState& nav, Modal
             dsp_changed |= ImGui::SliderFloat("##m_cmp_rt", &dsp.comp_ratio, 1.0f, 12.0f, "Співвідн.: %.1f:1");
             ImGui::Dummy(ImVec2(1, 8.0f * s));
 
-            // Reverb (Spec / Planned)
-            ImGui::TextUnformatted("Реверберація (План)");
-            ImGui::SameLine(bw - 38.0f * s);
-            dsp_changed |= toggle_switch("##mob_rev_en", &dsp.reverb_enabled, pal, s);
-            ImGui::SetNextItemWidth(bw);
-            dsp_changed |= ImGui::SliderFloat("##m_rev_mix", &dsp.reverb_mix_pct, 0.0f, 100.0f, "Мікс: %.0f%%");
-            ImGui::Dummy(ImVec2(1, 8.0f * s));
-
             // Headphone Master Volume
             ImGui::Separator();
             ImGui::Dummy(ImVec2(1, 4.0f * s));
@@ -341,13 +377,13 @@ void render_mobile_view(AudioServerEngine& engine, UiNavigationState& nav, Modal
             ImGui::Dummy(ImVec2(1, 10.0f * s));
 
             ImGui::TextDisabled("Формат аудіо:");
-            static const AudioFormatMode kMModes[6] = {
-                AudioFormatMode::kPcm16,  AudioFormatMode::kPcm24,  AudioFormatMode::kPcm32f,
-                AudioFormatMode::kFlac24, AudioFormatMode::kOpusLL, AudioFormatMode::kImaAdpcm,
+            static const AudioFormatMode kMModes[5] = {
+                AudioFormatMode::kPcm16,  AudioFormatMode::kPcm24,     AudioFormatMode::kPcm32f,
+                AudioFormatMode::kOpusLL, AudioFormatMode::kImaAdpcm,
             };
-            static const char* kMLbls[6] = {"PCM 16", "PCM 24", "PCM 32f", "FLAC 24", "Opus LL", "ADPCM"};
+            static const char* kMLbls[5] = {"PCM 16", "PCM 24", "PCM 32f", "Opus LL", "ADPCM"};
             const float btn_w = (bw - 8.0f * s) * 0.5f;
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 if (i % 2 == 1) ImGui::SameLine(0, 8.0f * s);
                 char fid[24];
                 std::snprintf(fid, sizeof(fid), "##mfmt_%d", i);
@@ -547,11 +583,12 @@ void render_mobile_view(AudioServerEngine& engine, UiNavigationState& nav, Modal
         dl->AddRect(rp, ImVec2(rp.x + panel_w, rp.y + rh), pal.border, 14.0f * s, 0, 1.0f);
         dl->ChannelsMerge();
 
-        ImGui::SetCursorScreenPos(p0);
+        ImGui::SetCursorScreenPos(st0);
         const float total_h =
-            side_by_side ? (top_h + pad_y * 2.0f + rh) : ((rp.y + rh) - p0.y + pad_y);
+            side_by_side ? (pad_y * 2.0f + rh) : ((rp.y + rh) - st0.y + pad_y);
         ImGui::Dummy(ImVec2(avail_w, total_h));
     }
+    ImGui::EndChild();
 
     if (cfg_changed) engine.apply_settings(cfg, true);
     if (dsp_changed) engine.set_monitor_dsp(dsp);

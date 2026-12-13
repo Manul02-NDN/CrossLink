@@ -95,7 +95,7 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
     // =========================================================================
     {
         static char ip_name[128] = "Studio-Node";
-        static char ip_addr[64] = "192.168.1.24";
+        static char ip_addr[64] = "198.51.100.24";
         static int ip_rx_port = 5004;
         static int ip_tx_port = 5005;
         static int ip_os_idx = 0;
@@ -527,7 +527,7 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
             cb_members.clear();
             cb_exp_devs.clear();
             cb_clock = "MasterClock";
-            cb_icon = "combined";
+            cb_icon = "combine";
             cb_media = 0;
 
             const HostNode* h = find_host_by_id(hosts, cb_host_id);
@@ -629,7 +629,7 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
                 if (ImGui::BeginCombo("Джерело тактування (Clock Source)", cur_clk_lbl.c_str())) {
                     for (const auto& co : clock_opts) {
                         if (ImGui::Selectable(co.second.c_str(), cb_clock == co.first || cb_clock == co.second)) {
-                            cb_clock = co.second;
+                            cb_clock = co.first;
                         }
                     }
                     ImGui::EndCombo();
@@ -1094,7 +1094,7 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
             req.open_clear_routes = false;
             ImGui::OpenPopup("Очистити комутацію?");
         }
-        center_next_modal(430.0f * s, 185.0f * s, s);
+        center_next_modal(520.0f * s, 185.0f * s, s);
         if (ImGui::BeginPopupModal("Очистити комутацію?", nullptr, mflags)) {
             close_on_escape();
             ImGui::TextWrapped("Оберіть, які активні мережеві зв'язки очистити. Збережені сценарії залишаться.");
@@ -1337,9 +1337,9 @@ void render_modals(AudioServerEngine& engine, ModalRequests& req, UiNavigationSt
                     }
                     changed |= ImGui::Checkbox("L2 Clock Master (1 мс)", &cfg.grid_clock_master);
                     changed |= ImGui::SliderInt("Пріоритет годинника", &cfg.grid_clock_priority, 0, 255);
-                    changed |= ImGui::Checkbox("Hot-Standby Backup DSP Server", &cfg.grid_backup_dsp_enabled);
+                    const bool adv_l2_active = (cfg.transport == TransportProtocol::kGridL2Ethernet);
                     if (studio_button("##adv_l2_scan", "Сканувати L2 (Broadcast)", pal, s, IconId::kRefresh,
-                                      false, false, 26.0f)) {
+                                      false, false, 26.0f, 0.0f, !adv_l2_active)) {
                         engine.trigger_grid_l2_discovery();
                         nav.show_toast("Надіслано L2 Discovery Broadcast");
                     }

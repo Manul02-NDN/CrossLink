@@ -105,16 +105,6 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
                         std::clamp(cfg.stream_channels, 8, kMaxServerChannels)});
     src_opts.push_back({"aoip_rx", "CrossLink AoIP RX (64 кан.)", "", "",
                         std::clamp(cfg.stream_channels, 8, kMaxServerChannels)});
-    for (const auto& h : hosts) {
-        if (!h.enabled) continue;
-        for (const auto& d : h.devices) {
-            if (d.is_midi || !d.enabled) continue;
-            const int chs = std::clamp(engine.resolve_device_channel_count(h.id, d.id), 1, 64);
-            char buf[192];
-            std::snprintf(buf, sizeof(buf), "%s — %s (%d кан.)", h.name.c_str(), d.name.c_str(), chs);
-            src_opts.push_back({"dev:" + h.id + ":" + d.id, buf, h.id, d.id, chs});
-        }
-    }
 
     int cur_src_idx = 0;
     for (size_t i = 0; i < src_opts.size(); ++i) {
@@ -140,7 +130,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
         out_uids.push_back("");
     }
 
-    const bool any_dsp_on = dsp.hpf_enabled || dsp.eq_enabled || dsp.comp_enabled || dsp.reverb_enabled;
+    const bool any_dsp_on = dsp.hpf_enabled || dsp.eq_enabled || dsp.comp_enabled;
 
     {
         const ImVec2 hp = ImGui::GetCursorScreenPos();
@@ -178,7 +168,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
             ImGui::SetCursorScreenPos(ImVec2(rx, ctrl_y));
             if (studio_button("##tog_dsp", any_dsp_on ? "DSP ●" : "DSP", pal, s, IconId::kFx, false,
                               nav.show_monitor_dsp || any_dsp_on, 30.0f, 78.0f, false,
-                              "Показати/сховати рек обробки монітора (HPF, EQ, Компресор, Реверб)")) {
+                              "Показати/сховати рек обробки монітора (HPF, 3-Band EQ, Компресор / Лімітер)")) {
                 nav.show_monitor_dsp = !nav.show_monitor_dsp;
             }
 
@@ -209,7 +199,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
                 }
                 ImGui::EndCombo();
             }
-            studio_tooltip("Джерело контролю (Main Mix, AoIP RX або будь-який активний пристрій мережі)",
+            studio_tooltip("Джерело контролю (Main Mix або CrossLink AoIP RX)",
                            pal, s);
 
             ImGui::SetCursorScreenPos(ImVec2(hp.x, hp.y + 56.0f * s));
@@ -401,7 +391,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
         dl->AddLine(ImVec2(rp.x + rpad, ry), ImVec2(rp.x + content_w - rpad, ry), pal.border_subtle, 1.0f);
         ry += 12.0f * s;
 
-        const int dsp_cols = nav.bp_lt_680 ? 1 : (nav.bp_lt_1160 ? 2 : 4);
+        const int dsp_cols = nav.bp_lt_680 ? 1 : 3;
         const float col_gap = 12.0f * s;
         const float mw = (content_w - rpad * 2.0f - col_gap * float(dsp_cols - 1)) / float(dsp_cols);
         const float mh = 152.0f * s;
@@ -506,23 +496,9 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
                          ImGui::PopFont();
                      });
 
-        draw_mod_box(3, "Реверберація", "##dsp_rev", &dsp.reverb_enabled, "План",
-                     [&](float x, float y, float w) {
-                         ImGui::SetCursorScreenPos(ImVec2(x, y));
-                         ImGui::SetNextItemWidth(w);
-                         dsp_changed |= ImGui::SliderFloat("##rev_mix", &dsp.reverb_mix_pct, 0.0f, 100.0f,
-                                                           "Mix: %.0f%%");
-                         ImGui::PushFont(fonts.regular, 10.5f * s);
-                         dl->AddText(ImVec2(x, y + 34.0f * s), pal.text_muted,
-                                     "Просторовий IEM-реверб (Зберігається");
-                         dl->AddText(ImVec2(x, y + 48.0f * s), pal.text_muted,
-                                     "у стані для майбутнього DSP-модуля)");
-                         ImGui::PopFont();
-                     });
-
         if (dsp_changed) engine.set_monitor_dsp(dsp);
 
-        const int dsp_rows = (4 + dsp_cols - 1) / dsp_cols;
+        const int dsp_rows = (3 + dsp_cols - 1) / dsp_cols;
         const float rack_h = (ry - rp.y) + float(dsp_rows) * mh + float(dsp_rows - 1) * col_gap + rpad;
         dl->ChannelsSetCurrent(0);
         dl->AddRectFilled(rp, ImVec2(rp.x + content_w, rp.y + rack_h), pal.bg_card, 12.0f * s);
@@ -681,46 +657,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
                 k4_prog = std::clamp(float(tel.monitor_clients.size()) / 8.0f + 0.15f, 0.15f, 1.0f);
                 k4_col = pal.accent_teal;
                 break;
-            case TransportProtocol::kAes67:
-                k4_title = "PTPv2 Тактування";
-                k4_tr = "План";
-                k4_pill = true;
-                std::snprintf(k4_val, sizeof(k4_val), "±12");
-                k4_unit = "мкс";
-                k4_sub = "GM Lock · Multicast 239.69.1.4 · IEEE 1588";
-                k4_prog = 0.85f;
-                k4_col = pal.accent_amber;
-                break;
-            case TransportProtocol::kSrtArq:
-                k4_title = "SRT ARQ і захист";
-                k4_tr = "План";
-                k4_pill = true;
-                std::snprintf(k4_val, sizeof(k4_val), "99.9");
-                k4_unit = "% ACK";
-                k4_sub = std::string(cfg.encryption_dtls_enabled ? "AES-128 ON · " : "AES-128 OFF · ") +
-                         "Переповтори ARQ";
-                k4_prog = 0.88f;
-                k4_col = pal.accent_amber;
-                break;
-            case TransportProtocol::kWebRtc:
-                k4_title = "ICE / DTLS-SRTP";
-                k4_tr = "План";
-                k4_pill = true;
-                std::snprintf(k4_val, sizeof(k4_val), "%s", tel.streaming_paused ? "Paused" : "ICE OK");
-                k4_unit = "";
-                k4_sub = "NAT Host/Srflx · DTLS-SRTP + NACK";
-                k4_prog = tel.streaming_paused ? 0.2f : 0.82f;
-                k4_col = pal.accent_amber;
-                break;
-            case TransportProtocol::kThunderboltDirect:
-                k4_title = "Шина Thunderbolt / USB";
-                k4_tr = "План";
-                k4_pill = true;
-                std::snprintf(k4_val, sizeof(k4_val), "40");
-                k4_unit = "Гбіт/с";
-                k4_sub = "Isochronous DMA · Дрейф 0.0 ppm · Без IP";
-                k4_prog = 0.96f;
-                k4_col = pal.accent_teal;
+            default:
                 break;
         }
 
@@ -813,8 +750,6 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
             {AudioFormatMode::kPcm16, "PCM 16", "16-біт без втрат (CD-якість, нативний CrossLink)"},
             {AudioFormatMode::kPcm24, "PCM 24", "24-біт без втрат (студійний стандарт, нативний CrossLink)"},
             {AudioFormatMode::kPcm32f, "PCM 32f", "32-біт Float (майстеринг, нативний CrossLink)"},
-            {AudioFormatMode::kFlac24, "FLAC 24",
-             "Стиснення 24-біт без втрат (~44% економії · План, нативно використовує PCM 24)"},
             {AudioFormatMode::kOpusLL, "Opus LL",
              "Opus CELT 2.5 мс низької затримки для Wi-Fi / WAN (нативний CrossLink)"},
             {AudioFormatMode::kImaAdpcm, "IMA-ADPCM",
@@ -822,7 +757,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
         };
         float px = lc0.x + lpad;
         float py = ly;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 5; ++i) {
             ImGui::PushFont(fonts.regular, 12.0f * s);
             const float pw = ImGui::CalcTextSize(kFmtPills[i].label).x + 20.0f * s;
             ImGui::PopFont();
@@ -879,22 +814,19 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
         const float ch_w = std::clamp(lin_w * 0.26f, 84.0f * s, 116.0f * s);
         const float br_w = std::max(110.0f * s, lin_w - sr_w - ch_w - combo_gap * 2.0f);
 
-        // Sample Rate (44.1 / 48 / 96 / 192 kHz)
+        // Sample Rate (48 / 96 kHz native CrossLink core)
         ImGui::SetCursorScreenPos(ImVec2(lc0.x + lpad, ly));
         ImGui::SetNextItemWidth(sr_w);
-        static const int kRatesHz[4] = {44100, 48000, 96000, 192000};
-        static const char* kRateLbls[4] = {"44.1 kHz", "48 kHz", "96 kHz", "192 kHz"};
-        int sr_i = 1;
-        for (int i = 0; i < 4; ++i) {
-            if (kRatesHz[i] == cfg.sample_rate) sr_i = i;
-        }
-        if (ImGui::Combo("##sr_sel", &sr_i, kRateLbls, 4)) {
+        static const int kRatesHz[2] = {48000, 96000};
+        static const char* kRateLbls[2] = {"48 kHz", "96 kHz"};
+        int sr_i = (cfg.sample_rate == 96000) ? 1 : 0;
+        if (ImGui::Combo("##sr_sel", &sr_i, kRateLbls, 2)) {
             cfg.sample_rate = kRatesHz[sr_i];
             cfg_changed = true;
         }
-        studio_tooltip("Частота дискретизації мережі (48/96 kHz нативні; 44.1/192 kHz — план)", pal, s);
+        studio_tooltip("Частота дискретизації ядра мережі CrossLink (48 / 96 kHz)", pal, s);
 
-        // Bitrate (Lossless Auto with quick switch to Opus, or Opus/ADPCM 64..320 kbps)
+        // Bitrate (Lossless Auto with quick switch to Opus, or Opus/ADPCM 64..256 kbps)
         ImGui::SetCursorScreenPos(ImVec2(lc0.x + lpad + sr_w + combo_gap, ly));
         ImGui::SetNextItemWidth(br_w);
         const bool is_compressed = (cfg.audio_format == AudioFormatMode::kOpusLL ||
@@ -903,16 +835,16 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
         if (!is_compressed) {
             std::snprintf(br_preview, sizeof(br_preview), "Авто (%d кбіт/с)", per_ch_kbps);
         } else {
-            std::snprintf(br_preview, sizeof(br_preview), "%d кбіт/с/кан.", cfg.bitrate_kbps_per_ch);
+            std::snprintf(br_preview, sizeof(br_preview), "%d кбіт/с/кан.", std::min(256, cfg.bitrate_kbps_per_ch));
         }
-        static const int kBrs[6] = {320, 256, 192, 128, 96, 64};
+        static const int kBrs[5] = {256, 192, 128, 96, 64};
         if (ImGui::BeginCombo("##br_sel", br_preview)) {
             if (!is_compressed) {
                 ImGui::Selectable("Авто (Без втрат)", true);
                 ImGui::Separator();
                 for (int b : kBrs) {
                     char bl[48];
-                    std::snprintf(bl, sizeof(bl), "Opus %d кбіт/с%s", b, b == 320 ? " (План)" : "");
+                    std::snprintf(bl, sizeof(bl), "Opus %d кбіт/с", b);
                     if (ImGui::Selectable(bl, false)) {
                         cfg.audio_format = AudioFormatMode::kOpusLL;
                         cfg.bitrate_kbps_per_ch = b;
@@ -922,7 +854,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
             } else {
                 for (int b : kBrs) {
                     char bl[48];
-                    std::snprintf(bl, sizeof(bl), "%d кбіт/с/кан.%s", b, b == 320 ? " (План)" : "");
+                    std::snprintf(bl, sizeof(bl), "%d кбіт/с/кан.", b);
                     if (ImGui::Selectable(bl, cfg.bitrate_kbps_per_ch == b)) {
                         cfg.bitrate_kbps_per_ch = b;
                         cfg_changed = true;
@@ -1185,7 +1117,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
         ImGui::SetNextItemWidth(lin_w);
         const std::string cur_tr_name = AudioServerEngine::transport_display_name(cfg.transport);
         if (ImGui::BeginCombo("##tr_proto", cur_tr_name.c_str())) {
-            for (int i = 0; i < 7; ++i) {
+            for (int i = 0; i < 3; ++i) {
                 const auto tp = TransportProtocol(i);
                 const std::string nm = AudioServerEngine::transport_display_name(tp);
                 if (ImGui::Selectable(nm.c_str(), cfg.transport == tp)) {
@@ -1228,10 +1160,6 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
                 }
                 ry += 28.0f * s;
             }
-            cfg_changed |= draw_toggle_row(
-                dl, "##dtls", "Шифрування потоку (AES-128 / DTLS · План)",
-                "Зарезервовано в інтерфейсі для майбутнього шифрування каналу",
-                &cfg.encryption_dtls_enabled, rc0.x + lpad, ry, lin_w, pal, fonts, s);
             cfg_changed |= draw_toggle_row(dl, "##afl", "Атомарне вирівнювання каналів (Atomic Lock)",
                                            "Синхронне виведення багатоканальних кадрів без фазового зсуву",
                                            &cfg.atomic_frame_lock, rc0.x + lpad, ry, lin_w, pal, fonts, s);
@@ -1284,7 +1212,7 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
             ImGui::SetNextItemWidth(cw);
             const std::string cur_cm = AudioServerEngine::clock_mode_display_name(cfg.clock_sync_mode);
             if (ImGui::BeginCombo("##clk_mode", cur_cm.c_str())) {
-                for (int i = 0; i < 8; ++i) {
+                for (int i = 0; i < 5; ++i) {
                     const auto m = ClockSyncMode(i);
                     const std::string ml = AudioServerEngine::clock_mode_display_name(m);
                     if (ImGui::Selectable(ml.c_str(), cfg.clock_sync_mode == m)) {
@@ -1523,12 +1451,12 @@ void render_monitoring_view(AudioServerEngine& engine, UiNavigationState& nav, M
             }
             cfg_changed |= draw_toggle_row(dl, "##g_cm", "L2 Clock Master (1 мс)", nullptr,
                                            &cfg.grid_clock_master, rc0.x + lpad, ry, lin_w, pal, fonts, s);
-            cfg_changed |= draw_toggle_row(dl, "##g_bk", "Hot-Standby Backup DSP Server", nullptr,
-                                           &cfg.grid_backup_dsp_enabled, rc0.x + lpad, ry, lin_w, pal, fonts,
-                                           s);
             ImGui::SetCursorScreenPos(ImVec2(rc0.x + lpad + 24.0f * s, ry));
+            const bool l2_active = (cfg.transport == TransportProtocol::kGridL2Ethernet);
             if (studio_button("##g_scan", "Сканувати L2 (Broadcast)", pal, s, IconId::kRefresh, false, false,
-                              26.0f)) {
+                              26.0f, 0.0f, !l2_active,
+                              l2_active ? "Надіслати L2 Grid Discovery (0x88B6)"
+                                        : "Увімкніть протокол Grid L2 (0x88B6), щоб сканувати L2-шину")) {
                 engine.trigger_grid_l2_discovery();
                 nav.show_toast("Надіслано L2 Grid Discovery (0x88B6)");
             }

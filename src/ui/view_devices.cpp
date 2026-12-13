@@ -143,55 +143,16 @@ void draw_device_row(AudioServerEngine& engine, const std::vector<HostNode>& all
             }
         }
 
-        // Remote Sample Rate Control (SRC) for physical/system audio on remote hosts (LANVID_FULL_SPEC §4.4)
+        // Remote sample rate badge for physical/system audio on remote hosts
         const bool is_remote_audio = !host.is_local && !host.is_nva_hub && !dev.is_midi &&
                                      (dev.category == DeviceCategory::kLocalPhysical ||
                                       dev.category == DeviceCategory::kLocalSystem);
         if (is_remote_audio && !nav.bp_lt_680) {
-            if (!dev.can_resample) {
-                const std::string fp = fmt_khz(dev.remote_sample_rate > 0 ? dev.remote_sample_rate : 48000) +
-                                       " · фікс.";
-                const float fw = calc_badge_width(fp.c_str(), s);
-                rx -= (fw + 8.0f * s);
-                ImGui::SetCursorScreenPos(ImVec2(rx, cy - 9.5f * s));
-                draw_badge(fp.c_str(), pal.bg_pill, pal.text_muted, pal.border_subtle, s);
-                studio_tooltip("Пристрій не підтримує віддалений перерахунок частоти семплювання (фіксована)",
-                               pal, s);
-            } else {
-                const float sr_w = 136.0f * s;
-                rx -= (sr_w + 8.0f * s);
-                std::string preview;
-                if (dev.remote_sample_rate == 0) {
-                    preview = "SRC · Авто (" + fmt_khz(cfg.sample_rate) + ")";
-                } else {
-                    preview = fmt_khz(dev.remote_sample_rate);
-                    if (dev.remote_sample_rate != cfg.sample_rate) preview += " · SRC";
-                }
-                ImGui::PushFont(fonts.regular, 11.5f * s);
-                ImGui::SetCursorScreenPos(ImVec2(rx, cy - 12.0f * s));
-                ImGui::SetNextItemWidth(sr_w);
-                if (ImGui::BeginCombo("##remote_sr", preview.c_str())) {
-                    const std::string auto_lbl = "SRC · Авто (" + fmt_khz(cfg.sample_rate) + ")";
-                    if (ImGui::Selectable(auto_lbl.c_str(), dev.remote_sample_rate == 0)) {
-                        engine.set_remote_device_sample_rate(host.id, dev.id, 0);
-                        nav.show_toast(dev.name + " (" + host.name + "): частота Авто · SRC");
-                    }
-                    const std::vector<int> def_rates = {44100, 48000, 88200, 96000, 192000};
-                    const auto& rates = dev.supported_rates.empty() ? def_rates : dev.supported_rates;
-                    for (int r : rates) {
-                        std::string ol = fmt_khz(r);
-                        if (r != cfg.sample_rate) ol += " · SRC";
-                        if (ImGui::Selectable(ol.c_str(), dev.remote_sample_rate == r)) {
-                            engine.set_remote_device_sample_rate(host.id, dev.id, r);
-                            nav.show_toast(dev.name + " (" + host.name + "): частота " + fmt_khz(r) +
-                                           " · SRC");
-                        }
-                    }
-                    ImGui::EndCombo();
-                }
-                studio_tooltip("Частота семплювання на віддаленому ПК (власний перерахунок SRC)", pal, s);
-                ImGui::PopFont();
-            }
+            const std::string fp = fmt_khz(cfg.sample_rate);
+            const float fw = calc_badge_width(fp.c_str(), s);
+            rx -= (fw + 8.0f * s);
+            ImGui::SetCursorScreenPos(ImVec2(rx, cy - 9.5f * s));
+            draw_badge(fp.c_str(), pal.bg_pill, pal.text_muted, pal.border_subtle, s);
         }
     }
 
@@ -671,11 +632,10 @@ void render_devices_view(AudioServerEngine& engine, UiNavigationState& nav, Moda
         rx_bar -= (proto_w + 8.0f * s);
         ImGui::SetCursorScreenPos(ImVec2(rx_bar, lh.y));
         ImGui::SetNextItemWidth(proto_w);
-        static const char* kShortProtos[7] = {
-            "CLAP v1 (UDP)",     "Grid L2 (0x88B6)", "Monitor Bus (IP)", "AES67 (План)",
-            "SRT + ARQ (План)",  "WebRTC (План)",    "TB / USB (Без IP)"};
-        int p_idx = int(cfg.transport);
-        if (ImGui::Combo("##dev_proto", &p_idx, kShortProtos, 7)) {
+        static const char* kShortProtos[3] = {
+            "CLAP v1 (UDP)", "Grid L2 (0x88B6)", "Monitor Bus (IP)"};
+        int p_idx = std::clamp(int(cfg.transport), 0, 2);
+        if (ImGui::Combo("##dev_proto", &p_idx, kShortProtos, 3)) {
             cfg.transport = TransportProtocol(p_idx);
             engine.apply_settings(cfg, true);
         }

@@ -490,7 +490,7 @@ void AudioServerEngine::load_demo_studio_topology() {
             win_id = w.id;
             w.name = "Studio-PC-Main";
             w.os = "Windows";
-            w.ip = "192.168.1.14";
+            w.ip = "198.51.100.14";
             w.rx_port = 5004;
             w.tx_port = 5005;
             w.is_manual = true;
@@ -552,7 +552,7 @@ void AudioServerEngine::load_demo_studio_topology() {
             ph1_id = p1.id;
             p1.name = "iPhone 15 Pro · Вокал";
             p1.os = "iOS";
-            p1.ip = "192.168.1.41";
+            p1.ip = "198.51.100.41";
             p1.rx_port = 5020;
             p1.tx_port = 5020;
             p1.is_manual = true;
@@ -596,7 +596,7 @@ void AudioServerEngine::load_demo_studio_topology() {
             p2.id = "demo_phone2";
             p2.name = "Pixel 9 · Барабани";
             p2.os = "Android";
-            p2.ip = "192.168.1.48";
+            p2.ip = "198.51.100.48";
             p2.rx_port = 5020;
             p2.tx_port = 5020;
             p2.is_manual = true;
@@ -2039,6 +2039,21 @@ bool AudioServerEngine::add_virtual_channel_slot(const std::string& host_id,
 }
 
 void AudioServerEngine::sync_local_channel_routes_to_matrix_locked() {
+    matrix_.clear_crosspoints();
+    for (const auto& r : routes_) {
+        if (!r.is_midi || r.is_block_link) {
+            const int src_slot = (r.src_host_id == "host_local") ? 0 : 1;
+            const int dst_slot = (r.dst_host_id == "host_local") ? 0 : 1;
+            if (src_slot != dst_slot) {
+                matrix_.connect_slot_block(src_slot, dst_slot, std::min(r.channel_count, 64), r.gain_db,
+                                           r.mute, !settings_.feedback_loop_guard);
+                if (r.bidirectional) {
+                    matrix_.connect_slot_block(dst_slot, src_slot, std::min(r.channel_count, 64), r.gain_db,
+                                               r.mute, !settings_.feedback_loop_guard);
+                }
+            }
+        }
+    }
     if (hosts_.empty() || !hosts_[0].is_local) return;
     // Map local audio channel_routes involving SHM (slot 0) / AoIP received (slot 1) / Monitor Out (slot 2)
     for (const auto& dst : hosts_[0].devices) {
@@ -2099,6 +2114,7 @@ std::string AudioServerEngine::add_route(const std::string& src_host_id, const s
                 if (r.is_block_link && r.src_host_id == src_host_id && r.dst_host_id == dst_host_id) {
                     if (bidirectional) r.bidirectional = true;
                     sync_received_device_badges_locked();
+                    sync_local_channel_routes_to_matrix_locked();
                     rebuild_peer_links_locked();
                     id = r.id;
                     merged_existing = true;
@@ -2108,6 +2124,7 @@ std::string AudioServerEngine::add_route(const std::string& src_host_id, const s
                 if (r.is_block_link && r.src_host_id == dst_host_id && r.dst_host_id == src_host_id) {
                     r.bidirectional = true;
                     sync_received_device_badges_locked();
+                    sync_local_channel_routes_to_matrix_locked();
                     rebuild_peer_links_locked();
                     id = r.id;
                     merged_existing = true;
@@ -2193,6 +2210,7 @@ bool AudioServerEngine::update_route(const std::string& route_id, float gain_db,
         }
         if (ok) {
             sync_received_device_badges_locked();
+            sync_local_channel_routes_to_matrix_locked();
             rebuild_peer_links_locked();
         }
     }
@@ -2213,6 +2231,7 @@ bool AudioServerEngine::set_route_bidirectional(const std::string& route_id, boo
         }
         if (ok) {
             sync_received_device_badges_locked();
+            sync_local_channel_routes_to_matrix_locked();
             rebuild_peer_links_locked();
         }
     }
@@ -2233,6 +2252,7 @@ bool AudioServerEngine::reverse_route_direction(const std::string& route_id) {
         }
         if (ok) {
             sync_received_device_badges_locked();
+            sync_local_channel_routes_to_matrix_locked();
             rebuild_peer_links_locked();
         }
     }
@@ -2267,6 +2287,7 @@ bool AudioServerEngine::remove_route(const std::string& route_id) {
         ok = routes_.size() != before;
         if (ok) {
             sync_received_device_badges_locked();
+            sync_local_channel_routes_to_matrix_locked();
             rebuild_peer_links_locked();
         }
     }
@@ -2279,6 +2300,9 @@ void AudioServerEngine::clear_routes(bool midi_only_filter, bool audio_only_filt
         std::lock_guard<std::mutex> lk(state_mu_);
         if (!midi_only_filter && !audio_only_filter) {
             routes_.clear();
+            for (auto& h : hosts_) {
+                for (auto& d : h.devices) d.channel_routes.clear();
+            }
             matrix_.clear_crosspoints();
             matrix_.clear_midi_crosspoints();
         } else {
@@ -2289,8 +2313,10 @@ void AudioServerEngine::clear_routes(bool midi_only_filter, bool audio_only_filt
                                              return !r.is_midi;
                                          }),
                           routes_.end());
+            if (midi_only_filter) matrix_.clear_midi_crosspoints();
         }
         sync_received_device_badges_locked();
+        sync_local_channel_routes_to_matrix_locked();
         rebuild_peer_links_locked();
     }
     mark_state_dirty();
@@ -2662,7 +2688,7 @@ void AudioServerEngine::apply_latency_preset(const std::string& id) {
             if (p.id == id) {
                 next.buffer_latency_ms = p.latency_ms;
                 next.latency_mode = p.mode;
-                next.fec_and_wifi_redundancy = p.wifi_redundancy || next.fec_and_wifi_redundancy;
+                next.fec_and_wifi_redundancy = p.wifi_redundancy;
                 found = true;
                 break;
             }
@@ -2688,7 +2714,14 @@ std::string AudioServerEngine::save_current_scene(const std::string& name, const
         sc.description = desc.empty() ? (std::to_string(routes_.size()) + " мережевих зв'язків") : desc;
         sc.icon = icon;
         sc.midi_domain = midi_domain;
-        sc.routes = routes_;
+        if (midi_domain) {
+            for (const auto& r : routes_) {
+                if (r.is_midi || r.is_block_link) sc.routes.push_back(r);
+            }
+            if (desc.empty()) sc.description = std::to_string(sc.routes.size()) + " MIDI-зв'язків";
+        } else {
+            sc.routes = routes_;
+        }
         scenes_.push_back(std::move(sc));
     }
     save_state();
@@ -2722,6 +2755,7 @@ bool AudioServerEngine::load_scene(const std::string& id) {
             if (sc.id == id) {
                 routes_ = sc.routes;
                 sync_received_device_badges_locked();
+                sync_local_channel_routes_to_matrix_locked();
                 rebuild_peer_links_locked();
                 ok = true;
                 break;
@@ -2747,7 +2781,46 @@ bool AudioServerEngine::remove_scene(const std::string& id) {
 }
 
 void AudioServerEngine::apply_builtin_matrix_preset(int preset_index) {
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        // Sync UI block routes between host_local and remote blocks to match the 64x64 matrix preset
+        std::string remote_id;
+        for (const auto& h : hosts_) {
+            if (!h.is_local && !h.is_nva_hub) {
+                remote_id = h.id;
+                break;
+            }
+        }
+        if (!remote_id.empty()) {
+            routes_.erase(std::remove_if(routes_.begin(), routes_.end(),
+                                         [&](const PatchRoute& r) { return r.is_block_link; }),
+                          routes_.end());
+            PatchRoute blk;
+            blk.id = gen_id("blk");
+            blk.is_block_link = true;
+            blk.channel_count = 64;
+            blk.color_index = next_wire_color_locked();
+            if (preset_index == 0) {
+                blk.src_host_id = remote_id;
+                blk.dst_host_id = "host_local";
+                blk.bidirectional = false;
+            } else if (preset_index == 1) {
+                blk.src_host_id = "host_local";
+                blk.dst_host_id = remote_id;
+                blk.bidirectional = true;
+            } else {
+                blk.src_host_id = "host_local";
+                blk.dst_host_id = remote_id;
+                blk.bidirectional = false;
+            }
+            routes_.push_back(std::move(blk));
+        }
+        sync_received_device_badges_locked();
+        sync_local_channel_routes_to_matrix_locked();
+        rebuild_peer_links_locked();
+    }
     matrix_.apply_preset(preset_index, 1, 0, 2);
+    mark_state_dirty();
 }
 
 bool AudioServerEngine::has_outgoing_route_to_locked(const std::string& dst_host_id) const {
