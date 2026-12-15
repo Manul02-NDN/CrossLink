@@ -1,44 +1,101 @@
-# CrossLink Controller
+# CrossLink — ULAC-256 Edition
 
-Єдиний кросплатформений (**Windows / macOS / Linux**) застосунок для керування мережевою аудіо- та MIDI-комутацією, кодуванням/декодуванням і всіма налаштуваннями екосистеми **CrossLink** (`CLAP v1` 64ch AoIP + `MIDI 2.0` + `Personal Monitor Bus` + `CrossLink Grid L2 0x88B6` 256ch) з нативним інтерфейсом на **C++20 + SDL3 (Metal / Direct3D 11 / Vulkan) + Custom Studio UI поверх Dear ImGui**.
+CrossLink передає до 256 каналів аудіо (48 / 96 kHz, 16 / 24 біт) по локальній мережі між Mac і Windows.
+Він складається з таких частин:
 
-## Можливості
-- **Повне нативне аудіо-ядро C++20 (`libcrosslink_core`) у єдиному застосунку**:
-  - Формати: `PCM 16`, `PCM 24`, `PCM 32f`, `FLAC 24 (План)`, `Opus LL (CELT 2.5 ms)`, `IMA-ADPCM`; частоти `44.1 / 48 / 96 / 192 kHz`, бітрейти `64..320 кбіт/с/кан.`, `2–64 кан.` (до `256 кан.` у Grid L2), CPU SIMD (`NEON / AVX2 / SSE4.2`).
-  - Протоколи: нативні `CLAP v1 (UDP)`, `CrossLink Grid (L2 0x88B6)`, `Personal Monitor Bus (UDP 5020)` + заплановані `AES67`, `SRT / ARQ`, `WebRTC ICE`, `Thunderbolt / USB Direct`.
-- **Затримка, захист і синхронізація**: `1..2000 мс` з точним степером `▲/▼` та користувацькими пресетами, `Авто / Фіксована`, `Feedback Loop Guard`, `XOR FEC + NACK + 1+1 Wi-Fi`, `AES-128 / DTLS (План)`, `Atomic Frame Lock`, `Underrun Prefill`, `Dual-NIC 1+1 Failover`, `MasterClock Kalman`, `ControlSync 3×`, `Grid L2 Master/Slave`, `PTPv2 / Word Clock / Adaptive PLL (План)`.
-- **Пристрої та NVA Hub**: фізичні інтерфейси ОС (CoreAudio / WASAPI + ASIO / ALSA), SHM DAW Bus (`CrossLinkAudioBus_v1`), комбіновані пристрої (із захистом від циклів і вибором Clock Source), віртуальні пристрої з інтерактивним набором каналів, розкривні списки каналів із міні-VU, віддалений `SRC` та LAN Auto-Discovery (`UDP 5021`).
-- **Комутація (Карта + 2-режимна Матриця)**:
-  - Суворі правила: `Пристрій → Блок` та `Блок ↔ Блок` (із захистом від `Пристрій → Пристрій`), безперетинний роутер кабелів (`Схема / Плавні`, 12 кольорів, інспектор дроту), магнітне прилипання блоків.
-  - Матриця: **`Мережа`** та **`Усередині блоку`** з вертикально повернутими заголовками, фільтрами виходів, `Стерео / Моно`, `MIDI Panic` і сценаріями.
-- **Моніторинг та Мобільне прев'ю**: контрольний мікшер (Main Mix / AoIP RX / будь-який пристрій), Monitor DSP-рек (`HPF`, `3-Band EQ`, `Compressor + Limiter`, `Reverb [План]`), 4 адаптивні KPI-картки, реалтайм-графік, `Тест каналу` + `Спайк`, та **Мобільна версія (iOS / Android прев'ю)** поруч із **Personal Monitor Bus (UDP 5020)**.
+- системний віртуальний аудіодрайвер:
+  - macOS — CoreAudio HAL;
+  - Windows — ASIO-міст; ядро WaveRT поки лише як вихідний код;
+- рушій CrossLinkEngine на `libulac256` v1.8.1-eth-certified;
+- студійна консоль CrossLink Studio.
+
+Архітектура описана в [docs/crosslink_architecture.md](docs/crosslink_architecture.md), результати перевірки — у
+[docs/crosslink_ulac_virtual_driver_report.md](docs/crosslink_ulac_virtual_driver_report.md).
+
+## Ліцензійна політика
+
+Тут лише власний код на нативних API ОС. Сторонніх компонентів 0, усі залежності — системні
+(див. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Не використовуються:
+
+- GPL / LGPL / AGPL;
+- Steinberg ASIO / VST SDK;
+- Qt, JUCE;
+- сторонні бінарні драйвери.
+
+Перевіряє це `scripts/check_license_compliance.{sh,ps1}` (входить у ctest).
 
 ## Збірка
 
-```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
-```
-
-## Віртуальні 64-канальні DAW-драйвери (`CrossLinkAudioBus_v1`)
-
-Збірка автоматично компілює нативний 64-канальний віртуальний аудіодрайвер, який зв'язує будь-яку DAW (Ableton Live, Reaper, Cubase, Logic Pro, Pro Tools, FL Studio, Studio One) із `CrossLink Controller` через lock-free shared-memory шину `CrossLinkAudioBus_v1`:
-
-* **Windows (`CrossLinkASIO.dll` → `CrossLink Virtual ASIO`, 64 In / 64 Out):**
-  * Інсталятор `CrossLink-Controller-*-Windows-x64-Setup.exe` реєструє драйвер автоматично.
-  * Для портативної збірки або ручної реєстрації запустіть від адміністратора `scripts\install_windows_asio.bat` (або `regsvr32 /s build\CrossLinkASIO.dll`).
-* **macOS (`CrossLinkAudio.driver` → `CrossLink Virtual 64ch`, Universal arm64 + x86_64):**
-  * Інсталятор `CrossLink-Controller-*-macOS-arm64.pkg` встановлює застосунок і драйвер автоматично.
-  * З локальної збірки запустіть `./scripts/install_macos_driver.command` (копіює у `/Library/Audio/Plug-Ins/HAL/CrossLinkAudio.driver` і перезапускає `coreaudiod`).
-* **Linux (`crosslink-audio-bridge` → `CrossLink-64ch`, JACK / PipeWire):**
-  * Запустіть `pw-jack ./build/crosslink-audio-bridge` (з `--pulse` для системного sink).
-
-## Запуск
+Потрібен `libulac256` поруч: `../LanVid/ulac256`, або передайте `-DULAC256_DIR=...`.
 
 ```bash
-./build/CrossLinkController                 # Нативний GUI CrossLink Controller (Metal / D3D11 / Vulkan)
-./build/CrossLinkController --demo          # Запуск із демо-студією (хости, iPhone, Pixel, NVA Hub, маршрути)
-./build/CrossLinkController --channel-test  # Із запущеним loopback-тестом кодування/декодування
-./build/CrossLinkController --headless      # Безвіконний режим (Linux / Windows / macOS)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 ```
+
+```bash
+cmake --build build && ctest --test-dir build
+```
+
+- **macOS:** Xcode Command Line Tools, arm64.
+- **Windows:** VS 2022 BuildTools x64 (Developer PowerShell), Ninja; MSVC збирає з `/arch:AVX2`.
+- **ASan + UBSan:** `-DCROSSLINK_ASAN=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo`. У Debug -O0 кодек не встигає в
+  реальному часі.
+
+Що виходить після збірки:
+
+| Файл | Що це |
+|---|---|
+| `crosslink_node` | консольний вузол TX / RX / Duplex / discovery |
+| `CrossLink Studio.app` / `CrossLinkStudio.exe` | UI |
+| `CrossLinkAudio.driver` | macOS HAL-драйвер |
+| `CrossLinkAsioV2.dll` | Windows ASIO-міст |
+
+## Встановлення драйверів
+
+Скрипти змінюють систему, тож запускайте їх **лише вручну**. Перед роботою вони перевіряють, що аудіо-застосунки
+закриті. Аудіосервіс не перезапускають без явної згоди, `bcdedit` не виконують ніколи.
+
+### Тест у REAPER: точні команди
+
+**macOS.** Закрийте REAPER та інші аудіо-застосунки, потім у Terminal з кореня репозиторію (одна команда):
+
+```bash
+sudo scripts/install_macos_driver.sh build-mac/CrossLinkAudio.driver
+```
+
+Скрипт скопіює бандл у `/Library/Audio/Plug-Ins/HAL` (стару версію збереже в
+`/Library/Audio/Plug-Ins/CrossLink-backups`) і перевірить підпис. Потім спитає, чи перезапускати `coreaudiod`; якщо
+відмовитися, драйвер підхопиться після виходу з сеансу або перезавантаження. У REAPER: *Preferences → Audio → Device*
+→ *CoreAudio* → вхід/вихід **CrossLink Audio**, потім запустіть `crosslink_node` або CrossLink Studio з
+`--source virtual` / `--sink virtual`. Видалення: `sudo scripts/uninstall_macos_driver.sh`.
+
+**Windows.** Закрийте REAPER, OBS та інші аудіо-застосунки, потім у PowerShell **від адміністратора** з кореня
+репозиторію (одна команда):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install_windows_driver.ps1 -Asio build-win\CrossLinkAsioV2.dll
+```
+
+Скрипт скопіює DLL у `%ProgramFiles%\CrossLink` (стару версію збереже як `.bak-<час>`) і зареєструє її через
+`regsvr32 /s`. `Audiosrv` не чіпає. У REAPER: *Options → Preferences → Audio → Device* → *ASIO* → **CrossLink ASIO
+(ULAC-256)**. Частоту й буфер вашого основного ASIO-інтерфейсу (наприклад, Fireface) це не змінює. Видалення:
+`powershell -ExecutionPolicy Bypass -File scripts\uninstall_windows_driver.ps1 -Asio`.
+
+**Windows, WaveRT (необов'язково).** Див. [driver/windows_wdm/README.md](driver/windows_wdm/README.md); потрібні WDK і
+підпис. Якщо ядерний драйвер встановлено, рушій сам відкриває `\\.\CrossLinkBus` (`WinKernelWaveRtBridge`) і мапить
+його шину; без драйвера він тихо працює через SHM Ring v2 (`bus=kernel` / `bus=shm` у рядку `CL_STAT`).
+
+## Параметри синхронізації (v1.0.0-ulac)
+
+| Параметр | CLI | `.clnk` | Значення |
+|---|---|---|---|
+| Розмір кадру N | `--frame 32\|48\|96\|192` | `frame_samples` | 0 = 1 мс (48 при 48 kHz, 96 при 96 kHz) |
+| Pre-warm SESSION + PTP | `--prewarm-ms N` | `prewarm_ms` | 0 = за транспортом: Ethernet / Jumbo 20 мс, Wi-Fi 200 мс |
+
+## Порти
+
+| Порт | Призначення |
+|---|---|
+| UDP 50210 | RX за замовчуванням |
+| UDP 50300 | discovery (маяки CLNK) |
+| 50217 | лише тести loopback |
