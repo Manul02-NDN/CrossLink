@@ -84,8 +84,17 @@ struct EngineConfig {
     uint32_t    duration_s = 0u;          /* headless runs: 0 = until stop() */
     uint32_t    rx_eof_timeout_ms = 0u;   /* v1.8.1: 0 = never leave on silence */
     uint32_t    tx_blackout_start_ms = 0u, tx_blackout_ms = 0u; /* test hook: suppress TX sends for a while */
+    uint16_t    frame_samples = 0u;       /* ULAC-256 frame N: 32 / 48 / 96 / 192 samples; 0 = 1 ms (48 or 96) */
+    uint32_t    prewarm_ms = 0u;          /* TX SESSION / PTP pre-warm before the first media: 0 = by transport
+                                             (Ethernet / Jumbo 20 ms, Wi-Fi 1200 200 ms), else 1..1000 ms */
 
-    uint16_t frame_size() const { return static_cast<uint16_t>(sample_rate >= 96000u ? 96u : 48u); } /* 1 ms */
+    uint16_t frame_size() const {
+        if (frame_samples == 32u || frame_samples == 48u || frame_samples == 96u || frame_samples == 192u) return frame_samples;
+        return static_cast<uint16_t>(sample_rate >= 96000u ? 96u : 48u); /* 1 ms */
+    }
+    /* duration of one frame (N / rate) */
+    int64_t  frame_ns() const { return static_cast<int64_t>(frame_size()) * 1000000000LL / static_cast<int64_t>(sample_rate); }
+    uint32_t prewarm_effective_ms() const { return prewarm_ms != 0u ? prewarm_ms : (transport == Transport::WiFi1200 ? 200u : 20u); }
     size_t   mtu_payload() const { return transport == Transport::Jumbo8900 ? 8900u : (transport == Transport::WiFi1200 ? 1200u : 1472u); }
     bool     tx_active() const { return mode == Mode::TX || mode == Mode::Duplex; }
     bool     rx_active() const { return mode == Mode::RX || mode == Mode::Duplex; }
@@ -110,8 +119,10 @@ struct EngineStatus {
     bool        driver_ready = false;      /* the virtual driver's heartbeat is live */
     bool        driver_installed = false;  /* the driver bundle / ASIO registration exists */
     uint32_t    driver_io_clients = 0u;
+    uint8_t     bus_backend = 0u;          /* 0 none, 1 kernel WaveRT bus (\\.\CrossLinkBus), 2 SHM ring v2 */
     double      driver_clock_ppm = 0.0;    /* driver sample clock vs host monotonic */
     double      device_clock_ppm = 0.0;    /* physical device clock vs host monotonic */
+    char        device_info[96] = {};      /* physical device: backend, sharing mode, rate, burst */
     uint64_t    xruns = 0u;                /* device + SHM ring under/overruns */
     /* TX */
     uint64_t tx_frames = 0u, tx_packets = 0u, tx_repairs = 0u, tx_send_fail = 0u;
@@ -127,6 +138,14 @@ struct EngineStatus {
     double   rx_wire_mbps = 0.0, rx_pkt_s = 0.0;
     double   fill_min_ms = 0.0, fill_cur_ms = 0.0, fill_target_ms = 0.0;
     double   pll_ppm = 0.0;
+    bool     pll_active = false;           /* RX with ASRC Auto PI-PLL (Bypass: no PLL, pll_ppm = 0) */
+    /* ring servos: rate vs the host clock and the lowest ring fill of the last stat period (source ring for TX,
+       sink ring for RX; ms) */
+    double   tx_servo_ppm = 0.0, tx_src_fill_min_ms = 0.0;
+    double   rx_sink_servo_ppm = 0.0, rx_sink_fill_min_ms = 0.0;
+    uint64_t tx_late_sends = 0u;           /* frames whose read + encode took longer than half a frame (sent late) */
+    uint64_t tx_src_trimmed = 0u;          /* source samples dropped when the TX gate first opened (backlog above the start level) */
+    uint64_t rx_sink_align_skips = 0u;     /* playout frames not written while waiting for the sink consumer's phase */
     double   rtt_us = 0.0;
     double   calibrated_ms = 0.0;
     uint16_t rx_channels = 0u;

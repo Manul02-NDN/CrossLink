@@ -6,10 +6,15 @@
  *      LIVE L0 BIT-EXACT with max_err 0;
  *   C) 96 kHz 64 ch Cauchy 25 %: bit-exact;
  *   D) ADAPTIVE (v2 container, AIMD) 32 ch: frames complete, max_err 0 on exact frames.
+ *   E) 96 kHz, frame N = 32 / 48 / 96 / 192 (0.33 .. 2 ms), 64 ch, TX blackout 300 ms: exactly one LINK_GAP, recovery
+ *      to LIVE L0 BIT-EXACT, max_err 0; the frame clock follows N / rate (TX frame count over the run within 3 % of
+ *      run time / frame time) and the LOCKED target stays 12.00 ms whatever N is (no "1 frame = 1 ms" anywhere).
  */
 #include "cl_engine.hpp"
+#include "cl_preset.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <thread>
 
@@ -24,6 +29,8 @@ struct Run {
     bool saw_gap = false;
     EngineState final_state = EngineState::Idle;
     double live_target_ms = 0.0;
+    uint64_t tx_live_frames = 0u; /* TX frames when the run ended (stat period 250 ms) */
+    double run_s = 0.0;
 };
 
 Run run(EngineConfig base, uint32_t seconds, uint32_t blackout_start_ms, uint32_t blackout_ms) {
@@ -45,12 +52,15 @@ Run run(EngineConfig base, uint32_t seconds, uint32_t blackout_start_ms, uint32_
     Run out;
     if (!rx.start(r)) { std::printf("rx start failed: %s\n", rx.status().message); ++fails; return out; }
     if (!tx.start(t)) { std::printf("tx start failed: %s\n", tx.status().message); ++fails; rx.stop(); return out; }
-    const auto t_end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    const auto t_start = std::chrono::steady_clock::now();
+    const auto t_end = t_start + std::chrono::seconds(seconds);
     while (std::chrono::steady_clock::now() < t_end) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         if (rx.status().state == EngineState::LinkGap) out.saw_gap = true;
     }
     out.final_state = rx.status().state; /* live state while the stream runs */
+    out.tx_live_frames = tx.status().tx_frames;
+    out.run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     out.live_target_ms = rx.status().fill_target_ms;
     tx.stop();                            /* TX publishes its final counters at exit, then sends BYE */
     std::this_thread::sleep_for(std::chrono::milliseconds(400)); /* RX drains the playout buffer */
@@ -73,6 +83,23 @@ void report(const char *name, const Run &r) {
 } /* namespace */
 
 int main() {
+    {
+        /* .clnk keys of D18: frame_samples and prewarm_ms survive save / load; the effective values follow transport */
+        EngineConfig p;
+        p.frame_samples = 192u;
+        p.prewarm_ms = 37u;
+        PatchMap tx{}, rx{};
+        const std::string text = preset_to_text(p, tx, rx);
+        EngineConfig q;
+        std::string err;
+        const bool ok = preset_from_text(text, q, tx, rx, err);
+        std::printf("PRESET_KEYS ok=%d frame_samples=%u prewarm_ms=%u\n", ok ? 1 : 0, static_cast<unsigned>(q.frame_samples), q.prewarm_ms);
+        CHECK(ok && q.frame_samples == 192u && q.prewarm_ms == 37u, "preset round trip: %s", err.c_str());
+        EngineConfig w;
+        w.transport = Transport::WiFi1200;
+        EngineConfig e;
+        CHECK(w.prewarm_effective_ms() == 200u && e.prewarm_effective_ms() == 20u, "prewarm by transport %u / %u", w.prewarm_effective_ms(), e.prewarm_effective_ms());
+    }
     EngineConfig c;
     c.channels = 256u;
     c.quality = Quality::L0;
@@ -116,6 +143,30 @@ int main() {
     report("LOOP_D_ADAPTIVE_32CH", e);
     CHECK(e.rx.rx_complete > 3000u && e.rx.rx_max_err == 0 && e.rx.rx_mismatch == 0u, "D complete %llu max_err %d mismatch %llu",
           static_cast<unsigned long long>(e.rx.rx_complete), e.rx.rx_max_err, static_cast<unsigned long long>(e.rx.rx_mismatch));
+
+    for (const uint16_t n : { uint16_t{ 32u }, uint16_t{ 48u }, uint16_t{ 96u }, uint16_t{ 192u } }) {
+        EngineConfig ce = c;
+        ce.sample_rate = 96000u;
+        ce.channels = 64u;
+        ce.frame_samples = n;
+        Run g = run(ce, 5u, 2500u, 300u);
+        char name[64];
+        std::snprintf(name, sizeof(name), "LOOP_E_96K_N%u_BLACKOUT_300MS", static_cast<unsigned>(n));
+        report(name, g);
+        const double frame_ms = 1000.0 * n / 96000.0;
+        /* TX frames counted from the TX start (after its 20 ms pre-warm) to the end of the run, published every 250 ms */
+        const double expect = (g.run_s * 1000.0 - 20.0) / frame_ms;
+        const double ratio = static_cast<double>(g.tx_live_frames) / expect;
+        std::printf("LOOP_E_TIMING N=%u frame=%.4f ms run=%.3f s tx_frames_live=%llu expected=%.0f ratio=%.4f fill_target=%.2f ms\n",
+                    static_cast<unsigned>(n), frame_ms, g.run_s, static_cast<unsigned long long>(g.tx_live_frames), expect, ratio, g.live_target_ms);
+        CHECK(g.saw_gap && g.rx.rx_link_gaps == 1u, "E N=%u link_gaps %llu saw %d", static_cast<unsigned>(n), static_cast<unsigned long long>(g.rx.rx_link_gaps), g.saw_gap ? 1 : 0);
+        CHECK(g.rx.rx_max_err == 0 && g.rx.rx_mismatch == 0u, "E N=%u max_err %d", static_cast<unsigned>(n), g.rx.rx_max_err);
+        CHECK(g.final_state == EngineState::LiveL0BitExact, "E N=%u state %s", static_cast<unsigned>(n), state_name(g.final_state));
+        CHECK(g.rx.rx_complete - g.rx.rx_exact <= g.rx.rx_link_gaps, "E N=%u non-exact complete %llu", static_cast<unsigned>(n),
+              static_cast<unsigned long long>(g.rx.rx_complete - g.rx.rx_exact));
+        CHECK(ratio > 0.92 && ratio < 1.03, "E N=%u frame clock ratio %.4f", static_cast<unsigned>(n), ratio);
+        CHECK(std::fabs(g.live_target_ms - 12.0) < 0.05, "E N=%u target %.3f ms", static_cast<unsigned>(n), g.live_target_ms);
+    }
 
     std::printf("%s test_engine_loopback failures=%d\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails == 0 ? 0 : 1;

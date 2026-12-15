@@ -6,8 +6,9 @@
  *                StudioHarmonicMix (channels 1..255) plus a sample-index ramp (channel 256) into the tx ring.
  *   --role in    "an application records from CrossLink Multitrack": every IO cycle reads B frames from the rx ring,
  *                locks onto the ramp and compares channels 1..255 sample by sample with the reference.
+ *   --role duplex both in one IO cycle on one clock (a DAW that plays and records through the driver at once).
  *
- * Usage: cl_shm_host --role out|in [--buffer B (32..2048, default 256)] [--seconds S (default 30)] [--log-ms 1000]
+ * Usage: cl_shm_host --role out|in|duplex [--buffer B (32..2048, default 256)] [--seconds S (default 30)] [--log-ms 1000]
  * Output: one CL_SHM_HOST line per log period and a CL_SHM_HOST_FINAL line; exit code 0 = no error (in: max_err 0
  * no ramp discontinuity and no rx underrun while audio flowed; out: no tx overrun after the engine started reading).
  * Gaps (stream stopped: ramp and all channels 0) are counted apart from errors.
@@ -37,18 +38,23 @@ void on_sig(int) { g_stop.store(true); }
 }
 
 int main(int argc, char **argv) {
-    bool out = true;
+    bool out = true, in = false;
     long B = 256;
     double seconds = 30.0;
     int log_ms = 1000;
     for (int i = 1; i < argc; ++i) {
         auto next = [&]() -> const char * { return i + 1 < argc ? argv[++i] : ""; };
-        if (std::strcmp(argv[i], "--role") == 0) out = std::strcmp(next(), "in") != 0;
+        if (std::strcmp(argv[i], "--role") == 0) {
+            const char *r = next();
+            out = std::strcmp(r, "in") != 0;
+            in = std::strcmp(r, "out") != 0;
+        }
         else if (std::strcmp(argv[i], "--buffer") == 0) B = std::max(32L, std::min(2048L, std::atol(next())));
         else if (std::strcmp(argv[i], "--seconds") == 0) seconds = std::atof(next());
         else if (std::strcmp(argv[i], "--log-ms") == 0) log_ms = std::max(100, std::atoi(next()));
-        else { std::printf("usage: cl_shm_host --role out|in [--buffer B] [--seconds S] [--log-ms MS]\n"); return 2; }
+        else { std::printf("usage: cl_shm_host --role out|in|duplex [--buffer B] [--seconds S] [--log-ms MS]\n"); return 2; }
     }
+    const char *role = out && in ? "duplex" : (out ? "out" : "in");
     std::signal(SIGINT, on_sig);
     std::signal(SIGTERM, on_sig);
 
@@ -61,7 +67,7 @@ int main(int argc, char **argv) {
     ClShmHeader *h = bus.header();
     const uint32_t bit = 1u; /* multitrack IO */
     h->driver_channels.store(kCh, std::memory_order_release);
-    if (!out) h->rx.read_pos.store(h->rx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+    if (in) h->rx.read_pos.store(h->rx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
     h->driver_io_running.fetch_or(bit, std::memory_order_acq_rel);
     ulac::hal::promote_current_thread_rt(true);
 
@@ -107,7 +113,8 @@ int main(int argc, char **argv) {
                 ring_write(h, h->tx, kCh, static_cast<uint32_t>(B), [&](uint32_t c) -> const int32_t * { return buf.data() + static_cast<size_t>(c) * B; });
                 sent += static_cast<uint64_t>(B);
             }
-        } else if (engine) {
+        }
+        if (in && engine) {
             (void)ring_read(h, h->rx, kCh, static_cast<uint32_t>(B), [&](uint32_t c) -> int32_t * { return buf.data() + static_cast<size_t>(c) * B; });
             const int32_t *ramp = buf.data() + static_cast<size_t>(255u) * B;
             bool audio_in_cycle = false;
@@ -150,7 +157,7 @@ int main(int argc, char **argv) {
                 if (err_frame || jump) { last_err_cycle = cycles; clean_since = 0u; } else ++clean_since;
             }
             if (audio_in_cycle) rxu_last_audio = h->rx.underruns.load();
-        } else {
+        } else if (in) {
             h->rx.read_pos.store(h->rx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
         }
         pos += static_cast<uint64_t>(B);
@@ -159,8 +166,8 @@ int main(int argc, char **argv) {
             next_log += static_cast<int64_t>(log_ms) * 1000000LL;
             std::printf("CL_SHM_HOST role=%s t=%.1f s cycles=%llu engine=%d %s=%llu max_err=%d mismatched_samples=%llu rx_underruns=%llu tx_overruns=%llu "
                         "late_cycles=%llu worst_late=%.3f ms\n",
-                        out ? "out" : "in", static_cast<double>(now - t0) / 1e9, static_cast<unsigned long long>(cycles), engine ? 1 : 0,
-                        out ? "sent_frames" : "compared_frames", static_cast<unsigned long long>(out ? sent : compared), max_err,
+                        role, static_cast<double>(now - t0) / 1e9, static_cast<unsigned long long>(cycles), engine ? 1 : 0,
+                        in ? "compared_frames" : "sent_frames", static_cast<unsigned long long>(in ? compared : sent), max_err,
                         static_cast<unsigned long long>(mism_samples), static_cast<unsigned long long>(h->rx.underruns.load() - rxu_start),
                         static_cast<unsigned long long>(h->tx.overruns.load() - txo_start), static_cast<unsigned long long>(late_cycles),
                         static_cast<double>(worst_late_ns) / 1e6);
@@ -171,11 +178,12 @@ int main(int argc, char **argv) {
     /* underruns while audio flowed (those after the last audio cycle belong to the end of the stream) */
     const uint64_t rxu = synced && rxu_last_audio >= rxu0 ? rxu_last_audio - rxu0 : 0u;
     const uint64_t txo = engine_seen ? h->tx.overruns.load() - txo0 : 0u;
-    const bool ok = out ? (engine_seen && txo == 0u) : (synced && max_err == 0 && rxu == 0u && ramp_jumps == 0u);
-    std::printf("CL_SHM_HOST_FINAL role=%s buffer=%ld cycles=%llu %s=%llu first_audio_at=%.1f ms max_err=%d mismatched_samples=%llu "
+    const bool ok_out = engine_seen && txo == 0u, ok_in = synced && max_err == 0 && rxu == 0u && ramp_jumps == 0u;
+    const bool ok = (!out || ok_out) && (!in || ok_in);
+    std::printf("CL_SHM_HOST_FINAL role=%s buffer=%ld cycles=%llu sent_frames=%llu compared_frames=%llu first_audio_at=%.1f ms max_err=%d mismatched_samples=%llu "
                 "rx_underruns_while_audio=%llu ramp_jumps=%llu gaps=%llu gap_samples=%llu tx_overruns_after_engine=%llu late_cycles=%llu worst_late=%.3f ms last_error_at=%.3f s exact_frames_after_last_error=%llu first_index=%llu last_index=%llu result=%s\n",
-                out ? "out" : "in", B, static_cast<unsigned long long>(cycles), out ? "sent_frames" : "compared_frames",
-                static_cast<unsigned long long>(out ? sent : compared), static_cast<double>(first_audio_cycle) * static_cast<double>(B) / 48.0, max_err,
+                role, B, static_cast<unsigned long long>(cycles), static_cast<unsigned long long>(sent),
+                static_cast<unsigned long long>(compared), static_cast<double>(first_audio_cycle) * static_cast<double>(B) / 48.0, max_err,
                 static_cast<unsigned long long>(mism_samples), static_cast<unsigned long long>(rxu), static_cast<unsigned long long>(ramp_jumps),
                 static_cast<unsigned long long>(gaps), static_cast<unsigned long long>(gap_samples), static_cast<unsigned long long>(txo),
                 static_cast<unsigned long long>(late_cycles), static_cast<double>(worst_late_ns) / 1e6,

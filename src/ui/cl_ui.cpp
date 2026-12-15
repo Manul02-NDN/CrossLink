@@ -596,7 +596,7 @@ void StudioUi::draw_zone_codec(Canvas &c) {
         c.text({ rx + 84, ry, 116, 20 }, b, Font::Mono, col, Align::Right);
         ry += 22;
     };
-    row("PI-PLL", fmt("%+.3f ppm", st_.pll_ppm), kText);
+    row("PI-PLL", st_.pll_active ? fmt("%+.3f ppm", st_.pll_ppm) : std::string("1:1 bypass"), kText);
     row("Fill target", fmt("%.2f ms", st_.fill_target_ms), kText);
     row("Fill cur", fmt("%.2f ms", st_.fill_cur_ms), kText);
     row("Fill min", fmt("%.2f ms", st_.fill_min_ms), kText);
@@ -671,11 +671,13 @@ void StudioUi::draw(Canvas &c) {
     c.line(0, hs.y + 0.5f, w_, hs.y + 0.5f, kLine);
     const double mbps = st_.rx_wire_mbps > 0 ? st_.rx_wire_mbps : st_.tx_wire_mbps;
     const double pps = st_.rx_pkt_s > 0 ? st_.rx_pkt_s : st_.tx_pkt_s;
-    char b[512];
+    char b[512], pll[32];
+    if (st_.pll_active) std::snprintf(pll, sizeof(pll), "%+.3f ppm", st_.pll_ppm);
+    else std::snprintf(pll, sizeof(pll), "1:1 bypass");
     std::snprintf(b, sizeof(b),
-                  "Wire %.2f Mbps   %.0f pkt/s   Fill %.2f / %.2f / %.2f ms   PI-PLL %+.3f ppm   PTP RTT %.0f us   Exact %llu   Healed %llu   PLC %llu   "
+                  "Wire %.2f Mbps   %.0f pkt/s   Fill %.2f / %.2f / %.2f ms   PI-PLL %s   PTP RTT %.0f us   Exact %llu   Healed %llu   PLC %llu   "
                   "Underruns %llu   LINK_GAP %llu   CPU %.1f %%   RAM %.1f MB",
-                  mbps, pps, st_.fill_min_ms, st_.fill_cur_ms, st_.fill_target_ms, st_.pll_ppm, st_.rtt_us, static_cast<unsigned long long>(st_.rx_exact),
+                  mbps, pps, st_.fill_min_ms, st_.fill_cur_ms, st_.fill_target_ms, pll, st_.rtt_us, static_cast<unsigned long long>(st_.rx_exact),
                   static_cast<unsigned long long>(st_.rx_healed), static_cast<unsigned long long>(st_.rx_plc_frames), static_cast<unsigned long long>(st_.rx_underruns),
                   static_cast<unsigned long long>(st_.rx_link_gaps), st_.cpu_pct, st_.ram_mb);
     c.text({ 12, hs.y + 6, w_ - 24, 16 }, b, Font::Mono, kText);

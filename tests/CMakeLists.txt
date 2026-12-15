@@ -35,6 +35,12 @@ target_compile_options(test_engine_loopback PRIVATE ${CL_WARN})
 add_test(NAME test_engine_loopback COMMAND test_engine_loopback)
 set_tests_properties(test_engine_loopback PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 
+add_executable(test_clock_sync_0ppm test_clock_sync_0ppm.cpp)
+target_link_libraries(test_clock_sync_0ppm PRIVATE crosslink_engine)
+target_compile_options(test_clock_sync_0ppm PRIVATE ${CL_WARN})
+add_test(NAME test_clock_sync_0ppm COMMAND test_clock_sync_0ppm)
+set_tests_properties(test_clock_sync_0ppm PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
+
 if(NOT WIN32)
     add_test(NAME check_license_compliance
              COMMAND ${CMAKE_SOURCE_DIR}/scripts/check_license_compliance.sh ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR} ${ULAC256_DIR})

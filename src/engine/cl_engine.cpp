@@ -5,8 +5,9 @@
  * sources and sinks (virtual driver SHM ring, physical devices, test generator), the patchbay, meters, discovery,
  * Auto-Calibrate and the status model.
  *
- * Sample rate: ULAC-256 frames are 1 ms at both rates (N = 48 at 48 kHz, N = 96 at 96 kHz). The engine derives
- * every time <-> sample conversion from the stream rate. libulac256 itself is 48 kHz-centric in four constants
+ * Frames: N = 32 / 48 / 96 / 192 samples at 48 or 96 kHz (default 1 ms: 48 / 96). Every time <-> frame conversion
+ * in the engine uses the frame duration N / rate (TX frame clock, RX pull clock, warm-up, reorder depth, matrix
+ * slots, LINK_GAP 25 ms, start-of-playout timing); nothing assumes 1 frame = 1 ms. libulac256 itself is 48 kHz-centric in four constants
  * (PlayoutBuffer spike window 4 x 48000 smp, peak-hold 4 x 48000 smp, elastic fall 800 * frame / 48000, RX matrix
  * stale window 48000 smp); at 96 kHz they act on half the time span (2 s / 0.5 s). The PI-PLL works per frame and
  * is rate independent (PiPll::configure ignores the rate). See docs/crosslink_architecture.md.
@@ -14,6 +15,7 @@
 #include "cl_engine.hpp"
 
 #include "cl_audio_io.hpp"
+#include "cl_bus.hpp"
 #include "cl_net_util.hpp"
 #include "cl_protocol.hpp"
 #include "cl_testgen.hpp"
@@ -38,6 +40,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <thread>
@@ -95,16 +98,33 @@ int sanitize(EngineConfig &c) {
     fix(c.physical_channels, 1, 256);
     if (c.peer_port == 0u) { c.peer_port = 50210u; ++n; }
     if (c.listen_port == 0u) { c.listen_port = 50210u; ++n; }
+    if (c.frame_samples != 0u && c.frame_samples != 32u && c.frame_samples != 48u && c.frame_samples != 96u && c.frame_samples != 192u) { c.frame_samples = 0u; ++n; }
+    if (c.prewarm_ms > 1000u) { c.prewarm_ms = 1000u; ++n; }
     return n;
 }
 
 namespace {
 
-constexpr int64_t kFrameNs = 1000000; /* one ULAC-256 frame = 1 ms at 48 and 96 kHz */
-constexpr int64_t kGapNs = 25000000;  /* v1.8.0 LINK_GAP threshold */
-constexpr uint32_t kWarmFrames = 300u;
+constexpr int64_t kGapNs = 25000000;
+#if defined(_WIN32)
+/*
+ * Windows: the high-resolution waitable timer has periods (CPU power state / system timer state) in which it wakes the
+ * thread up to ~0.5 ms late. Measured in a 0 ppm loopback: during such a period every frame left ~45 us late
+ * (transit minimum 5-6 us -> ~50 us) and the PI-PLL read up to 11.6 ppm. The TX thread therefore sleeps until
+ * 0.8 frame before the send time and spins from the end of the encode to the send time (cost: the spun remainder of
+ * each frame, ~10-30 % of one core); elsewhere it sleeps until half a frame before and spins the last kSpinNs.
+ */
+constexpr int64_t kSendLeadNum = 4, kSendLeadDen = 5;
+constexpr bool kSendSpinAll = true;
+#else
+constexpr int64_t kSendLeadNum = 1, kSendLeadDen = 2;
+constexpr bool kSendSpinAll = false;
+#endif
+constexpr double kTransitTauNs = 10e9; /* low-pass of the PLL transit base, see media_phase_q8 */  /* v1.8.0 LINK_GAP threshold */
+constexpr int64_t kWarmNs = 300000000LL; /* RX: the first 300 ms of a stream fill the matrix, not the playout */
 
-int64_t frames_ns(uint64_t f) { return static_cast<int64_t>(f) * kFrameNs; }
+/* frames of `frame_ns` each that cover `ns` (at least 1) */
+uint32_t frames_for_ns(int64_t ns, int64_t frame_ns) { return static_cast<uint32_t>(std::max<int64_t>(1, (ns + frame_ns - 1) / frame_ns)); }
 
 /* ns -> Q8 samples at `rate` (split so ns * rate * 256 cannot overflow) */
 int64_t ns_to_q8(int64_t ns, uint32_t rate) {
@@ -130,6 +150,18 @@ struct SlidingMin {
         int64_t m = INT64_MAX;
         for (int i = 0; i < kB; ++i) if (id[i] >= 0 && b - id[i] < kB) m = std::min(m, mn[i]);
         return m;
+    }
+    /* median of the bucket minima in the window (INT64_MAX if empty): the minimum of each bucket rejects queueing
+       delay, the median across buckets rejects the rare fast outlier that would set the plain minimum for a whole
+       window and then drop out of it (steps of ~12 us on loopback, ~2 us for the median) */
+    int64_t median(int64_t t) const {
+        const int64_t b = t / bucket_ns;
+        int64_t v[kB];
+        int k = 0;
+        for (int i = 0; i < kB; ++i) if (id[i] >= 0 && b - id[i] < kB && mn[i] != INT64_MAX) v[k++] = mn[i];
+        if (k == 0) return INT64_MAX;
+        std::nth_element(v, v + k / 2, v + k);
+        return v[k / 2];
     }
 };
 
@@ -197,8 +229,7 @@ void set_msg(char (&d)[K], const char *fmt, ...) {
  */
 /*
  * Burst size of the audio clock side of a ring (the device / driver moves its IO buffer at once: 32..2048 samples).
- * The fill seen by the engine swings by one burst; the servo keeps the mean fill at half a burst + 2 frames so the
- * minimum never reaches zero. Peak-hold with a slow decay (~10 s) so a smaller buffer is followed.
+ * Peak-hold of the position step seen per frame period, with a slow decay (~10 s) so a smaller buffer is followed.
  */
 struct BurstMeter {
     uint64_t last = 0u;
@@ -215,21 +246,55 @@ struct BurstMeter {
         last_ns = now_ns;
         have = true;
     }
-    double target_frames(uint32_t n) const { return std::max(4.0, burst / static_cast<double>(n) * 0.5 + 2.0); }
 };
 
-struct ClockServo {
-    double ppm = 0.0;
-    double target = 0.0;
+/*
+ * Rate servo of a ring between the engine (one frame of N samples per frame period) and an audio clock that moves
+ * whole IO buffers at once (driver / device side: 32..2048 samples per burst).
+ *
+ * The fill is a sawtooth one IO buffer high, so its instantaneous value (or its mean, which depends on where in the
+ * sawtooth the stream started) says nothing about drift. The servo regulates the LOW POINT of the sawtooth: the
+ * minimum fill over windows of max(2 * max(IO, 4N), 3 * IO) samples, seen by the engine just before its own read /
+ * write (3 IO buffers: with N = 48 or 96 / 192 and IO = 2^k the burst phase against the frame clock repeats every
+ * 3 bursts, so a shorter window would see a different low point each time).
+ *   - target: min = 2N; dead band +/- N/2 (inside it the correction is 0);
+ *   - outside: 20 ppm per frame of error beyond the band, at most +/-100 ppm, on top of the feed-forward ppm of the
+ *     audio clock (driver / device clock vs the host clock). With a common clock the rate is exactly 0 ppm.
+ *   consumer (TX reads the source ring): min above the target -> read faster (+)
+ *   producer (RX writes the sink ring):  min below the target -> write faster (+)
+ * The start levels (TX gate, RX sink priming) are chosen so that the first minimum is already 2N .. 3N: nothing is
+ * moved into or out of the network playout buffer (D17 showed +IO/2 ms of RX fill creep with a mean-fill servo).
+ */
+constexpr double kMaxServoPpm = 5000.0;
+struct RingServo {
+    static constexpr double kGainPpmPerFrame = 20.0;
+    static constexpr double kMaxCorrPpm = 100.0;
     bool producer = false;
-    double update(double measured_ppm, double fill_frames) {
-        /* 1 frame off the target asks for 20 ppm; bounded to +/- 1000 ppm in total */
-        const double err = producer ? (target - fill_frames) : (fill_frames - target);
-        const double p = measured_ppm + 20.0 * err;
-        ppm = std::clamp(p, -1000.0, 1000.0);
+    double target_frames = 2.0;
+    double ppm = 0.0, corr = 0.0;
+    double win_min = 1e18, last_min = -1.0; /* samples */
+    uint64_t win_samples = 0u;
+    void reset() { ppm = 0.0; corr = 0.0; win_min = 1e18; last_min = -1.0; win_samples = 0u; }
+    /* once per frame period: fill in samples (before the engine's own read / write), io = burst size in samples */
+    double update(double measured_ppm, double fill, uint64_t io, uint32_t n) {
+        win_min = std::min(win_min, fill);
+        win_samples += n;
+        if (win_samples >= std::max<uint64_t>(2u * std::max<uint64_t>(io, 4u * static_cast<uint64_t>(n)), 3u * io)) {
+            last_min = win_min;
+            win_min = 1e18;
+            win_samples = 0u;
+            const double err = (last_min - target_frames * n) / n; /* frames */
+            const double e = err > 0.5 ? err - 0.5 : (err < -0.5 ? err + 0.5 : 0.0);
+            corr = std::clamp((producer ? -e : e) * kGainPpmPerFrame, -kMaxCorrPpm, kMaxCorrPpm);
+        }
+        /* +-5000 ppm = the DAC feed-forward range of the ULAC PI-PLL (PiPll::set_dac_ppm). Real consumers are not
+           all crystals near the nominal rate: the HDMI output of the studio PC's AMD GPU runs at +1857 ppm against the
+           host clock (WASAPI exclusive, IAudioClock); a +-1000 ppm rail left it short by 857 ppm (an xrun every ~5 s). */
+        ppm = std::clamp(measured_ppm + corr, -kMaxServoPpm, kMaxServoPpm);
         return ppm;
     }
 };
+
 
 /* RTT: minimum of the last 16 PTP-lite exchanges (a frame of TX work can delay one reply) */
 struct RttMin {
@@ -252,7 +317,8 @@ struct TxStat {
     uint64_t frames, packets, repairs, send_fail, xruns;
     double   wire_mbps, pkt_s;
     uint8_t  profile, fec_pct, link_down, running;
-    double   source_ppm;
+    double   source_ppm, servo_ppm, src_fill_min_ms;
+    uint64_t src_trimmed, late_sends;
     double   rtt_us;
     char     msg[96];
 };
@@ -262,9 +328,10 @@ struct RxStat {
     uint8_t  running;
     uint8_t  profile;
     uint16_t channels;
-    uint64_t frames, complete, exact, mismatch, healed, plc_frames, raw_lost, underruns, overruns, link_gaps, xruns, sink_primes;
+    uint64_t frames, complete, exact, mismatch, healed, plc_frames, raw_lost, underruns, overruns, link_gaps, xruns, sink_primes, sink_align_skips;
     int32_t  max_err;
-    double   wire_mbps, pkt_s, fill_min_ms, fill_cur_ms, fill_target_ms, pll_ppm, sink_ppm, rtt_us, calibrated_ms;
+    double   wire_mbps, pkt_s, fill_min_ms, fill_cur_ms, fill_target_ms, pll_ppm, sink_ppm, sink_servo_ppm, sink_fill_min_ms, rtt_us, calibrated_ms;
+    uint8_t  pll_on;
     char     msg[96];
 };
 
@@ -291,7 +358,7 @@ struct Engine::Impl {
     SeqLock<MeterSnapshot> tx_meter, rx_meter;
     std::atomic<bool> peak_reset_tx{false}, peak_reset_rx{false};
 
-    ShmMapping shm;
+    BusMapping shm; /* kernel WaveRT bus (Windows, when installed) or SHM ring v2 */
     bool shm_ok = false;
     AudioIo io;
     std::string last_error;
@@ -332,40 +399,83 @@ struct Source {
     uint32_t n = 48u;
     std::vector<int32_t> sys; /* "CrossLink System (2 ch)" output, summed into source channels 1-2 */
     bool gate_open = false;     /* start gate, see read() */
+    bool gate_aligned = false;  /* the gate has opened at least once in this stream */
     uint64_t gate_closes = 0u;  /* shortfalls after the gate had opened */
-    uint64_t burst_hint = 0u;   /* largest producer burst in frames (TX BurstMeter), for ring sources */
+    uint64_t burst_hint = 0u;   /* largest producer burst in samples (TX BurstMeter), for ring sources */
+    uint64_t trimmed = 0u;      /* samples dropped when the gate opened (backlog above the start level) */
+    uint64_t last_wpos = 0u;
+    bool have_wpos = false;
+
+    /*
+     * Start level of the gate, taken in the frame period right after a burst arrived. Bursts of IO samples then land
+     * every P = IO/N frame periods while one frame is read per period. Over the whole burst-phase cycle (q bursts for
+     * P = p/q) and with one frame period of timing jitter, at most floor(k * P) reads come before the k-th burst, and
+     * max_k (floor(k * P) - (k - 1) * P) = P (k = q). Starting at IO + 2N therefore leaves a minimum of 2N .. 3N before
+     * every burst: the RingServo target.
+     */
+    static uint64_t start_level(uint64_t io, uint32_t n) { return io + 2u * static_cast<uint64_t>(n); }
+    /* gate logic shared by the driver ring and the device rings; returns false while closed */
+    bool gate(ClShmRing &r, uint64_t io_n) {
+        const uint64_t w = r.write_pos.load(std::memory_order_acquire);
+        const bool burst_now = have_wpos && w != last_wpos;
+        last_wpos = w;
+        have_wpos = true;
+        uint64_t rd = r.read_pos.load(std::memory_order_acquire);
+        uint64_t avail = w >= rd ? w - rd : 0u;
+        const uint64_t level = start_level(io_n, n);
+        if (!gate_open && burst_now && avail >= level) {
+            /* every opening starts exactly at the start level: the first one drops audio queued before the stream
+               began; a re-opening after a shortfall drops what arrived late for the frames already sent as silence
+               (as the LOCKED playout skips late audio), so the latency stays constant instead of growing by an IO
+               buffer that the servo would then push into the receiver's playout buffer */
+            gate_open = true;
+            const uint64_t nr = w - level;
+            while (rd < nr && !r.read_pos.compare_exchange_weak(rd, nr, std::memory_order_acq_rel)) {}
+            trimmed += avail - level;
+            avail = level;
+            gate_aligned = true;
+        }
+        if (gate_open && avail < n) {
+            gate_open = false;
+            ++gate_closes;
+            return false;
+        }
+        return gate_open;
+    }
 
     bool clocked() const {
         if (kind == AudioSource::VirtualDriver) return shm != nullptr && driver_alive(*shm, monotonic_time_ns());
         return kind == AudioSource::Physical || kind == AudioSource::Loopback;
     }
-    double fill_frames() const {
-        if (kind == AudioSource::VirtualDriver && shm != nullptr) return static_cast<double>(ring_available(shm->tx)) / n;
-        if (ring != nullptr) return static_cast<double>(ring->available()) / n;
+    double fill_samples() const {
+        if (kind == AudioSource::VirtualDriver && shm != nullptr) return static_cast<double>(ring_available(shm->tx));
+        if (ring != nullptr) return static_cast<double>(ring->available());
         return 0.0;
+    }
+    /* burst size of the producer: the driver's IO buffer, else the measured burst (10 frames before the first one) */
+    uint64_t io_samples() const {
+        uint64_t io_n = 0u;
+        if (kind == AudioSource::VirtualDriver && shm != nullptr) io_n = shm->driver_io_frames.load(std::memory_order_relaxed);
+        io_n = std::max(io_n, burst_hint);
+        return io_n > 0u ? io_n : static_cast<uint64_t>(n) * 10u;
     }
     /* returns the frames that were really there (the rest is zero) */
     uint32_t read(int32_t *planar_src) {
         if (kind == AudioSource::VirtualDriver && shm != nullptr && !driver_alive(*shm, monotonic_time_ns())) {
             gate_open = false;
+            gate_aligned = false; /* a restarted driver is a new start */
             std::memset(planar_src, 0, static_cast<size_t>(src_ch) * n * sizeof(int32_t)); /* driver idle: silence */
             return 0u;
         }
         if (kind == AudioSource::VirtualDriver && shm != nullptr) {
-            /* start gate: the driver delivers whole IO buffers (up to 2048 frames) at once, the TX consumes one frame per
-               frame period. Reading starts only once one IO buffer + 2 frames are queued, and never consumes a partial
+            /* start gate: the driver delivers whole IO buffers (up to 2048 samples) at once, the TX consumes one frame
+               per frame period. Reading starts at the start level (see start_level()) and never consumes a partial
                frame: on a shortfall the gate closes (one frame of silence, no samples lost) and reopens at the same
-               level. The servo then holds the mean fill at half an IO buffer + 2 frames. */
-            const uint64_t avail = ring_available(shm->tx);
-            const uint64_t io = shm->driver_io_frames.load(std::memory_order_relaxed);
-            const uint64_t start = std::max<uint64_t>(io, n) + 2u * n;
-            if (!gate_open && avail >= start) gate_open = true;
-            if (gate_open && avail < n) {
-                gate_open = false;
-                ++gate_closes;
-                shm->tx.underruns.fetch_add(1u, std::memory_order_relaxed);
-            }
-            if (!gate_open) {
+               level. The RingServo then holds the low point of the fill at 2N. */
+            const uint64_t closes0 = gate_closes;
+            const bool open = gate(shm->tx, io_samples());
+            if (gate_closes != closes0) shm->tx.underruns.fetch_add(1u, std::memory_order_relaxed);
+            if (!open) {
                 std::memset(planar_src, 0, static_cast<size_t>(src_ch) * n * sizeof(int32_t));
                 return 0u;
             }
@@ -387,13 +497,8 @@ struct Source {
         if (ring != nullptr && ring->ready()) {
             /* same start gate for device / loopback captures, which also arrive in bursts (WASAPI: one device period,
                typically 10 ms; CoreAudio: one IO buffer). The burst size comes from the TX loop's BurstMeter. */
-            const uint64_t avail = ring->available();
-            /* before the BurstMeter has seen a burst, assume a 10 ms device period (WASAPI default, CoreAudio 512) */
-            const uint64_t burst = burst_hint > 0u ? burst_hint : static_cast<uint64_t>(n) * 10u;
-            const uint64_t start = std::max<uint64_t>(burst, n) + 2u * n;
-            if (!gate_open && avail >= start) gate_open = true;
-            if (gate_open && avail < n) { gate_open = false; ++gate_closes; }
-            if (!gate_open) {
+            /* before the BurstMeter has seen a burst: 10 frames (10 ms, the WASAPI default period) */
+            if (!gate(ring->ring(), io_samples())) {
                 std::memset(planar_src, 0, static_cast<size_t>(src_ch) * n * sizeof(int32_t));
                 return 0u;
             }
@@ -413,6 +518,7 @@ void Engine::Impl::tx_main() {
     const EngineConfig c = snap();
     const uint16_t CH = c.channels;
     const uint16_t N = c.frame_size();
+    const int64_t FNS = c.frame_ns(); /* one frame: N / RATE */
     const uint32_t RATE = c.sample_rate;
     const size_t P = c.mtu_payload();
     TxStat st{};
@@ -595,20 +701,28 @@ void Engine::Impl::tx_main() {
         return 1u + (k > 1u ? raw_send(1u, k - 1u) : 0u);
     };
 
-    /* pre-warm the RX: SESSION + PTP for 200 ms */
-    for (int k = 0; k < 10 && !stop.load(); ++k) {
-        send_session();
-        ulac::net::PtpLitePacket q{};
-        q.magic = ulac::net::kPtpMagic; q.type = 1u; q.seq = ptp_seq++; q.t1_ns = monotonic_time_ns();
-        uint8_t b[ulac::net::kPtpBytes];
-        ulac::net::serialize_ptp_packet(q, b);
-        udp.send_to(peer, b, sizeof(b));
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    /* pre-warm the RX: SESSION + PTP every 10 ms (at least twice) for prewarm_ms: by default 20 ms on Ethernet / Jumbo
+       (the RX sets the session up on the first SESSION datagram), 200 ms on Wi-Fi 1200 (wakes a power-saving radio) */
+    {
+        const int64_t pw_ns = static_cast<int64_t>(c.prewarm_effective_ms()) * 1000000LL;
+        const int64_t pw0 = monotonic_time_ns();
+        for (int k = 0; !stop.load(); ++k) {
+            const int64_t due = pw0 + static_cast<int64_t>(k) * 10000000LL;
+            if (k >= 2 && due >= pw0 + pw_ns) break;
+            ulac::hal::precise_wait_until(due, ulac::hal::kSpinNs);
+            send_session();
+            ulac::net::PtpLitePacket q{};
+            q.magic = ulac::net::kPtpMagic; q.type = 1u; q.seq = ptp_seq++; q.t1_ns = monotonic_time_ns();
+            uint8_t b[ulac::net::kPtpBytes];
+            ulac::net::serialize_ptp_packet(q, b);
+            udp.send_to(peer, b, sizeof(b));
+            drain(0);
+        }
+        ulac::hal::precise_wait_until(std::max(monotonic_time_ns(), pw0 + pw_ns), ulac::hal::kSpinNs);
         drain(0);
     }
 
-    ClockServo servo;
-    servo.target = 4.0; /* keep 4 frames of source audio queued (more for bursty sources, see BurstMeter) */
+    RingServo servo; /* consumer of the source ring */
     BurstMeter src_burst;
     /* drop what the source queued before the stream starts (pre-warm): start at the producer's position */
     if (src.shm != nullptr) src.shm->tx.read_pos.store(src.shm->tx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
@@ -625,6 +739,10 @@ void Engine::Impl::tx_main() {
     const int64_t bl1 = bl0 + static_cast<int64_t>(c.tx_blackout_ms) * 1000000LL;
     const int64_t t_end = c.duration_s > 0u ? t0 + static_cast<int64_t>(c.duration_s) * 1000000000LL : INT64_MAX;
     uint64_t f = 0u;
+    double src_fill_min = 1e18; /* source ring, samples, per stat period */
+    const int64_t send_lead_ns = FNS * kSendLeadNum / kSendLeadDen;
+    const int64_t send_spin_ns = kSendSpinAll ? FNS : ulac::hal::kSpinNs;
+    uint64_t late_sends = 0u;
     set_msg(st.msg, "TX %u ch %u Hz %u-bit -> %s:%u", CH, RATE, c.bit_depth, c.peer_ip.c_str(), c.peer_port);
 
     for (; !stop.load(std::memory_order_acquire); ++f) {
@@ -647,18 +765,27 @@ void Engine::Impl::tx_main() {
                 if (src.kind == AudioSource::VirtualDriver && src.shm != nullptr) src_burst.observe(src.shm->tx.write_pos.load(std::memory_order_acquire), monotonic_time_ns());
                 else if (src.ring != nullptr && src.ring->ready()) src_burst.observe(src.ring->ring().write_pos.load(std::memory_order_acquire), monotonic_time_ns());
                 src.burst_hint = static_cast<uint64_t>(src_burst.burst);
-                servo.target = src_burst.target_frames(N);
-                if (src.kind == AudioSource::VirtualDriver && src.shm != nullptr)
-                    servo.target = std::max(servo.target, static_cast<double>(src.shm->driver_io_frames.load(std::memory_order_relaxed)) / N * 0.5 + 2.0);
-                ppm = servo.update(meas, src.fill_frames());
+                if (src.gate_open) {
+                    const double fill = src.fill_samples();
+                    ppm = servo.update(meas, fill, src.io_samples(), N);
+                    src_fill_min = std::min(src_fill_min, fill);
+                } else {
+                    servo.reset(); /* waiting for the start level: run on the audio clock alone */
+                    ppm = meas;
+                }
                 st.source_ppm = meas;
+                st.servo_ppm = ppm;
             }
-            next_deadline += static_cast<int64_t>(std::llround(static_cast<double>(kFrameNs) / (1.0 + ppm * 1e-6)));
+            next_deadline += static_cast<int64_t>(std::llround(static_cast<double>(FNS) / (1.0 + ppm * 1e-6)));
         }
         const int64_t target = next_deadline;
         if (target >= t_end) break;
         drain(t0);
-        ulac::hal::precise_wait_until(target, ulac::hal::kSpinNs);
+        /* deterministic egress: wake half a frame early (kernel timer only), read and encode, then send exactly at the
+           frame deadline (spin). The receiver's transit base (arrival - capture pts) then no longer contains the
+           encode time, which depends on the content (silence encodes in ~50 us, 256 ch of audio in ~200 us) and
+           would reach the PI-PLL as phase steps whenever the music starts or stops. */
+        ulac::hal::precise_wait_until(target - send_lead_ns, 0);
         const int64_t now0 = monotonic_time_ns();
         beat();
 
@@ -734,6 +861,8 @@ void Engine::Impl::tx_main() {
             }
         }
         const uint32_t n_wire = static_cast<uint32_t>(zc ? ziov.size() : wire.size());
+        if (monotonic_time_ns() > target + 50000LL) ++late_sends; /* encode took more than the lead (+50 us) */
+        ulac::hal::precise_wait_until(target, send_spin_ns);
         const bool blackout = bl0 != 0 && now0 >= bl0 && now0 < bl1;
         uint32_t sent = 0u;
         if (!blackout) {
@@ -794,6 +923,10 @@ void Engine::Impl::tx_main() {
             st.fec_pct = adaptive ? cur.fec_overhead_pct : fec_pct_of(c.fec);
             st.link_down = link_down ? 1u : 0u;
             st.rtt_us = rtt.us();
+            st.src_fill_min_ms = src_fill_min < 1e17 ? src_fill_min / (RATE / 1000.0) : 0.0;
+            st.src_trimmed = src.trimmed;
+            st.late_sends = late_sends;
+            src_fill_min = 1e18;
             set_msg(st.msg, "TX %u ch L%u -> %s:%u%s", CH, st.profile, c.peer_ip.c_str(), c.peer_port, blackout ? " (blackout test)" : "");
             tx_stat.store(st);
             w_prev = now; l_pkts = pkts; l_bytes = bytes;
@@ -870,7 +1003,8 @@ void Engine::Impl::rx_main() {
         std::unique_ptr<ChronoRxMatrix> rx;
         std::unique_ptr<PlayoutBuffer> pb;
         uint16_t ch = 0u, N = 48u;
-        uint32_t rate = 48000u, reorder = 8u, target = 0u, start_margin = 0u;
+        uint32_t rate = 48000u, reorder = 8u, target = 0u, start_margin = 0u, warm_frames = 300u;
+        int64_t frame_ns = 1000000LL;
         int64_t N_q8 = 0;
         bool locked = true, verify = false;
         TestGenerator gen;
@@ -883,7 +1017,9 @@ void Engine::Impl::rx_main() {
         uint64_t win_complete = 0u, win_exact = 0u, win_mismatch = 0u, win_healed_mark = 0u, win_plc_mark = 0u, plc_frames = 0u;
         int32_t max_err = 0;
         SeqTrack seq;
-        SlidingMin transit{ 20000000LL };
+        SlidingMin transit{ 100000000LL }; /* (arrival - capture pts): 100 ms bucket minima over 2 s */
+        double transit_lp = 0.0;           /* the same, low-passed (tau kTransitTauNs) */
+        int64_t transit_lp_t = 0;
         uint32_t fill_min = 0xFFFFFFFFu;
         int64_t last_first_ns = 0, last_first_pts = 0;
         /* Auto-Calibrate */
@@ -907,8 +1043,7 @@ void Engine::Impl::rx_main() {
     const uint64_t sink_ovr0 = shm_h != nullptr ? shm_h->rx.overruns.load() : 0u; /* bus counters outlive streams */
     LocalRing *play = c.sink == AudioSink::Physical ? &io.playback() : nullptr;
     const uint16_t sink_ch = c.sink == AudioSink::Physical ? io.channels() : static_cast<uint16_t>(CL_SHM_MAX_CH);
-    ClockServo servo;
-    servo.target = 4.0;
+    RingServo servo; /* producer of the sink ring */
     servo.producer = true;
     BurstMeter sink_burst;
     Meter meter;
@@ -924,12 +1059,18 @@ void Engine::Impl::rx_main() {
         S.N = s.frame_size;
         S.rate = s.sample_rate;
         S.N_q8 = static_cast<int64_t>(S.N) * 256LL;
+        S.frame_ns = static_cast<int64_t>(S.N) * 1000000000LL / static_cast<int64_t>(S.rate);
+        S.warm_frames = frames_for_ns(kWarmNs, S.frame_ns);
         S.locked = c.buffer == BufferMode::Locked;
         S.buffer_ms = buffer_ms + static_cast<double>(av_delay_ms.load());
         const uint32_t smp_ms = S.rate / 1000u;
-        S.reorder = S.locked ? std::clamp(static_cast<uint32_t>(buffer_ms), 8u, 23u) - 3u : 40u;
-        if (S.locked && s.transport == static_cast<uint8_t>(Transport::Jumbo8900)) S.reorder = std::min<uint32_t>(S.reorder, 10u);
-        const uint32_t slots = std::max<uint32_t>(S.locked ? 16u : 48u, S.reorder + 3u);
+        /* reorder depth and matrix slots are time spans (v1.8.1: LOCKED buffer - 3 ms within 5..20 ms, Jumbo <= 10 ms,
+           ADAPTIVE 40 ms; slots >= 16 / 48 ms), converted to frames of this stream */
+        const auto ms_frames = [&](uint32_t ms) { return frames_for_ns(static_cast<int64_t>(ms) * 1000000LL, S.frame_ns); };
+        uint32_t reorder_ms = S.locked ? std::clamp(static_cast<uint32_t>(buffer_ms), 8u, 23u) - 3u : 40u;
+        if (S.locked && s.transport == static_cast<uint8_t>(Transport::Jumbo8900)) reorder_ms = std::min<uint32_t>(reorder_ms, 10u);
+        S.reorder = ms_frames(reorder_ms);
+        const uint32_t slots = std::max<uint32_t>(ms_frames(S.locked ? 16u : 48u), S.reorder + 3u);
         const size_t mtu = s.transport == static_cast<uint8_t>(Transport::Jumbo8900) ? 8900u : (s.transport == static_cast<uint8_t>(Transport::WiFi1200) ? 1200u : 1472u);
         const bool ghost = s.fec == static_cast<uint8_t>(Fec::Ghost) || s.profile == 0xFFu;
         S.rx = std::make_unique<ChronoRxMatrix>();
@@ -966,15 +1107,35 @@ void Engine::Impl::rx_main() {
         had_session = true;
     };
 
+    auto frames_ns = [&](uint64_t f) { return static_cast<int64_t>(f) * S.frame_ns; };
+
     auto ref_index = [&](uint64_t f) -> size_t {
         /* the TX numbers generator frames from its seq_base: frame index = f - seq_base / N */
         const uint64_t g = f - S.s.seq_base / S.N;
         return static_cast<size_t>(g % S.ref_hash.size());
     };
 
+    /*
+     * Media phase for the PI-PLL. The transit base is the median of the 100 ms minima of (arrival - capture pts) over
+     * 2 s (the TX sends each frame exactly at its deadline, so this is the network path alone). A constant clock offset
+     * between the machines appears as a slope (followed with a constant lag, which is no frequency error); noise
+     * appears as small steps. The PLL's tracking gear (wn ~ 0.6 rad/s) turns a 5 us step into ~3 ppm, so the base is
+     * also low-passed (first order, tau 10 s): a step becomes a slope of step / tau (2 us -> 0.2 ppm), drift tracking
+     * is unchanged.
+     */
     auto media_phase_q8 = [&](int64_t t) {
-        const int64_t m = S.transit.get(t);
-        if (m != INT64_MAX) S.held_transit = m;
+        const int64_t m = S.transit.median(t);
+        if (m != INT64_MAX) {
+            if (S.transit_lp_t == 0) S.transit_lp = static_cast<double>(m);
+            else if (t > S.transit_lp_t) {
+                /* while the PLL is in its wide acquisition gear (first 2.5..3.5 s) the base settles fast (tau 0.5 s);
+                   from 4 s on it is smoothed with tau 10 s */
+                const double tau = t - S.t0 < 4000000000LL ? 0.5e9 : kTransitTauNs;
+                S.transit_lp += (static_cast<double>(m) - S.transit_lp) * (1.0 - std::exp(-static_cast<double>(t - S.transit_lp_t) / tau));
+            }
+            S.transit_lp_t = std::max(S.transit_lp_t, t);
+            S.held_transit = static_cast<int64_t>(std::llround(S.transit_lp));
+        }
         const int64_t media_ns = t - S.held_transit - S.complete_offset - S.pts0;
         const int64_t v = ns_to_q8(media_ns, S.rate) - static_cast<int64_t>(S.next_pop - S.first_f - 1u) * S.N_q8;
         return static_cast<int32_t>(std::clamp<int64_t>(v, -4000000LL, 4000000LL));
@@ -999,7 +1160,7 @@ void Engine::Impl::rx_main() {
         }
         if (!full) ++S.plc_frames;
         S.prev_incomplete = !full;
-        if (S.next_pop >= S.first_f + kWarmFrames) {
+        if (S.next_pop >= S.first_f + S.warm_frames) {
             S.pb->push_frame(S.pcm.data(), 0u, 0);
             if (S.pb->in_link_gap() && full) {
                 int32_t ph_next = 0;
@@ -1022,23 +1183,48 @@ void Engine::Impl::rx_main() {
         ++S.next_pop;
     };
 
-    int64_t pull_period_ns = kFrameNs;
+    int64_t pull_period_ns = 1000000LL; /* set per session: one frame */
     int64_t next_pull_t = 0;
     /*
      * Sink ring priming: the audio clock side consumes a whole IO buffer at once. When the playout starts, and after
-     * every consumer underrun, the ring is topped up with silence to the servo target (half an IO buffer + 2 frames
-     * above one buffer) so the first bursts find a full buffer; the servo then holds it there.
+     * every consumer underrun, the ring is topped up with silence in the frame period right after a consumption.
+     * Consumptions of IO = P * N samples then come every P frame periods while one frame is written per period; over
+     * the burst-phase cycle and with one frame period of timing jitter, the k-th consumption finds at least
+     * floor(k * P) - 1 writes, i.e. at most one frame less than it takes. Topping up to 3N leaves a minimum of 2N .. 3N
+     * after every consumption: the RingServo target, nothing to correct. Until the first consumption is seen the playout
+     * frames are not written (the consumer plays nothing yet; at most one IO buffer at the start of a stream).
      */
     bool sink_primed = false;
-    uint64_t sink_under_seen = 0u;
-    std::vector<int32_t> zero_frame(96u, 0); /* one lane of the largest frame (96 samples at 96 kHz) */
-    uint64_t sink_primes = 0u;
-    auto prime_sink = [&](void *base, ClShmRing &R, uint32_t chans) {
-        const uint64_t u = R.underruns.load(std::memory_order_relaxed);
-        if (sink_primed && u == sink_under_seen) return;
-        uint64_t io = shm_h != nullptr ? shm_h->driver_io_frames.load(std::memory_order_relaxed) : 0u;
-        if (io == 0u) io = static_cast<uint64_t>(sink_burst.burst);
-        const uint64_t want = io + static_cast<uint64_t>(std::max(servo.target, 4.0) * S.N);
+    uint64_t sink_rd_seen = 0u, sink_under_seen = 0u;
+    bool sink_seen = false;
+    std::vector<int32_t> zero_frame(192u, 0); /* one lane of the largest frame (N = 192) */
+    double sink_fill_min = 1e18; /* sink ring, samples, per stat period */
+    uint64_t sink_primes = 0u, sink_align_skips = 0u;
+    double sink_meas = 0.0;
+    auto sink_io = [&]() -> uint64_t {
+        uint64_t v = shm_h != nullptr ? shm_h->driver_io_frames.load(std::memory_order_relaxed) : 0u;
+        v = std::max<uint64_t>(v, static_cast<uint64_t>(sink_burst.burst));
+        return v > 0u ? v : static_cast<uint64_t>(S.N) * 10u;
+    };
+    /* returns false when this frame must not be written (waiting for the consumer's phase) */
+    auto sink_prepare = [&](void *base, ClShmRing &R, uint32_t chans) {
+        const uint64_t rd = R.read_pos.load(std::memory_order_acquire), u = R.underruns.load(std::memory_order_relaxed);
+        const bool consumed = sink_seen && (rd != sink_rd_seen || u != sink_under_seen);
+        const bool underrun = sink_seen && u != sink_under_seen;
+        sink_seen = true;
+        sink_rd_seen = rd;
+        sink_under_seen = u;
+        if (underrun) sink_primed = false;
+        const uint64_t iob = sink_io();
+        const double fill = static_cast<double>(ring_available(R));
+        if (sink_primed) {
+            const double p = servo.update(sink_meas, fill, iob, S.N);
+            sink_fill_min = std::min(sink_fill_min, fill);
+            S.pb->set_dac_ppm(static_cast<int32_t>(std::lround(p)));
+            return true;
+        }
+        if (!consumed) { ++sink_align_skips; return false; }
+        const uint64_t want = 3u * static_cast<uint64_t>(S.N);
         uint64_t have = ring_available(R);
         while (have + S.N <= want) {
             ring_write(base, R, chans, S.N, [&](uint32_t) -> const int32_t * { return zero_frame.data(); });
@@ -1046,8 +1232,24 @@ void Engine::Impl::rx_main() {
             ++sink_primes;
         }
         sink_primed = true;
-        sink_under_seen = R.underruns.load(std::memory_order_relaxed);
+        servo.reset();
+        return true;
     };
+    /* clock of the sink's consumer (feed-forward of the sink RingServo) and its burst size; per frame period */
+    auto sink_clock_update = [&]() {
+        double meas = 0.0;
+        if (shm_h != nullptr && driver_alive(*shm_h, monotonic_time_ns())) {
+            uint64_t a = 0u;
+            int64_t b = 0, q32 = 0;
+            if (clock_read(shm_h->clock, a, b, q32) && q32 > 0) meas = (1e9 / S.rate / (static_cast<double>(q32) / 4294967296.0) - 1.0) * 1e6;
+            sink_burst.observe(shm_h->rx.read_pos.load(std::memory_order_acquire), monotonic_time_ns());
+        } else if (play != nullptr) {
+            meas = io.device_clock_ppm();
+            sink_burst.observe(play->ring().read_pos.load(std::memory_order_acquire), monotonic_time_ns());
+        }
+        sink_meas = meas;
+    };
+
     auto sink_write = [&]() {
         /* playout -> patchbay -> sink */
         const PatchMap pm = owner->rx_patch().snapshot();
@@ -1059,15 +1261,17 @@ void Engine::Impl::rx_main() {
         if (shm_h != nullptr) {
             /* only while a virtual device does IO (nobody consumes otherwise: no overrun counting) */
             const uint32_t dch = std::min<uint32_t>(oc, CL_SHM_MAX_CH);
-            if (shm_h->driver_io_running.load(std::memory_order_acquire) != 0u) {
-                prime_sink(shm_h, shm_h->rx, dch);
-                ring_write(shm_h, shm_h->rx, dch, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
+            if (shm_h->driver_io_running.load(std::memory_order_acquire) != 0u && driver_alive(*shm_h, monotonic_time_ns())) {
+                if (sink_prepare(shm_h, shm_h->rx, dch))
+                    ring_write(shm_h, shm_h->rx, dch, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
             } else {
                 sink_primed = false;
+                sink_seen = false;
+                servo.reset();
             }
         } else if (play != nullptr && play->ready()) {
-            prime_sink(play->base(), play->ring(), oc);
-            ring_write(play->base(), play->ring(), oc, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
+            if (sink_prepare(play->base(), play->ring(), oc))
+                ring_write(play->base(), play->ring(), oc, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
         }
     };
 
@@ -1079,42 +1283,21 @@ void Engine::Impl::rx_main() {
             ++lifetime_gaps;
             S.pb->enter_link_gap();
         }
-        if (!S.in_gap && S.started && S.pb->fill_samples() < S.N + 8u && S.next_pop >= S.max_f && t_nominal - S.last_rx_ns > kFrameNs) {
+        if (!S.in_gap && S.started && S.pb->fill_samples() < S.N + 8u && S.next_pop >= S.max_f && t_nominal - S.last_rx_ns > S.frame_ns) {
             pop_one();
             S.max_f = std::max(S.max_f, S.next_pop - 1u);
         }
         S.pb->set_media_phase_q8(media_phase_q8(t_nominal));
+        sink_clock_update();
         S.pb->pull_frame(S.dac.data());
         ++S.pulls;
         S.fill_min = std::min(S.fill_min, S.pb->fill_samples());
         sink_write();
     };
 
-    auto sink_ppm_update = [&]() {
-        double meas = 0.0, fill = 4.0;
-        if (shm_h != nullptr && driver_alive(*shm_h, monotonic_time_ns())) {
-            uint64_t a = 0u;
-            int64_t b = 0, q32 = 0;
-            if (clock_read(shm_h->clock, a, b, q32) && q32 > 0) meas = (1e9 / S.rate / (static_cast<double>(q32) / 4294967296.0) - 1.0) * 1e6;
-            fill = static_cast<double>(ring_available(shm_h->rx)) / S.N;
-            sink_burst.observe(shm_h->rx.read_pos.load(std::memory_order_acquire), monotonic_time_ns());
-        } else if (play != nullptr) {
-            meas = io.device_clock_ppm();
-            fill = static_cast<double>(play->available()) / S.N;
-            sink_burst.observe(play->ring().read_pos.load(std::memory_order_acquire), monotonic_time_ns());
-        } else {
-            return 0.0;
-        }
-        servo.target = sink_burst.target_frames(S.N);
-        if (shm_h != nullptr) servo.target = std::max(servo.target, static_cast<double>(shm_h->driver_io_frames.load(std::memory_order_relaxed)) / S.N * 0.5 + 2.0);
-        const double p = servo.update(meas, fill);
-        S.pb->set_dac_ppm(static_cast<int32_t>(std::lround(p)));
-        return meas;
-    };
-
     auto pump_dac = [&](int64_t now) {
         if (!S.on) return;
-        if (S.start_pending && now >= S.dac0) { S.start_pending = false; S.dac_on = true; next_pull_t = S.dac0; }
+        if (S.start_pending && now >= S.dac0) { S.start_pending = false; S.dac_on = true; next_pull_t = S.dac0; pull_period_ns = S.frame_ns; }
         if (!S.dac_on) return;
         while (now >= next_pull_t) { do_pull(next_pull_t); next_pull_t += pull_period_ns; }
     };
@@ -1131,7 +1314,7 @@ void Engine::Impl::rx_main() {
         fb.max_burst_len = static_cast<uint16_t>(std::min<uint64_t>(lost, 65535u));
         fb.jitter_p99_us = static_cast<uint16_t>(std::min<uint32_t>(S.win_iat_max, 65535u));
         fb.buffer_headroom_samples = static_cast<int32_t>(S.pb->fill_samples());
-        fb.buffer_pressure_pct = static_cast<uint16_t>(S.pops < 2u * kWarmFrames ? 0u : std::min<uint32_t>(100u, S.pb->target_delay_samples() * 100u / std::max<uint32_t>(1u, static_cast<uint32_t>(75u * S.rate / 1000u))));
+        fb.buffer_pressure_pct = static_cast<uint16_t>(S.pops < 2u * S.warm_frames ? 0u : std::min<uint32_t>(100u, S.pb->target_delay_samples() * 100u / std::max<uint32_t>(1u, static_cast<uint32_t>(75u * S.rate / 1000u))));
         uint8_t w[ulac::sync::kFeedbackBytes];
         ulac::sync::serialize_feedback(fb, w);
         udp.send_to(S.peer, w, sizeof(w));
@@ -1249,7 +1432,7 @@ void Engine::Impl::rx_main() {
         const int64_t now = monotonic_time_ns();
         if (S.on && S.started && ulac::sync::rx_eof_expired(now - S.last_rx_ns, c.rx_eof_timeout_ms)) end_session(false);
         if (S.on && S.started && now - S.last_rx_ns > kGapNs) st.state = static_cast<uint8_t>(EngineState::LinkGap);
-        if (S.on && S.dac_on && now - next_pull_t > kFrameNs) {
+        if (S.on && S.dac_on && now - next_pull_t > S.frame_ns) {
             /* held up: read the socket before catching up on pulls (v1.8.0) */
             for (;;) {
                 const uint32_t n = udp.recv_batch(dg, kBatch, storage, kSlot);
@@ -1258,9 +1441,8 @@ void Engine::Impl::rx_main() {
             }
         }
         if (S.on) {
-            const double sp = sink_ppm_update();
-            pull_period_ns = static_cast<int64_t>(std::llround(static_cast<double>(kFrameNs) / (1.0 + servo.ppm * 1e-6)));
-            st.sink_ppm = sp;
+            pull_period_ns = static_cast<int64_t>(std::llround(static_cast<double>(S.frame_ns) / (1.0 + servo.ppm * 1e-6)));
+            st.sink_ppm = sink_meas;
         }
         pump_dac(now);
         /* wait: until the next pull or 1 ms */
@@ -1341,7 +1523,14 @@ void Engine::Impl::rx_main() {
                 st.fill_cur_ms = S.pb->fill_samples() / smp_ms;
                 st.fill_min_ms = S.fill_min == 0xFFFFFFFFu ? 0.0 : S.fill_min / smp_ms;
                 st.fill_target_ms = S.pb->target_delay_samples() / smp_ms;
-                st.pll_ppm = static_cast<double>(S.pb->pll_integrator_q32()) * 1e6 / 4294967296.0;
+                /* ASRC Bypass plays 1:1: the PI-PLL step is not applied, its integrator runs open-loop (saturates) and
+                   means nothing; it is reported as 0 with pll_on = 0 */
+                st.pll_on = c.asrc == AsrcMode::AutoPll ? 1u : 0u;
+                st.pll_ppm = st.pll_on != 0u ? static_cast<double>(S.pb->pll_integrator_q32()) * 1e6 / 4294967296.0 : 0.0;
+                st.sink_servo_ppm = servo.ppm;
+                st.sink_fill_min_ms = sink_fill_min < 1e17 ? sink_fill_min / smp_ms : 0.0;
+                st.sink_align_skips = sink_align_skips;
+                sink_fill_min = 1e18;
                 st.rtt_us = rtt.us();
                 st.xruns = sink_xruns + (shm_h != nullptr ? shm_h->rx.overruns.load() - sink_ovr0 : 0u) + (play != nullptr ? play->xruns() : 0u);
                 S.fill_min = 0xFFFFFFFFu;
@@ -1487,7 +1676,7 @@ bool Engine::start(const EngineConfig &cfg_in) {
     const bool want_shm = (c.tx_active() && c.source == AudioSource::VirtualDriver) || (c.rx_active() && c.sink == AudioSink::VirtualDriver);
     I.shm_ok = false;
     if (want_shm) {
-        I.shm_ok = I.shm.open(nullptr, true);
+        I.shm_ok = I.shm.open(true);
         if (I.shm_ok) {
             ClShmHeader *h = I.shm.header();
             h->sample_rate.store(c.sample_rate, std::memory_order_release);
@@ -1562,7 +1751,8 @@ void Engine::set_config(const EngineConfig &in) {
                       old.primary_nic == c.primary_nic && old.secondary_nic == c.secondary_nic && old.peer_ip_b == c.peer_ip_b &&
                       old.source == c.source && old.sink == c.sink && old.physical_device == c.physical_device &&
                       old.physical_backend == c.physical_backend && old.physical_channels == c.physical_channels &&
-                      old.duration_s == c.duration_s && old.tx_blackout_ms == c.tx_blackout_ms;
+                      old.duration_s == c.duration_s && old.tx_blackout_ms == c.tx_blackout_ms &&
+                      old.frame_samples == c.frame_samples && old.prewarm_ms == c.prewarm_ms;
     {
         std::lock_guard<std::mutex> g(impl_->cfg_m);
         impl_->cfg = c;
@@ -1590,7 +1780,7 @@ EngineStatus Engine::status() const {
     const EngineConfig c = I.snap();
     s.running = running();
     s.driver_installed = virtual_driver_installed();
-    ClShmHeader *h = I.shm_ok ? const_cast<ShmMapping &>(I.shm).header() : nullptr;
+    ClShmHeader *h = I.shm_ok ? I.shm.header() : nullptr;
     if (h == nullptr) {
         /* probe without creating: the driver may be running with the engine stopped */
         ShmMapping probe;
@@ -1600,6 +1790,7 @@ EngineStatus Engine::status() const {
             probe.close();
         }
     } else {
+        s.bus_backend = static_cast<uint8_t>(I.shm.backend());
         s.driver_ready = driver_alive(*h, monotonic_time_ns());
         s.driver_io_clients = h->driver_io_running.load();
         uint64_t a = 0u;
@@ -1607,6 +1798,7 @@ EngineStatus Engine::status() const {
         if (clock_read(h->clock, a, b, q32) && q32 > 0) s.driver_clock_ppm = (1e9 / c.sample_rate / (static_cast<double>(q32) / 4294967296.0) - 1.0) * 1e6;
     }
     s.device_clock_ppm = I.io.is_open() ? I.io.device_clock_ppm() : 0.0;
+    if (I.io.is_open()) std::snprintf(s.device_info, sizeof(s.device_info), "%s", I.io.describe().c_str());
     /* capture / playback rings are already in t.xruns / r.xruns (per stream); add only device-level glitches */
     s.xruns = t.xruns + r.xruns + (I.io.is_open() ? I.io.device_xruns() : 0u);
     s.tx_frames = t.frames; s.tx_packets = t.packets; s.tx_repairs = t.repairs; s.tx_send_fail = t.send_fail;
@@ -1614,7 +1806,9 @@ EngineStatus Engine::status() const {
     s.rx_frames = r.frames; s.rx_complete = r.complete; s.rx_exact = r.exact; s.rx_mismatch = r.mismatch; s.rx_healed = r.healed;
     s.rx_plc_frames = r.plc_frames; s.rx_raw_lost = r.raw_lost; s.rx_sink_primes = r.sink_primes; s.rx_underruns = r.underruns; s.rx_overruns = r.overruns;
     s.rx_link_gaps = r.link_gaps; s.rx_max_err = r.max_err; s.rx_wire_mbps = r.wire_mbps; s.rx_pkt_s = r.pkt_s;
-    s.fill_min_ms = r.fill_min_ms; s.fill_cur_ms = r.fill_cur_ms; s.fill_target_ms = r.fill_target_ms; s.pll_ppm = r.pll_ppm;
+    s.fill_min_ms = r.fill_min_ms; s.fill_cur_ms = r.fill_cur_ms; s.fill_target_ms = r.fill_target_ms; s.pll_ppm = r.pll_ppm; s.pll_active = r.pll_on != 0u;
+    s.tx_servo_ppm = t.servo_ppm; s.tx_src_fill_min_ms = t.src_fill_min_ms; s.rx_sink_servo_ppm = r.sink_servo_ppm; s.rx_sink_fill_min_ms = r.sink_fill_min_ms;
+    s.tx_src_trimmed = t.src_trimmed; s.tx_late_sends = t.late_sends; s.rx_sink_align_skips = r.sink_align_skips;
     s.rtt_us = r.rtt_us; s.calibrated_ms = r.calibrated_ms; s.rx_channels = r.channels; s.rx_profile = r.profile;
     s.cpu_pct = p.cpu_pct;
     s.ram_mb = p.ram_mb;

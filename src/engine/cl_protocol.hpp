@@ -77,7 +77,7 @@ inline bool read_session(const uint8_t *p, size_t n, Session &s) {
     s.channels = get16(p + o); o += 2; s.frame_size = get16(p + o); o += 2; s.sample_rate = get32(p + o); o += 4;
     s.profile = p[o++]; s.fec = p[o++]; s.transport = p[o++]; s.test_signal = p[o++]; s.verify_ok = p[o++]; s.bit_depth = p[o++];
     s.stream_id = get32(p + o); o += 4; s.session_id = get32(p + o); o += 4; s.seq_base = get64(p + o);
-    return s.channels >= 1u && s.channels <= 256u && (s.frame_size == 48u || s.frame_size == 96u) &&
+    return s.channels >= 1u && s.channels <= 256u && (s.frame_size == 32u || s.frame_size == 48u || s.frame_size == 96u || s.frame_size == 192u) &&
            (s.sample_rate == 48000u || s.sample_rate == 96000u);
 }
 
