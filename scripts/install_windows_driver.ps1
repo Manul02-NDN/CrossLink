@@ -1,9 +1,7 @@
 # CrossLink drivers for Windows — controlled installer (run elevated, never runs by itself).
 #   -Asio <CrossLinkAsioV2.dll>   registers CrossLink ASIO (ULAC-256) (regsvr32: HKCR\CLSID + HKLM\SOFTWARE\ASIO)
-#   -WaveRT <package dir>         installs the signed CrossLink WaveRT kernel package (needs devcon.exe from the WDK
-#                                 to create the root device Root\CrossLinkWaveRT)
 # Safety: refuses while an audio host runs (REAPER, OBS, DAWs); never restarts Audiosrv; never runs bcdedit.
-param([string]$Asio = '', [string]$WaveRT = '', [switch]$Force)
+param([string]$Asio = '', [switch]$Force)
 $ErrorActionPreference = 'Stop'
 $id = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -27,17 +25,4 @@ if ($Asio) {
     if ($p.ExitCode -ne 0) { Write-Output "ERROR: regsvr32 failed ($($p.ExitCode))"; exit 4 }
     Write-Output "registered: CrossLink ASIO (ULAC-256) -> $target (HKLM\SOFTWARE\ASIO\CrossLink ASIO (ULAC-256))"
 }
-if ($WaveRT) {
-    $inf = Join-Path $WaveRT 'CrossLinkWaveRT.inf'
-    if (-not (Test-Path $inf)) { Write-Output "ERROR: $inf not found (build it with driver\windows_wdm\build_wdm.ps1)"; exit 2 }
-    $sig = Get-AuthenticodeSignature (Join-Path $WaveRT 'CrossLinkWaveRT.sys')
-    if ($sig.Status -ne 'Valid') {
-        Write-Output "NOTE: CrossLinkWaveRT.sys signature status: $($sig.Status). A test-signed driver only loads in TESTSIGNING mode,"
-        Write-Output '      which this script does not enable (bcdedit is left to the machine owner, see driver\windows_wdm\README.md).'
-    }
-    pnputil /add-driver $inf
-    $devcon = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Tools' -Recurse -Filter devcon.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
-    if ($devcon) { & $devcon.FullName install $inf 'Root\CrossLinkWaveRT' }
-    else { Write-Output 'driver package staged; create the device with: devcon install CrossLinkWaveRT.inf Root\CrossLinkWaveRT (devcon.exe is part of the WDK)' }
-}
-if (-not $Asio -and -not $WaveRT) { Write-Output 'usage: install_windows_driver.ps1 -Asio <CrossLinkAsioV2.dll> | -WaveRT <package dir>' }
+if (-not $Asio) { Write-Output 'usage: install_windows_driver.ps1 -Asio <CrossLinkAsioV2.dll>' }

@@ -5,7 +5,7 @@ CrossLink передає до 256 каналів аудіо (48 / 96 kHz, 16 / 2
 
 - системний віртуальний аудіодрайвер:
   - macOS — CoreAudio HAL;
-  - Windows — ASIO-міст; ядро WaveRT поки лише як вихідний код;
+  - Windows — ASIO-міст (плюс WASAPI і SHM Ring v2 у рушії);
 - рушій CrossLinkEngine на `libulac256` v1.8.1-eth-certified;
 - студійна консоль CrossLink Studio.
 
@@ -81,16 +81,32 @@ powershell -ExecutionPolicy Bypass -File scripts\install_windows_driver.ps1 -Asi
 (ULAC-256)**. Частоту й буфер вашого основного ASIO-інтерфейсу (наприклад, Fireface) це не змінює. Видалення:
 `powershell -ExecutionPolicy Bypass -File scripts\uninstall_windows_driver.ps1 -Asio`.
 
-**Windows, WaveRT (необов'язково).** Див. [driver/windows_wdm/README.md](driver/windows_wdm/README.md); потрібні WDK і
-підпис. Якщо ядерний драйвер встановлено, рушій сам відкриває `\\.\CrossLinkBus` (`WinKernelWaveRtBridge`) і мапить
-його шину; без драйвера він тихо працює через SHM Ring v2 (`bus=kernel` / `bus=shm` у рядку `CL_STAT`).
+Ядерного драйвера WaveRT у `main` немає: його нескомпільований вихідний код збережено в локальній гілці
+`draft/windows-wdm`.
 
-## Параметри синхронізації (v1.0.0-ulac)
+### Прямий слот для нашої DAW
+
+DAW підключається до власного екземпляра рушія через окремий іменований слот шини, тож ніколи не конкурує зі
+встановленим `CrossLinkAudio.driver` або `CrossLinkAsioV2.dll` за позиції системного слота:
+
+```bash
+crosslink_node --mode duplex --peer <IP> --source virtual --sink virtual --shm-name CrossLink_DAW_Direct
+```
+
+У CrossLink Studio той самий вибір — сегмент **SYS BUS / DAW BUS** у зоні I/O; у `.clnk` — ключ `shm_name`.
+У вільних байтах 896-байтного заголовка `cl_virtual_shm.h` рушій ~100 разів/с публікує через seqlock блок
+телеметрії (`engine_state`, `wire_mbps_x100`, `fill_cur_us`, `pll_ppm_x1000`, `fec_healed`, `plc_frames`,
+`underruns`, `link_gaps`, `peer_count`, `telem_flags`); DAW читає його за O(1) функцією `telemetry_read()`.
+DAW публікує `daw_active_tx_mask[4]` (`daw_mask_publish()`): рушій шле цифровий нуль (0 біт/с у ULAC-256) на
+всіх каналах поза маскою. Зсуви всіх кілець не змінились, тож драйвери v1.0.0 сумісні з цим заголовком.
+
+## Параметри синхронізації (v1.0.1-ulac)
 
 | Параметр | CLI | `.clnk` | Значення |
 |---|---|---|---|
 | Розмір кадру N | `--frame 32\|48\|96\|192` | `frame_samples` | 0 = 1 мс (48 при 48 kHz, 96 при 96 kHz) |
 | Pre-warm SESSION + PTP | `--prewarm-ms N` | `prewarm_ms` | 0 = за транспортом: Ethernet / Jumbo 20 мс, Wi-Fi 200 мс |
+| Слот шини | `--shm-name NAME` | `shm_name` | порожньо = системний слот драйверів; `CrossLink_DAW_Direct` = DAW |
 
 ## Порти
 

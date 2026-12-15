@@ -60,3 +60,9 @@ if(WIN32 AND CROSSLINK_BUILD_DRIVERS)
              COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File ${CMAKE_SOURCE_DIR}/scripts/check_license_compliance.ps1
                      -Source ${CMAKE_SOURCE_DIR} -Build ${CMAKE_BINARY_DIR} -Ulac ${ULAC256_DIR})
 endif()
+
+add_executable(test_daw_direct_slot test_daw_direct_slot.cpp)
+target_link_libraries(test_daw_direct_slot PRIVATE crosslink_engine)
+target_compile_options(test_daw_direct_slot PRIVATE ${CL_WARN})
+add_test(NAME test_daw_direct_slot COMMAND test_daw_direct_slot)
+set_tests_properties(test_daw_direct_slot PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)

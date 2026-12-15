@@ -103,7 +103,6 @@ bool windows_driver_registered() {
     HKEY k = nullptr;
     bool ok = false;
     if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO\\CrossLink Virtual ASIO", 0, KEY_READ, &k) == ERROR_SUCCESS) { ok = true; RegCloseKey(k); }
-    if (!ok && RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\CrossLinkWaveRT", 0, KEY_READ, &k) == ERROR_SUCCESS) { ok = true; RegCloseKey(k); }
     return ok;
 #else
     return false;

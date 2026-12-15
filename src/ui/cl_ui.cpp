@@ -3,6 +3,7 @@
 #include "cl_audio_io.hpp"
 #include "cl_net_util.hpp"
 #include "cl_preset.hpp"
+#include "crosslink/cl_virtual_shm.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -255,6 +256,10 @@ void StudioUi::build() {
         y += bh + 6;
         segs("io.output", 2, x + 70, y, 100, bh, { "VIRTUAL", "DEVICE", "NONE" }, [this](size_t i) { cfg_.sink = static_cast<AudioSink>(i); apply(); },
              [this](size_t i) { return cfg_.sink == static_cast<AudioSink>(i); });
+        /* virtual-driver bus slot: the installed drivers' system slot, or the direct slot of our DAW */
+        segs("io.bus", 2, x + 394, y, 74, bh, { "SYS BUS", "DAW BUS" },
+             [this](size_t i) { cfg_.shm_name = i == 0u ? std::string() : std::string(CL_SHM_DAW_DIRECT); apply(); },
+             [this](size_t i) { return (i == 0u) == cfg_.shm_name.empty(); });
         y += bh + 6;
         segs("io.signal", 2, x + 70, y, 100, bh, { "SILENCE", "SINE 1K", "HARMONIC", "CH-ID" },
              [this](size_t i) { cfg_.test_signal = static_cast<TestSignal>(i); apply(); },

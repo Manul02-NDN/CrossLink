@@ -13,7 +13,7 @@ CrossLink передає до 256 каналів аудіо по локальн�
  │ віртуальний драйвер  │ ───── tx / sys_tx ──────▶ │ CrossLinkEngine  TX          │
  │  macOS: HAL plug-in  │                           │  джерело → patchbay → кодек  │──┐
  │  Windows: ASIO-міст  │ ◀──────── rx ──────────── │ CrossLinkEngine  RX          │  │ UDP: ULAC-256 v3
- │  Windows: WaveRT*    │                           │  кодек → playout → patchbay  │◀─┘ (Eth 1472 / Wi-Fi 1200 /
+ │  DAW: слот DAW_Direct│                           │  кодек → playout → patchbay  │◀─┘ (Eth 1472 / Wi-Fi 1200 /
  └──────────────────────┘                           └──────────────────────────────┘     Jumbo 8900), RAID-6 / Cauchy
                                                              ▲                            / Ghost FEC, PTP-lite
                                                              │ EngineStatus (seqlock)
@@ -22,15 +22,27 @@ CrossLink передає до 256 каналів аудіо по локальн�
                                                     │       UI         │ Direct2D+DirectWrite, 60 FPS
                                                     └──────────────────┘
 ```
-`*` WaveRT — лише вихідний код (немає WDK), див. нижче.
+Драйвери працюють із системним слотом шини, наша DAW — з окремим слотом `CrossLink_DAW_Direct` (`--shm-name`).
 
 ## 1. Шина SHM v2 (`include/crosslink/cl_virtual_shm.h`)
 
-Це єдиний контракт між драйвером і рушієм. Заголовок C99/C++20 компілюється у трьох режимах:
+Це єдиний контракт між драйвером (або DAW) і рушієм. Заголовок C99/C++20 компілюється у двох режимах:
 
 - C++ (`std::atomic`);
-- C11;
-- режим ядра `CL_SHM_KERNEL` (`volatile`).
+- C11.
+
+Слоти: `""` — системний (`/crosslink_shm_v2`, `Local\CrossLinkShmV2`); іменований слот `NAME` —
+`/NAME` або `Local\NAME` (літери, цифри, `_`, `-`, до 30 символів; `shm_platform_name()`).
+
+Заголовок має 896 байт. У колишньому вирівнювальному заповненні лежать:
+
+| Зсув | Поле | Пише |
+|---|---|---|
+| 32..63 | `daw_active_tx_mask[4]` | DAW |
+| 112 | `daw_mask_valid` | DAW |
+| 148..191 | блок телеметрії (`telem_seq` + 10 полів) | рушій, ~100 Гц, seqlock |
+
+Зсуви кілець (`rx` 320, `tx` 512, `sys_tx` 704) не змінились, що перевіряє `static_assert`.
 
 Розкладка перевіряється `static_assert` і тестом `test_shm_ring`:
 
@@ -107,21 +119,10 @@ AudioServerPlugIn (CoreAudio HAL), власна реалізація інтер�
 **Реєстрація:** `scripts/install_windows_driver.ps1 -Asio <dll>` (elevated `regsvr32`). Скрипт перевіряє, що не
 запущені `reaper.exe`, `reaper_host32.exe`, `obs64.exe` тощо.
 
-### Windows, режим ядра — `driver/windows_wdm/` (лише вихідний код)
+### Windows, режим ядра
 
-Власний адаптер PortCls / WaveRT з двома парами кінцевих точок: «CrossLink System (2 ch)» і
-«CrossLink Multitrack».
-
-- **Шина:** `cl_kbus.cpp` тримає шину в non-paged pool у тій самій розкладці SHM v2 і відображає її в процес
-  рушія через `\\.\CrossLinkBus` (`IOCTL_CROSSLINK_MAP_BUS`).
-- **Потоки:** `cl_wavert.cpp` — циклічні буфери WaveRT; позиція = QPC від RUN; 1 мс `ExTimer` копіює дані
-  між буфером і шиною.
-- **Пакет:** `.inf`, `.vcxproj`, `build_wdm.ps1`, `sign_wdm_test.ps1`.
-- **Підпис:** скрипти ніколи не виконують `bcdedit`. Тестовий режим підпису власник машини вмикає вручну, для
-  релізу — attestation signing.
-- **Не скомпільовано:** WDK немає ні на Mac, ні на studio-pc.
-- **Не реалізовано в рушії:** відкриття шини ядра через IOCTL. Рушій поки відкриває лише користувацьку
-  іменовану секцію, яку використовує ASIO-міст.
+Ядерного драйвера WaveRT у `main` немає. Його нескомпільований вихідний код (PortCls / WaveRT, шина в non-paged
+pool, `\\.\CrossLinkBus`) збережено в локальній архівній гілці `draft/windows-wdm`.
 
 ## 3. CrossLinkEngine (`src/engine/`)
 

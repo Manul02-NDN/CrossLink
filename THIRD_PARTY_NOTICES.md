@@ -21,8 +21,6 @@ None. No third-party source code, binary library, SDK header or driver is includ
   documented COM-style interface; no Apple sample code (e.g. *NullAudio*) is copied.
 * **ASIO host interface (Windows bridge):** the `IASIO` vtable layout is declared in the project's own header from the
   publicly documented binary interface. No file of the Steinberg ASIO SDK is used or redistributed.
-* **WaveRT / PortCls (Windows kernel driver):** built against Microsoft's WDK headers (part of the Windows build tools,
-  not redistributed).
 
 ## Sanitizer builds only
 

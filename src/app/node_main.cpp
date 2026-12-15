@@ -7,7 +7,7 @@
  *                  [--av-delay-ms 0..500] [--source gen|virtual|device|loopback] [--sink virtual|device|none]
  *                  [--signal silence|sine|mix|chid] [--device NAME] [--backend asio|wasapi-shared|wasapi-exclusive]
  *                  [--device-ch N] [--nic IP] [--nic2 IP] [--peer2 IP] [--name NAME] [--preset FILE.clnk]
- *                  [--frame 32|48|96|192] [--prewarm-ms 1..1000]
+ *                  [--frame 32|48|96|192] [--prewarm-ms 1..1000] [--shm-name NAME (e.g. CrossLink_DAW_Direct)]
  *                  [--duration S] [--auto-calibrate] [--tx-blackout START_MS:LEN_MS] [--discover S] [--log-ms N]
  *
  * Prints one CL_STAT line per --log-ms (default 1000) and a CL_SUMMARY line at the end.
@@ -91,6 +91,7 @@ int main(int argc, char **argv) {
         else if (eq(a, "--name")) c.node_name = next();
         else if (eq(a, "--frame")) c.frame_samples = static_cast<uint16_t>(std::atoi(next()));
         else if (eq(a, "--prewarm-ms")) c.prewarm_ms = static_cast<uint32_t>(std::atoi(next()));
+        else if (eq(a, "--shm-name")) c.shm_name = next();
         else if (eq(a, "--duration")) c.duration_s = static_cast<uint32_t>(std::atoi(next()));
         else if (eq(a, "--auto-calibrate")) calib = true;
         else if (eq(a, "--discover")) discover_s = std::atof(next());
@@ -159,7 +160,7 @@ int main(int argc, char **argv) {
                     static_cast<unsigned long long>(s.rx_raw_lost), static_cast<unsigned long long>(s.rx_underruns), static_cast<unsigned long long>(s.rx_overruns),
                     static_cast<unsigned long long>(s.rx_link_gaps), s.rx_wire_mbps, s.rx_pkt_s, s.fill_min_ms, s.fill_cur_ms, s.fill_target_ms, s.pll_ppm, s.pll_active ? "" : "(bypass)",
                     s.tx_servo_ppm, s.tx_src_fill_min_ms, s.rx_sink_servo_ppm, s.rx_sink_fill_min_ms,
-                    static_cast<unsigned long long>(s.tx_src_trimmed), static_cast<unsigned long long>(s.rx_sink_align_skips), static_cast<unsigned long long>(s.tx_late_sends), s.rtt_us, s.driver_ready ? 1 : 0, s.bus_backend == 1u ? "kernel" : (s.bus_backend == 2u ? "shm" : "none"), s.device_clock_ppm, static_cast<unsigned long long>(s.xruns), s.cpu_pct, s.ram_mb, s.message);
+                    static_cast<unsigned long long>(s.tx_src_trimmed), static_cast<unsigned long long>(s.rx_sink_align_skips), static_cast<unsigned long long>(s.tx_late_sends), s.rtt_us, s.driver_ready ? 1 : 0, s.bus_name[0] != '\0' ? s.bus_name : "none", s.device_clock_ppm, static_cast<unsigned long long>(s.xruns), s.cpu_pct, s.ram_mb, s.message);
         std::fflush(stdout);
     }
     s = e.status();

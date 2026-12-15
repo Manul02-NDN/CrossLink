@@ -87,6 +87,13 @@ public:
         return true;
     }
 
+    /* opens a logical slot: "" / nullptr = the system slot of the installed drivers, else e.g. "CrossLink_DAW_Direct" */
+    bool open_slot(const char *logical, bool create) {
+        char nm[64];
+        if (!shm_platform_name(logical, nm, sizeof(nm))) return false;
+        return open(nm, create);
+    }
+
     void close() {
 #if defined(_WIN32)
         if (base_ != nullptr) UnmapViewOfFile(base_);

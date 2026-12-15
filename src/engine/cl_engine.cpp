@@ -15,7 +15,6 @@
 #include "cl_engine.hpp"
 
 #include "cl_audio_io.hpp"
-#include "cl_bus.hpp"
 #include "cl_net_util.hpp"
 #include "cl_protocol.hpp"
 #include "cl_testgen.hpp"
@@ -100,6 +99,10 @@ int sanitize(EngineConfig &c) {
     if (c.listen_port == 0u) { c.listen_port = 50210u; ++n; }
     if (c.frame_samples != 0u && c.frame_samples != 32u && c.frame_samples != 48u && c.frame_samples != 96u && c.frame_samples != 192u) { c.frame_samples = 0u; ++n; }
     if (c.prewarm_ms > 1000u) { c.prewarm_ms = 1000u; ++n; }
+    {
+        char nm[64];
+        if (!c.shm_name.empty() && !shm_platform_name(c.shm_name.c_str(), nm, sizeof(nm))) { c.shm_name.clear(); ++n; }
+    }
     return n;
 }
 
@@ -358,7 +361,7 @@ struct Engine::Impl {
     SeqLock<MeterSnapshot> tx_meter, rx_meter;
     std::atomic<bool> peak_reset_tx{false}, peak_reset_rx{false};
 
-    BusMapping shm; /* kernel WaveRT bus (Windows, when installed) or SHM ring v2 */
+    ShmMapping shm; /* SHM ring v2: system slot or a named direct slot (EngineConfig::shm_name) */
     bool shm_ok = false;
     AudioIo io;
     std::string last_error;
@@ -374,6 +377,7 @@ struct Engine::Impl {
     void tx_main();
     void rx_main();
     void disc_main();
+    void publish_telemetry(const EngineConfig &c);
     EngineConfig snap() const { std::lock_guard<std::mutex> g(cfg_m); return cfg; }
     /* engine heartbeat for the virtual driver (it renders silence when the engine is gone) */
     void beat() {
@@ -483,6 +487,14 @@ struct Source {
             const uint32_t c = std::min<uint32_t>(std::max<uint32_t>(drv_ch, 1u), src_ch);
             const uint32_t got = ring_read(shm, shm->tx, c, n, [planar_src, this](uint32_t k) { return planar_src + static_cast<size_t>(k) * n; });
             if (c < src_ch) std::memset(planar_src + static_cast<size_t>(c) * n, 0, static_cast<size_t>(src_ch - c) * n * sizeof(int32_t));
+            /* Silent-Skip: a DAW on its direct slot publishes which outputs are assigned and not muted; every other
+               channel goes out as digital zero, which ULAC-256 codes at 0 bps */
+            if (shm->daw_mask_valid.load(std::memory_order_acquire) != 0u) {
+                for (uint32_t k = 0u; k < c; ++k) {
+                    const uint64_t bit = shm->daw_active_tx_mask[k >> 6u].load(std::memory_order_relaxed) >> (k & 63u);
+                    if ((bit & 1u) == 0u) std::memset(planar_src + static_cast<size_t>(k) * n, 0, static_cast<size_t>(n) * sizeof(int32_t));
+                }
+            }
             if (ring_available(shm->sys_tx) > 0u) {
                 sys.resize(static_cast<size_t>(CL_SHM_SYS_CH) * n);
                 (void)ring_read(shm, shm->sys_tx, CL_SHM_SYS_CH, n, [this](uint32_t k) { return sys.data() + static_cast<size_t>(k) * n; });
@@ -1592,7 +1604,7 @@ void Engine::Impl::disc_main() {
             uint8_t buf[256];
             std::string ip;
             for (int k = 0; k < 32; ++k) {
-                const int r = ds.recv(buf, sizeof(buf), ip, 50);
+                const int r = ds.recv(buf, sizeof(buf), ip, 10); /* 10 ms: the loop also publishes the SHM telemetry */
                 if (r <= 0) break;
                 proto::Beacon b{};
                 if (!proto::read_beacon(buf, static_cast<size_t>(r), b) || b.node_id == node_id) continue;
@@ -1609,9 +1621,10 @@ void Engine::Impl::disc_main() {
             const int64_t t = monotonic_time_ns();
             peers.erase(std::remove_if(peers.begin(), peers.end(), [t](const PeerInfo &p) { return t - p.last_seen_ns > 5000000000LL; }), peers.end());
         } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         beat();
+        publish_telemetry(c);
         if (now >= next_proc) {
             const auto s = ulac::hal::proc_sample();
             ProcStat p{};
@@ -1624,6 +1637,32 @@ void Engine::Impl::disc_main() {
         }
     }
     ds.close();
+}
+
+/* link telemetry in the bus header for a DAW on the slot (O(1) read, no sockets); same state logic as status() */
+void Engine::Impl::publish_telemetry(const EngineConfig &c) {
+    if (!shm_ok) return;
+    TxStat t{};
+    RxStat r{};
+    (void)tx_stat.load(t);
+    (void)rx_stat.load(r);
+    LinkTelemetry v{};
+    if (c.rx_active()) v.engine_state = r.state;
+    else if (t.running) v.engine_state = t.link_down ? CL_LINK_GAP : CL_LINK_LIVE;
+    else v.engine_state = t.frames > 0u ? CL_LINK_IDLE : CL_LINK_STARTING;
+    v.wire_mbps = (c.tx_active() ? t.wire_mbps : 0.0) + (c.rx_active() ? r.wire_mbps : 0.0);
+    v.fill_ms = c.rx_active() ? r.fill_cur_ms : 0.0;
+    v.pll_ppm = c.rx_active() ? r.pll_ppm : 0.0;
+    v.fec_healed = static_cast<uint32_t>(r.healed);
+    v.plc_frames = static_cast<uint32_t>(r.plc_frames);
+    v.underruns = static_cast<uint32_t>(r.underruns + t.xruns + r.xruns);
+    v.link_gaps = static_cast<uint32_t>(r.link_gaps);
+    {
+        std::lock_guard<std::mutex> g(peers_m);
+        v.peer_count = static_cast<uint32_t>(peers.size());
+    }
+    v.flags = (c.tx_active() ? CL_TELEM_TX : 0u) | (c.rx_active() ? CL_TELEM_RX : 0u) | (c.tx_active() && c.source == AudioSource::VirtualDriver ? CL_TELEM_MASK_APPLIED : 0u);
+    telemetry_publish(*shm.header(), v);
 }
 
 /* =================================================================================================== */
@@ -1676,7 +1715,7 @@ bool Engine::start(const EngineConfig &cfg_in) {
     const bool want_shm = (c.tx_active() && c.source == AudioSource::VirtualDriver) || (c.rx_active() && c.sink == AudioSink::VirtualDriver);
     I.shm_ok = false;
     if (want_shm) {
-        I.shm_ok = I.shm.open(true);
+        I.shm_ok = I.shm.open_slot(c.shm_name.c_str(), true);
         if (I.shm_ok) {
             ClShmHeader *h = I.shm.header();
             h->sample_rate.store(c.sample_rate, std::memory_order_release);
@@ -1752,7 +1791,7 @@ void Engine::set_config(const EngineConfig &in) {
                       old.source == c.source && old.sink == c.sink && old.physical_device == c.physical_device &&
                       old.physical_backend == c.physical_backend && old.physical_channels == c.physical_channels &&
                       old.duration_s == c.duration_s && old.tx_blackout_ms == c.tx_blackout_ms &&
-                      old.frame_samples == c.frame_samples && old.prewarm_ms == c.prewarm_ms;
+                      old.frame_samples == c.frame_samples && old.prewarm_ms == c.prewarm_ms && old.shm_name == c.shm_name;
     {
         std::lock_guard<std::mutex> g(impl_->cfg_m);
         impl_->cfg = c;
@@ -1784,13 +1823,13 @@ EngineStatus Engine::status() const {
     if (h == nullptr) {
         /* probe without creating: the driver may be running with the engine stopped */
         ShmMapping probe;
-        if (probe.open(nullptr, false)) {
+        if (probe.open_slot(c.shm_name.c_str(), false)) {
             s.driver_ready = driver_alive(*probe.header(), monotonic_time_ns());
             s.driver_io_clients = probe.header()->driver_io_running.load();
             probe.close();
         }
     } else {
-        s.bus_backend = static_cast<uint8_t>(I.shm.backend());
+        std::snprintf(s.bus_name, sizeof(s.bus_name), "%s", c.shm_name.empty() ? "system" : c.shm_name.c_str());
         s.driver_ready = driver_alive(*h, monotonic_time_ns());
         s.driver_io_clients = h->driver_io_running.load();
         uint64_t a = 0u;

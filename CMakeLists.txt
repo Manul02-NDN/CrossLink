@@ -55,7 +55,6 @@ endif()
 # CrossLinkEngine
 add_library(crosslink_engine STATIC
     src/engine/cl_engine.cpp
-    src/engine/cl_bus.cpp
     src/engine/cl_meter.cpp
     src/engine/cl_patchbay.cpp
     src/engine/cl_testgen.cpp

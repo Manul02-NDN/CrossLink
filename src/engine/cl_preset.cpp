@@ -50,6 +50,8 @@ std::string preset_to_text(const EngineConfig &c, const PatchMap &tx, const Patc
     o << "# frame_samples: 32 / 48 / 96 / 192, 0 = 1 ms; prewarm_ms: 0 = by transport (Ethernet / Jumbo 20 ms, Wi-Fi 200 ms)\n";
     o << "frame_samples = " << c.frame_samples << "\n";
     o << "prewarm_ms = " << c.prewarm_ms << "\n";
+    o << "# shm_name: virtual-driver bus slot, empty = system slot, e.g. CrossLink_DAW_Direct\n";
+    o << "shm_name = " << c.shm_name << "\n";
     o << "bit_depth = " << static_cast<int>(c.bit_depth) << "\n";
     o << "quality = " << static_cast<int>(c.quality) << "\n";
     o << "transport = " << static_cast<int>(c.transport) << "\n";
@@ -103,6 +105,7 @@ bool preset_from_text(const std::string &text, EngineConfig &out, PatchMap &tx_o
         else if (k == "sample_rate") c.sample_rate = static_cast<uint32_t>(iv);
         else if (k == "frame_samples") c.frame_samples = static_cast<uint16_t>(iv);
         else if (k == "prewarm_ms") c.prewarm_ms = static_cast<uint32_t>(iv);
+        else if (k == "shm_name") c.shm_name = v;
         else if (k == "bit_depth") c.bit_depth = static_cast<uint8_t>(iv);
         else if (k == "quality") c.quality = static_cast<Quality>(iv);
         else if (k == "transport") c.transport = static_cast<Transport>(iv);

@@ -1,6 +1,11 @@
 /*
- * CrossLink SHM Ring v2 — the shared-memory bus between the CrossLink virtual audio driver (macOS AudioServerPlugIn,
- * Windows ASIO bridge / WaveRT) and CrossLinkEngine. Plain C11 / C++20, no allocation, no locks in the audio path.
+ * CrossLink SHM Ring v2 — the shared-memory bus between a driver-side client (macOS AudioServerPlugIn, Windows ASIO
+ * bridge, or a DAW that maps a named direct slot such as "CrossLink_DAW_Direct") and CrossLinkEngine. Plain C11 /
+ * C++20, no allocation, no locks in the audio path.
+ *
+ * Slots: the installed drivers use the system slot (CL_SHM_NAME_POSIX / CL_SHM_NAME_WIN32). A DAW talks to its own
+ * engine instance through a named slot (crosslink_node --shm-name CrossLink_DAW_Direct), so it never competes with
+ * an installed driver for the SPSC positions of the system slot.
  *
  * Layout (one mapping, every block 64-byte aligned):
  *
@@ -27,11 +32,11 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__cplusplus)
+#include <cstring>
+#endif
 
-#if defined(CL_SHM_KERNEL)
-/* Windows kernel (driver/windows_wdm): no <atomic>; same layout, accessed with Interlocked / ReadAcquire / WriteRelease */
-#define CL_ATOMIC(T) volatile T
-#elif defined(__cplusplus)
+#if defined(__cplusplus)
 #include <atomic>
 #define CL_ATOMIC(T) std::atomic<T>
 #else
@@ -57,6 +62,27 @@ extern "C" {
 #define CL_SHM_STALE_NS        200000000LL            /* 200 ms without a heartbeat = the other side is gone */
 #define CL_SHM_NAME_POSIX      "/crosslink_shm_v2"
 #define CL_SHM_NAME_WIN32      "Local\\CrossLinkShmV2"
+#define CL_SHM_DAW_DIRECT      "CrossLink_DAW_Direct" /* logical name of the DAW direct slot (POSIX "/..", Win32 "Local\\..") */
+#define CL_SHM_MAX_NAME        30u                    /* logical slot name length (macOS PSHMNAMLEN 31 incl. the '/') */
+
+/* engine_state values of the telemetry block (= crosslink::EngineState); CL_LINK_OFFLINE is derived by the reader
+   when engine_heartbeat_ns is stale */
+#define CL_LINK_IDLE           0u
+#define CL_LINK_STARTING       1u
+#define CL_LINK_WAITING        2u
+#define CL_LINK_CALIBRATING    3u
+#define CL_LINK_LIVE_L0_EXACT  4u
+#define CL_LINK_LIVE           5u
+#define CL_LINK_FEC_HEALING    6u
+#define CL_LINK_CONCEALING     7u
+#define CL_LINK_GAP            8u
+#define CL_LINK_ERROR          9u
+#define CL_LINK_OFFLINE        255u
+
+/* telem_flags bits */
+#define CL_TELEM_TX            1u   /* the engine sends (DAW outputs -> network) */
+#define CL_TELEM_RX            2u   /* the engine receives (network -> DAW inputs) */
+#define CL_TELEM_MASK_APPLIED  4u   /* the engine honours daw_active_tx_mask (Silent-Skip) */
 
 /* One ring: positions on their own cache lines, then the planar lanes */
 typedef struct CL_ALIGN64 ClShmRing {
@@ -85,16 +111,35 @@ typedef struct CL_ALIGN64 ClShmHeader {
     uint64_t total_bytes;
     uint32_t max_channels;                      /* CL_SHM_MAX_CH */
     uint32_t ring_frames;                       /* CL_SHM_RING_FRAMES */
+    /* --- reserved bytes 32..63: written by the DAW (driver-side client), read by the engine --- */
+    CL_ATOMIC(uint64_t) daw_active_tx_mask[CL_SHM_MAX_CH / 64u]; /* DAW outputs that are assigned and not muted; the
+                                                    engine sends digital zero (ULAC-256 0 bps) on every other tx
+                                                    channel while daw_mask_valid != 0 */
 
     CL_ALIGN64 CL_ATOMIC(uint32_t) sample_rate;       /* 48000 / 96000: requested by the engine, followed by the driver */
     CL_ATOMIC(uint32_t) active_channels;               /* channels the engine streams (2..256) */
     CL_ATOMIC(uint64_t) channel_mask[CL_SHM_MAX_CH / 64u]; /* channels with live audio (1 bit each) */
     CL_ATOMIC(uint32_t) driver_channels;               /* channels the driver exposes on its multichannel device */
     CL_ATOMIC(uint32_t) sys_in_first;                  /* rx channel pair the 2-ch system device records from */
+    CL_ATOMIC(uint32_t) daw_mask_valid;                /* reserved 112..127: 0 = no DAW mask (system drivers) */
+    uint32_t reserved_b[3];
 
     CL_ALIGN64 CL_ATOMIC(uint64_t) engine_heartbeat;   /* incremented by the engine every ~10 ms */
     CL_ATOMIC(int64_t)  engine_heartbeat_ns;
     CL_ATOMIC(uint32_t) engine_pid;
+    /* --- reserved bytes 148..191: read-only link telemetry, written by the engine ~100 times/s through a sequence
+       lock (telem_seq odd while writing), read by the DAW UI in O(1) without sockets. Counters wrap (32 bit). --- */
+    CL_ATOMIC(uint32_t) telem_seq;
+    CL_ATOMIC(uint32_t) engine_state;                  /* CL_LINK_* */
+    CL_ATOMIC(uint32_t) wire_mbps_x100;                /* TX + RX wire rate, Mbit/s x 100 */
+    CL_ATOMIC(uint32_t) fill_cur_us;                   /* RX playout buffer fill, microseconds */
+    CL_ATOMIC(int32_t)  pll_ppm_x1000;                 /* RX PI-PLL correction, ppm x 1000 */
+    CL_ATOMIC(uint32_t) fec_healed;                    /* datagrams repaired by FEC */
+    CL_ATOMIC(uint32_t) plc_frames;                    /* frames concealed by PLC */
+    CL_ATOMIC(uint32_t) underruns;                     /* RX playout + bus underruns */
+    CL_ATOMIC(uint32_t) link_gaps;                     /* LINK_GAP episodes */
+    CL_ATOMIC(uint32_t) peer_count;                    /* CrossLink nodes seen on the LAN */
+    CL_ATOMIC(uint32_t) telem_flags;                   /* CL_TELEM_* */
     CL_ALIGN64 CL_ATOMIC(uint64_t) driver_heartbeat;   /* incremented by the driver on every IO cycle */
     CL_ATOMIC(int64_t)  driver_heartbeat_ns;
     CL_ATOMIC(uint32_t) driver_io_running;             /* bitmask of devices doing IO: 1 = multichannel, 2 = system 2 ch */
@@ -122,14 +167,17 @@ static inline int32_t *cl_shm_lane(void *base, const ClShmRing *r, uint32_t ch) 
     return (int32_t *)((uint8_t *)base + r->lane_offset) + (size_t)ch * r->frames;
 }
 
-#if defined(__cplusplus) && defined(CL_SHM_KERNEL)
-} /* extern "C" */
-#endif
-
-#if defined(__cplusplus) && !defined(CL_SHM_KERNEL)
+#if defined(__cplusplus)
 } /* extern "C" */
 
 static_assert(sizeof(ClShmRing) == 192u && sizeof(ClShmClock) == 64u, "ClShmRing / ClShmClock layout is the bus ABI");
+/* the DAW fields live in what was padding: the header and every ring offset stay those of v1.0.0 */
+static_assert(sizeof(ClShmHeader) == 896u, "ClShmHeader is 896 bytes");
+static_assert(offsetof(ClShmHeader, daw_active_tx_mask) == 32u && offsetof(ClShmHeader, sample_rate) == 64u, "header block 0/1");
+static_assert(offsetof(ClShmHeader, daw_mask_valid) == 112u && offsetof(ClShmHeader, engine_heartbeat) == 128u, "header block 1/2");
+static_assert(offsetof(ClShmHeader, telem_seq) == 148u && offsetof(ClShmHeader, telem_flags) == 188u, "telemetry block");
+static_assert(offsetof(ClShmHeader, driver_heartbeat) == 192u && offsetof(ClShmHeader, clock) == 256u, "header block 3/4");
+static_assert(offsetof(ClShmHeader, rx) == 320u && offsetof(ClShmHeader, tx) == 512u && offsetof(ClShmHeader, sys_tx) == 704u, "rings");
 
 namespace crosslink {
 
@@ -246,6 +294,97 @@ inline bool engine_alive(const ClShmHeader &h, int64_t now_ns) {
     const int64_t t = h.engine_heartbeat_ns.load(std::memory_order_acquire);
     return t != 0 && now_ns - t < CL_SHM_STALE_NS;
 }
+
+/* Platform object name of a logical slot ("" / nullptr = the system slot). Returns false for an invalid name. */
+inline bool shm_platform_name(const char *logical, char *out, size_t cap) {
+    if (logical == nullptr || logical[0] == '\0') {
+#if defined(_WIN32)
+        const char *d = CL_SHM_NAME_WIN32;
+#else
+        const char *d = CL_SHM_NAME_POSIX;
+#endif
+        if (std::strlen(d) + 1u > cap) return false;
+        std::memcpy(out, d, std::strlen(d) + 1u);
+        return true;
+    }
+    const size_t n = std::strlen(logical);
+    if (n > CL_SHM_MAX_NAME) return false;
+    for (size_t i = 0; i < n; ++i) {
+        const char ch = logical[i];
+        const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+        if (!ok) return false;
+    }
+#if defined(_WIN32)
+    const char *pre = "Local\\";
+#else
+    const char *pre = "/";
+#endif
+    const size_t p = std::strlen(pre);
+    if (p + n + 1u > cap) return false;
+    std::memcpy(out, pre, p);
+    std::memcpy(out + p, logical, n + 1u);
+    return true;
+}
+
+/* Link telemetry (engine side writes, DAW side reads) */
+struct LinkTelemetry {
+    uint32_t engine_state = CL_LINK_OFFLINE;
+    double   wire_mbps = 0.0;
+    double   fill_ms = 0.0;
+    double   pll_ppm = 0.0;
+    uint32_t fec_healed = 0u, plc_frames = 0u, underruns = 0u, link_gaps = 0u, peer_count = 0u, flags = 0u;
+};
+
+inline void telemetry_publish(ClShmHeader &h, const LinkTelemetry &t) {
+    const uint32_t s = h.telem_seq.load(std::memory_order_relaxed);
+    h.telem_seq.store(s + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    h.engine_state.store(t.engine_state, std::memory_order_relaxed);
+    const double mb = t.wire_mbps * 100.0 + 0.5, fu = t.fill_ms * 1000.0 + 0.5, pp = t.pll_ppm * 1000.0;
+    h.wire_mbps_x100.store(mb <= 0.0 ? 0u : (mb >= 4.0e9 ? 4000000000u : static_cast<uint32_t>(mb)), std::memory_order_relaxed);
+    h.fill_cur_us.store(fu <= 0.0 ? 0u : (fu >= 4.0e9 ? 4000000000u : static_cast<uint32_t>(fu)), std::memory_order_relaxed);
+    h.pll_ppm_x1000.store(pp >= 2.0e9 ? 2000000000 : (pp <= -2.0e9 ? -2000000000 : static_cast<int32_t>(pp < 0.0 ? pp - 0.5 : pp + 0.5)), std::memory_order_relaxed);
+    h.fec_healed.store(t.fec_healed, std::memory_order_relaxed);
+    h.plc_frames.store(t.plc_frames, std::memory_order_relaxed);
+    h.underruns.store(t.underruns, std::memory_order_relaxed);
+    h.link_gaps.store(t.link_gaps, std::memory_order_relaxed);
+    h.peer_count.store(t.peer_count, std::memory_order_relaxed);
+    h.telem_flags.store(t.flags, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    h.telem_seq.store(s + 2u, std::memory_order_release);
+}
+
+/* consistent snapshot; engine_state = CL_LINK_OFFLINE when the engine heartbeat is stale or nothing was published */
+inline bool telemetry_read(const ClShmHeader &h, int64_t now_ns, LinkTelemetry &t) {
+    t = LinkTelemetry{};
+    const int64_t hb = h.engine_heartbeat_ns.load(std::memory_order_acquire);
+    if (hb == 0 || now_ns - hb >= CL_SHM_STALE_NS) return false;
+    for (int tries = 0; tries < 16; ++tries) {
+        const uint32_t s0 = h.telem_seq.load(std::memory_order_acquire);
+        if ((s0 & 1u) != 0u || s0 == 0u) continue;
+        LinkTelemetry v{};
+        v.engine_state = h.engine_state.load(std::memory_order_relaxed);
+        v.wire_mbps = static_cast<double>(h.wire_mbps_x100.load(std::memory_order_relaxed)) / 100.0;
+        v.fill_ms = static_cast<double>(h.fill_cur_us.load(std::memory_order_relaxed)) / 1000.0;
+        v.pll_ppm = static_cast<double>(h.pll_ppm_x1000.load(std::memory_order_relaxed)) / 1000.0;
+        v.fec_healed = h.fec_healed.load(std::memory_order_relaxed);
+        v.plc_frames = h.plc_frames.load(std::memory_order_relaxed);
+        v.underruns = h.underruns.load(std::memory_order_relaxed);
+        v.link_gaps = h.link_gaps.load(std::memory_order_relaxed);
+        v.peer_count = h.peer_count.load(std::memory_order_relaxed);
+        v.flags = h.telem_flags.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (h.telem_seq.load(std::memory_order_relaxed) == s0) { t = v; return true; }
+    }
+    return false;
+}
+
+/* DAW side: publish the active output mask (bit c = DAW output c+1 assigned and not muted) */
+inline void daw_mask_publish(ClShmHeader &h, const uint64_t mask[CL_SHM_MAX_CH / 64u]) {
+    for (uint32_t k = 0u; k < CL_SHM_MAX_CH / 64u; ++k) h.daw_active_tx_mask[k].store(mask[k], std::memory_order_relaxed);
+    h.daw_mask_valid.store(1u, std::memory_order_release);
+}
+inline void daw_mask_clear(ClShmHeader &h) { h.daw_mask_valid.store(0u, std::memory_order_release); }
 
 inline bool driver_alive(const ClShmHeader &h, int64_t now_ns) {
     const int64_t t = h.driver_heartbeat_ns.load(std::memory_order_acquire);

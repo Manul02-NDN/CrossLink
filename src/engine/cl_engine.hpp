@@ -85,6 +85,8 @@ struct EngineConfig {
     uint32_t    rx_eof_timeout_ms = 0u;   /* v1.8.1: 0 = never leave on silence */
     uint32_t    tx_blackout_start_ms = 0u, tx_blackout_ms = 0u; /* test hook: suppress TX sends for a while */
     uint16_t    frame_samples = 0u;       /* ULAC-256 frame N: 32 / 48 / 96 / 192 samples; 0 = 1 ms (48 or 96) */
+    std::string shm_name = "";            /* virtual-driver bus slot: "" = system slot of the installed drivers,
+                                             "CrossLink_DAW_Direct" = the DAW's direct slot (letters, digits, _ -) */
     uint32_t    prewarm_ms = 0u;          /* TX SESSION / PTP pre-warm before the first media: 0 = by transport
                                              (Ethernet / Jumbo 20 ms, Wi-Fi 1200 200 ms), else 1..1000 ms */
 
@@ -119,7 +121,7 @@ struct EngineStatus {
     bool        driver_ready = false;      /* the virtual driver's heartbeat is live */
     bool        driver_installed = false;  /* the driver bundle / ASIO registration exists */
     uint32_t    driver_io_clients = 0u;
-    uint8_t     bus_backend = 0u;          /* 0 none, 1 kernel WaveRT bus (\\.\CrossLinkBus), 2 SHM ring v2 */
+    char        bus_name[40] = {};         /* mapped SHM slot ("" = none) */
     double      driver_clock_ppm = 0.0;    /* driver sample clock vs host monotonic */
     double      device_clock_ppm = 0.0;    /* physical device clock vs host monotonic */
     char        device_info[96] = {};      /* physical device: backend, sharing mode, rate, burst */
