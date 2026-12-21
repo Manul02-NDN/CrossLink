@@ -332,6 +332,8 @@ struct RxStat {
     uint8_t  profile;
     uint16_t channels;
     uint64_t frames, complete, exact, mismatch, healed, plc_frames, raw_lost, underruns, overruns, link_gaps, xruns, sink_primes, sink_align_skips;
+    uint64_t tl_relocks, tl_fallbacks;
+    int64_t tl_last_delta;
     int32_t  max_err;
     double   wire_mbps, pkt_s, fill_min_ms, fill_cur_ms, fill_target_ms, pll_ppm, sink_ppm, sink_servo_ppm, sink_fill_min_ms, rtt_us, calibrated_ms;
     uint8_t  pll_on;
@@ -1044,8 +1046,16 @@ void Engine::Impl::rx_main() {
         int64_t next_fb = 0;
         uint64_t fb_exp = 0u, fb_uniq = 0u, fb_plc = 0u, fb_tot = 0u;
         uint32_t win_iat_max = 0u;
+        /* timeline lock (v1.0.2): source sample index one past the last pushed sample, and the offset
+           source index - output index of the playout read position measured while no gap is active */
+        uint64_t tl_end = 0u;
+        uint32_t ring_cap = 0u;
+        int64_t tl_off = 0;
+        bool tl_valid = false;
     };
     Session S;
+    uint64_t tl_relocks = 0u, tl_fallbacks = 0u;
+    int64_t tl_last_delta = 0;
     double buffer_ms = c.buffer_ms;
     bool had_session = false;
     uint64_t lifetime_gaps = 0u;
@@ -1093,6 +1103,7 @@ void Engine::Impl::rx_main() {
         uint32_t ring_av = ring;
         while (ring_av < static_cast<uint32_t>(S.buffer_ms * smp_ms) + 2u * S.N + 64u) ring_av <<= 1u; /* A/V delay needs room */
         S.target = static_cast<uint32_t>(S.buffer_ms * smp_ms + 0.5);
+        S.ring_cap = ring_av;
         const uint32_t max_dly = std::min<uint32_t>(static_cast<uint32_t>(75.0 * smp_ms) + av_extra, ring_av - S.N - 8u);
         const bool bypass = c.asrc == AsrcMode::Bypass;
         if (S.locked) S.pb->configure(S.ch, S.N, s.bit_depth, ULAC_BUFFER_LOCKED, S.target, 2u * S.N, max_dly, bypass, ring_av);
@@ -1174,11 +1185,32 @@ void Engine::Impl::rx_main() {
         S.prev_incomplete = !full;
         if (S.next_pop >= S.first_f + S.warm_frames) {
             S.pb->push_frame(S.pcm.data(), 0u, 0);
+            S.tl_end = (S.next_pop + 1u) * S.N;
             if (S.pb->in_link_gap() && full) {
                 int32_t ph_next = 0;
                 if (S.dac_on) { ++S.next_pop; ph_next = media_phase_q8(S.dac0 + frames_ns(S.pulls)); --S.next_pop; }
                 if (ph_next > 2 * S.N_q8 || ph_next < -2 * S.N_q8) ph_next = 0;
-                S.pb->recenter_after_gap(ph_next, S.start_margin);
+                bool locked_tl = false;
+                if (c.timeline_lock && S.tl_valid && S.dac_on) {
+                    /* the next pull reads output sample pulls * N; on the pre-gap timeline that is source sample
+                       pulls * N + tl_off, so the playout must hold exactly tl_end - that many samples. recenter_after_gap
+                       sets level = target + N + extra - phase: give it the phase that lands there (whole samples,
+                       no start margin), padding silence or dropping concealed samples as needed. */
+                    const int64_t want = static_cast<int64_t>(S.tl_end) - (static_cast<int64_t>(S.pulls) * S.N + S.tl_off);
+                    const int64_t lo = static_cast<int64_t>(S.N) + 4, hi = static_cast<int64_t>(S.ring_cap) - S.N - 8;
+                    if (want >= lo && want <= hi) {
+                        const int64_t ph_smp = static_cast<int64_t>(S.pb->target_delay_samples()) + S.N - want;
+                        if (ph_smp > -8000000 && ph_smp < 8000000) {
+                            const int64_t ph_media = (static_cast<int64_t>(ph_next) + 128) >> 8;
+                            tl_last_delta = (static_cast<int64_t>(S.pb->target_delay_samples()) + S.N + S.start_margin - ph_media) - want;
+                            S.pb->recenter_after_gap(static_cast<int32_t>(ph_smp * 256), 0u);
+                            locked_tl = true;
+                            ++tl_relocks;
+                        }
+                    }
+                    if (!locked_tl) ++tl_fallbacks;
+                }
+                if (!locked_tl) S.pb->recenter_after_gap(ph_next, S.start_margin);
                 S.in_gap = false;
             }
             const uint32_t tgt = S.pb->target_delay_samples();
@@ -1301,6 +1333,11 @@ void Engine::Impl::rx_main() {
         }
         S.pb->set_media_phase_q8(media_phase_q8(t_nominal));
         sink_clock_update();
+        if (!S.in_gap && !S.pb->in_link_gap() && !S.prev_incomplete && S.pb->fill_samples() >= S.N + 4u) {
+            /* the read position's source index (newest pushed - level) against the output index of this pull */
+            S.tl_off = static_cast<int64_t>(S.tl_end) - static_cast<int64_t>(S.pb->fill_samples()) - static_cast<int64_t>(S.pulls) * S.N;
+            S.tl_valid = true;
+        }
         S.pb->pull_frame(S.dac.data());
         ++S.pulls;
         S.fill_min = std::min(S.fill_min, S.pb->fill_samples());
@@ -1542,6 +1579,9 @@ void Engine::Impl::rx_main() {
                 st.sink_servo_ppm = servo.ppm;
                 st.sink_fill_min_ms = sink_fill_min < 1e17 ? sink_fill_min / smp_ms : 0.0;
                 st.sink_align_skips = sink_align_skips;
+                st.tl_relocks = tl_relocks;
+                st.tl_fallbacks = tl_fallbacks;
+                st.tl_last_delta = tl_last_delta;
                 sink_fill_min = 1e18;
                 st.rtt_us = rtt.us();
                 st.xruns = sink_xruns + (shm_h != nullptr ? shm_h->rx.overruns.load() - sink_ovr0 : 0u) + (play != nullptr ? play->xruns() : 0u);
@@ -1790,7 +1830,7 @@ void Engine::set_config(const EngineConfig &in) {
                       old.primary_nic == c.primary_nic && old.secondary_nic == c.secondary_nic && old.peer_ip_b == c.peer_ip_b &&
                       old.source == c.source && old.sink == c.sink && old.physical_device == c.physical_device &&
                       old.physical_backend == c.physical_backend && old.physical_channels == c.physical_channels &&
-                      old.duration_s == c.duration_s && old.tx_blackout_ms == c.tx_blackout_ms &&
+                      old.duration_s == c.duration_s && old.tx_blackout_ms == c.tx_blackout_ms && old.timeline_lock == c.timeline_lock &&
                       old.frame_samples == c.frame_samples && old.prewarm_ms == c.prewarm_ms && old.shm_name == c.shm_name;
     {
         std::lock_guard<std::mutex> g(impl_->cfg_m);
@@ -1848,6 +1888,7 @@ EngineStatus Engine::status() const {
     s.fill_min_ms = r.fill_min_ms; s.fill_cur_ms = r.fill_cur_ms; s.fill_target_ms = r.fill_target_ms; s.pll_ppm = r.pll_ppm; s.pll_active = r.pll_on != 0u;
     s.tx_servo_ppm = t.servo_ppm; s.tx_src_fill_min_ms = t.src_fill_min_ms; s.rx_sink_servo_ppm = r.sink_servo_ppm; s.rx_sink_fill_min_ms = r.sink_fill_min_ms;
     s.tx_src_trimmed = t.src_trimmed; s.tx_late_sends = t.late_sends; s.rx_sink_align_skips = r.sink_align_skips;
+    s.rx_tl_relocks = r.tl_relocks; s.rx_tl_fallbacks = r.tl_fallbacks; s.rx_tl_last_delta = r.tl_last_delta;
     s.rtt_us = r.rtt_us; s.calibrated_ms = r.calibrated_ms; s.rx_channels = r.channels; s.rx_profile = r.profile;
     s.cpu_pct = p.cpu_pct;
     s.ram_mb = p.ram_mb;

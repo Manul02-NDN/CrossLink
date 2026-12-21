@@ -1,7 +1,7 @@
 # CrossLink (ULAC-256 Edition): архітектура
 
 CrossLink передає до 256 каналів аудіо по локальній мережі між Mac і Windows. Транспорт і кодек — бібліотека
-`libulac256` (v1.8.1-eth-certified, `LanVid/ulac256/`). Вона підключається як піддерево CMake і **не змінюється**.
+`libulac256` (v1.8.1-eth-certified, `../ulac256/`, із fallback на `../LanVid/ulac256/`). Вона підключається як піддерево CMake і **не змінюється**.
 Усе інше в цьому репозиторії — власний код на нативних API ОС (див. `THIRD_PARTY_NOTICES.md`: 0 сторонніх
 компонентів).
 
@@ -164,8 +164,8 @@ WASAPI ≈ 10 мс), а TX споживає по 1 кадру.
   відкривається на тому ж рівні.
 - До цього виправлення ланцюг ASIO 1024 періодично отримував нулі всередині потоку (3 провали з 5).
 
-**Приймач.** На старті відтворення й після кожного underrun споживача кільце приймача доповнюється тишею до
-`io_frames + target·N`.
+**Приймач і `timeline_lock` (v1.0.2-ulac).** На старті відтворення й після кожного underrun споживача кільце приймача доповнюється тишею до
+`io_frames + target·N`. Коли увімкнено `timeline_lock` (`--timeline-lock 1` для запису в DAW), приймач прив'язує позицію запису в кільце `rx` до `sample_seq` вхідного потоку відносно лічильника спожитих кадрів (`read_pos`): під час `LINK_GAP` пропущені кадри заповнюються точно такою самою кількістю нульових семплів, а перший живий кадр після відновлення лягає рівно у свою фазову позицію таймлінії (`timeline_shift_samples == 0`).
 
 ### Межі 96 kHz
 
@@ -197,7 +197,7 @@ WASAPI ≈ 10 мс), а TX споживає по 1 кадру.
 
 ## 5. Збірка і тести
 
-Збірка: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release [-DULAC256_DIR=../LanVid/ulac256]`. Тести ctest:
+Збірка: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release [-DULAC256_DIR=../ulac256]`. Тести ctest:
 
 | Тест | Платформа | Що перевіряє |
 |---|---|---|
@@ -207,7 +207,8 @@ WASAPI ≈ 10 мс), а TX споживає по 1 кадру.
 | `test_shm_ring` | обидві | ABI шини |
 | `test_virtual_driver_abi_and_shm` (+`_io512`) | macOS | HAL-драйвер через `CFPlugIn`, повний ланцюг біт-у-біт |
 | `test_ui_all_controls_bound` | обидві | 0 мертвих елементів UI |
-| `test_engine_loopback` | обидві | 256 ch L0 RAID-6; блекаут → LINK_GAP; 96 kHz Cauchy; ADAPTIVE |
+| `test_engine_loopback` | обидві | 256 ch L0 RAID-6; блекаут → LINK_GAP; `LOOP_TIMELINE_LOCK` (shift=0); 96 kHz Cauchy; ADAPTIVE |
+| `test_daw_direct_slot` | обидві | слот `CrossLink_DAW_Direct`, `Silent-Skip` маска активних каналів, телеметрія лінку |
 | `test_asio_bridge_shm` (256 і 1024) | Windows | ASIO-міст, повний ланцюг біт-у-біт |
 | `check_license_compliance` (`.sh` / `.ps1`) | обидві | `otool -L` / `dumpbin /dependents` лише системні; 0 маркерів GPL / SDK |
 
