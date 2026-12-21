@@ -84,6 +84,9 @@ struct EngineConfig {
     uint32_t    duration_s = 0u;          /* headless runs: 0 = until stop() */
     uint32_t    rx_eof_timeout_ms = 0u;   /* v1.8.1: 0 = never leave on silence */
     uint32_t    tx_blackout_start_ms = 0u, tx_blackout_ms = 0u; /* test hook: suppress TX sends for a while */
+    /* v1.0.2: after a LINK_GAP the playout resumes on the pre-gap timeline, to the sample (sample_seq_64), instead of
+       at the media-phase estimate (which lands a few samples off, by the jitter of the first packet back) */
+    bool        timeline_lock = true;
     uint16_t    frame_samples = 0u;       /* ULAC-256 frame N: 32 / 48 / 96 / 192 samples; 0 = 1 ms (48 or 96) */
     std::string shm_name = "";            /* virtual-driver bus slot: "" = system slot of the installed drivers,
                                              "CrossLink_DAW_Direct" = the DAW's direct slot (letters, digits, _ -) */
@@ -148,6 +151,9 @@ struct EngineStatus {
     uint64_t tx_late_sends = 0u;           /* frames whose read + encode took longer than half a frame (sent late) */
     uint64_t tx_src_trimmed = 0u;          /* source samples dropped when the TX gate first opened (backlog above the start level) */
     uint64_t rx_sink_align_skips = 0u;     /* playout frames not written while waiting for the sink consumer's phase */
+    uint64_t rx_tl_relocks = 0u;           /* LINK_GAP returns placed on the pre-gap timeline (timeline lock) */
+    int64_t  rx_tl_last_delta = 0;         /* samples between the media-phase recentre and the timeline-lock recentre (last gap) */
+    uint64_t rx_tl_fallbacks = 0u;         /* gaps where the lock could not hold (level outside the playout ring) */
     double   rtt_us = 0.0;
     double   calibrated_ms = 0.0;
     uint16_t rx_channels = 0u;

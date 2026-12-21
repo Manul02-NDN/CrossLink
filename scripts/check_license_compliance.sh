@@ -8,7 +8,13 @@
 set -uo pipefail
 SRC="${1:?source dir}"
 BLD="${2:?build dir}"
-ULAC="${3:-$SRC/../LanVid/ulac256}"
+if [ -n "${3:-}" ]; then
+    ULAC="$3"
+elif [ -d "$SRC/../ulac256" ]; then
+    ULAC="$SRC/../ulac256"
+else
+    ULAC="$SRC/../LanVid/ulac256"
+fi
 FAIL=0
 BIN_COUNT=0
 LIB_COUNT=0

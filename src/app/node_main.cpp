@@ -8,7 +8,7 @@
  *                  [--signal silence|sine|mix|chid] [--device NAME] [--backend asio|wasapi-shared|wasapi-exclusive]
  *                  [--device-ch N] [--nic IP] [--nic2 IP] [--peer2 IP] [--name NAME] [--preset FILE.clnk]
  *                  [--frame 32|48|96|192] [--prewarm-ms 1..1000] [--shm-name NAME (e.g. CrossLink_DAW_Direct)]
- *                  [--duration S] [--auto-calibrate] [--tx-blackout START_MS:LEN_MS] [--discover S] [--log-ms N]
+ *                  [--duration S] [--auto-calibrate] [--tx-blackout START_MS:LEN_MS] [--timeline-lock 0|1] [--discover S] [--log-ms N]
  *
  * Prints one CL_STAT line per --log-ms (default 1000) and a CL_SUMMARY line at the end.
  */
@@ -96,6 +96,7 @@ int main(int argc, char **argv) {
         else if (eq(a, "--auto-calibrate")) calib = true;
         else if (eq(a, "--discover")) discover_s = std::atof(next());
         else if (eq(a, "--log-ms")) log_ms = std::max(100, std::atoi(next()));
+        else if (eq(a, "--timeline-lock")) c.timeline_lock = std::atoi(next()) != 0;
         else if (eq(a, "--tx-blackout")) {
             const char *v = next();
             unsigned s0 = 0, len = 0;
@@ -153,14 +154,14 @@ int main(int argc, char **argv) {
         if (s.ram_mb > ram_max) ram_max = s.ram_mb;
         if (s.device_info[0] != 0 && !device_printed) { std::printf("CL_DEVICE %s\n", s.device_info); device_printed = true; }
         std::printf("CL_STAT t=%.1f state=\"%s\" tx_frames=%llu tx_pkts=%llu tx_mbps=%.2f rx_frames=%llu complete=%llu exact=%llu mismatch=%llu max_err=%d healed=%llu plc=%llu raw_lost=%llu "
-                    "underruns=%llu overruns=%llu link_gaps=%llu rx_mbps=%.2f pkt_s=%.0f fill=%.2f/%.2f/%.2f ms pll=%+.3f ppm%s tx_servo=%+.2f ppm src_min=%.2f ms sink_servo=%+.2f ppm sink_min=%.2f ms trimmed=%llu align_skips=%llu late_sends=%llu rtt=%.0f us drv=%d bus=%s dev_ppm=%+.3f xruns=%llu cpu=%.2f%% ram=%.1f MB msg=\"%s\"\n",
+                    "underruns=%llu overruns=%llu link_gaps=%llu rx_mbps=%.2f pkt_s=%.0f fill=%.2f/%.2f/%.2f ms pll=%+.3f ppm%s tx_servo=%+.2f ppm src_min=%.2f ms sink_servo=%+.2f ppm sink_min=%.2f ms trimmed=%llu align_skips=%llu tl_relocks=%llu tl_fallbacks=%llu tl_delta=%lld late_sends=%llu rtt=%.0f us drv=%d bus=%s dev_ppm=%+.3f xruns=%llu cpu=%.2f%% ram=%.1f MB msg=\"%s\"\n",
                     t, state_name(s.state), static_cast<unsigned long long>(s.tx_frames), static_cast<unsigned long long>(s.tx_packets), s.tx_wire_mbps,
                     static_cast<unsigned long long>(s.rx_frames), static_cast<unsigned long long>(s.rx_complete), static_cast<unsigned long long>(s.rx_exact),
                     static_cast<unsigned long long>(s.rx_mismatch), s.rx_max_err, static_cast<unsigned long long>(s.rx_healed), static_cast<unsigned long long>(s.rx_plc_frames),
                     static_cast<unsigned long long>(s.rx_raw_lost), static_cast<unsigned long long>(s.rx_underruns), static_cast<unsigned long long>(s.rx_overruns),
                     static_cast<unsigned long long>(s.rx_link_gaps), s.rx_wire_mbps, s.rx_pkt_s, s.fill_min_ms, s.fill_cur_ms, s.fill_target_ms, s.pll_ppm, s.pll_active ? "" : "(bypass)",
                     s.tx_servo_ppm, s.tx_src_fill_min_ms, s.rx_sink_servo_ppm, s.rx_sink_fill_min_ms,
-                    static_cast<unsigned long long>(s.tx_src_trimmed), static_cast<unsigned long long>(s.rx_sink_align_skips), static_cast<unsigned long long>(s.tx_late_sends), s.rtt_us, s.driver_ready ? 1 : 0, s.bus_name[0] != '\0' ? s.bus_name : "none", s.device_clock_ppm, static_cast<unsigned long long>(s.xruns), s.cpu_pct, s.ram_mb, s.message);
+                    static_cast<unsigned long long>(s.tx_src_trimmed), static_cast<unsigned long long>(s.rx_sink_align_skips), static_cast<unsigned long long>(s.rx_tl_relocks), static_cast<unsigned long long>(s.rx_tl_fallbacks), static_cast<long long>(s.rx_tl_last_delta), static_cast<unsigned long long>(s.tx_late_sends), s.rtt_us, s.driver_ready ? 1 : 0, s.bus_name[0] != '\0' ? s.bus_name : "none", s.device_clock_ppm, static_cast<unsigned long long>(s.xruns), s.cpu_pct, s.ram_mb, s.message);
         std::fflush(stdout);
     }
     s = e.status();

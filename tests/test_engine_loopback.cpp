@@ -12,11 +12,17 @@
  */
 #include "cl_engine.hpp"
 #include "cl_preset.hpp"
+#include "crosslink/cl_shm_map.hpp"
+#include "ulac_precise_timer.hpp"
+#include "ulac_rt_thread.hpp"
+#include "ulac_udp_engine.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <thread>
+#include <vector>
 
 using namespace crosslink;
 
@@ -166,6 +172,151 @@ int main() {
               static_cast<unsigned long long>(g.rx.rx_complete - g.rx.rx_exact));
         CHECK(ratio > 0.92 && ratio < 1.03, "E N=%u frame clock ratio %.4f", static_cast<unsigned>(n), ratio);
         CHECK(std::fabs(g.live_target_ms - 12.0) < 0.05, "E N=%u target %.3f ms", static_cast<unsigned>(n), g.live_target_ms);
+    }
+
+    /* F) LOOP_TIMELINE_LOCK: 256 ch L0, RAID-6, LOCKED 12 ms, ASRC bypass, timeline_lock = true, 300 ms TX blackout.
+          Verifies via 24-bit sample-index ramp + 255 deterministic channels across SHM slots that after recovery to
+          LIVE L0 BIT-EXACT, timeline_shift_samples == 0, max_err == 0 outside the gap window, and 0 further underruns. */
+    {
+        using ulac::net::monotonic_time_ns;
+        constexpr uint32_t kCh = 256u, kIo = 256u;
+        constexpr char kSlotTx[] = "CL_LoopTL_TX", kSlotRx[] = "CL_LoopTL_RX";
+        auto pat = [](uint64_t s, uint32_t ch) -> int32_t {
+            if (ch + 1u == kCh) return static_cast<int32_t>(((s + 1u) & 0x7FFFFFu)) - 0x400000;
+            return static_cast<int32_t>(((s + 1u + 4099u * ch) & 0x7FFFFFu)) - 0x400000;
+        };
+
+        ShmMapping shm_tx, shm_rx;
+        CHECK(shm_tx.open_slot(kSlotTx, true) && shm_rx.open_slot(kSlotRx, true), "LOOP_TIMELINE_LOCK shm open");
+        ClShmHeader *htx = shm_tx.header(), *hrx = shm_rx.header();
+        daw_mask_clear(*htx);
+        daw_mask_clear(*hrx);
+
+        std::atomic<bool> io_stop{false};
+        int64_t off_pre = INT64_MIN, off_post_min = INT64_MAX, off_post_max = INT64_MIN;
+        uint64_t pre_frames = 0u, post_frames = 0u, pre_jiggle = 0u;
+        int32_t max_err_outside = 0;
+
+        std::thread io_th([&]() {
+            ulac::hal::promote_current_thread_rt(true);
+            std::vector<int32_t> out(static_cast<size_t>(kCh) * kIo), in(static_cast<size_t>(kCh) * kIo);
+            htx->driver_channels.store(kCh, std::memory_order_release);
+            hrx->driver_channels.store(kCh, std::memory_order_release);
+            hrx->rx.read_pos.store(hrx->rx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+            htx->driver_io_running.fetch_or(1u, std::memory_order_acq_rel);
+            hrx->driver_io_running.fetch_or(1u, std::memory_order_acq_rel);
+            const int64_t t0 = monotonic_time_ns() + 2000000LL;
+            const int64_t q32 = static_cast<int64_t>(4294967296.0 * 1e9 / 48000.0);
+            uint64_t cycles = 0u, sent = 0u, recvd = 0u;
+            while (!io_stop.load(std::memory_order_relaxed)) {
+                const int64_t due = t0 + static_cast<int64_t>(static_cast<double>(cycles) * kIo * 1e9 / 48000.0);
+                ulac::hal::precise_wait_until(due, ulac::hal::kSpinNs);
+                const int64_t now = monotonic_time_ns();
+                for (ClShmHeader *h : { htx, hrx }) {
+                    h->driver_heartbeat.fetch_add(1u, std::memory_order_relaxed);
+                    h->driver_heartbeat_ns.store(now, std::memory_order_release);
+                    h->driver_io_cycles.fetch_add(1u, std::memory_order_relaxed);
+                    h->driver_io_frames.store(kIo, std::memory_order_relaxed);
+                    clock_publish(h->clock, cycles * kIo, due, q32);
+                }
+                ++cycles;
+                if (!engine_alive(*htx, now) || !engine_alive(*hrx, now)) continue;
+                for (uint32_t ch = 0u; ch < kCh; ++ch)
+                    for (uint32_t i = 0u; i < kIo; ++i) out[static_cast<size_t>(ch) * kIo + i] = pat(sent + i, ch);
+                ring_write(htx, htx->tx, kCh, kIo, [&](uint32_t ch) -> const int32_t * { return out.data() + static_cast<size_t>(ch) * kIo; });
+                sent += kIo;
+                (void)ring_read(hrx, hrx->rx, kCh, kIo, [&](uint32_t ch) -> int32_t * { return in.data() + static_cast<size_t>(ch) * kIo; });
+                const double ts = static_cast<double>(now - t0) / 1e9;
+                /* blackout is [2.5 s, 2.8 s] after engine start; allow margin [2.30 s, 3.45 s] around it */
+                const bool pre_win  = (ts >= 1.10 && ts <= 2.25);
+                const bool post_win = (ts >= 3.50 && ts <= 5.30);
+                if (pre_win || post_win) {
+                    for (uint32_t i = 0u; i < kIo; ++i) {
+                        const int32_t r_ramp = in[static_cast<size_t>(kCh - 1u) * kIo + i];
+                        if (r_ramp == 0) { max_err_outside = std::max(max_err_outside, 1); continue; }
+                        const uint64_t s = (static_cast<uint64_t>(r_ramp + 0x400000) - 1u) & 0x7FFFFFu;
+                        const int64_t off = static_cast<int64_t>(recvd + i) - static_cast<int64_t>(s);
+                        for (uint32_t ch = 0u; ch + 1u < kCh; ++ch) {
+                            const int32_t err = std::abs(in[static_cast<size_t>(ch) * kIo + i] - pat(s, ch));
+                            if (err > max_err_outside) max_err_outside = err;
+                        }
+                        if (pre_win) {
+                            if (off_pre == INT64_MIN) off_pre = off;
+                            else if (off != off_pre) ++pre_jiggle;
+                            ++pre_frames;
+                        } else {
+                            off_post_min = std::min(off_post_min, off);
+                            off_post_max = std::max(off_post_max, off);
+                            ++post_frames;
+                        }
+                    }
+                }
+                recvd += kIo;
+            }
+            htx->driver_io_running.fetch_and(~1u, std::memory_order_acq_rel);
+            hrx->driver_io_running.fetch_and(~1u, std::memory_order_acq_rel);
+        });
+
+        Engine rx_e, tx_e;
+        EngineConfig rc = c;
+        rc.mode = Mode::RX;
+        rc.listen_port = 50219u;
+        rc.asrc = AsrcMode::Bypass;
+        rc.timeline_lock = true;
+        rc.sink = AudioSink::VirtualDriver;
+        rc.shm_name = kSlotRx;
+        rc.node_name = "tl-rx";
+
+        EngineConfig tc = c;
+        tc.mode = Mode::TX;
+        tc.peer_ip = "127.0.0.1";
+        tc.peer_port = 50219u;
+        tc.listen_port = 50220u;
+        tc.source = AudioSource::VirtualDriver;
+        tc.shm_name = kSlotTx;
+        tc.node_name = "tl-tx";
+        tc.tx_blackout_start_ms = 2500u;
+        tc.tx_blackout_ms = 300u;
+
+        bool saw_gap = false;
+        uint64_t underruns_after_relock = UINT64_MAX;
+        CHECK(rx_e.start(rc), "LOOP_TIMELINE_LOCK rx start: %s", rx_e.status().message);
+        CHECK(tx_e.start(tc), "LOOP_TIMELINE_LOCK tx start: %s", tx_e.status().message);
+        const auto t_start = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count() < 5.5) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const auto st = rx_e.status();
+            if (st.state == EngineState::LinkGap) saw_gap = true;
+            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            if (el >= 3.45 && underruns_after_relock == UINT64_MAX) underruns_after_relock = st.rx_underruns;
+        }
+        const auto rx_live = rx_e.status();
+        io_stop.store(true, std::memory_order_release);
+        io_th.join();
+        tx_e.stop();
+        rx_e.stop();
+
+        const int64_t shift_min = (off_pre != INT64_MIN && off_post_min != INT64_MAX) ? (off_post_min - off_pre) : 999999;
+        const int64_t shift_max = (off_pre != INT64_MIN && off_post_max != INT64_MIN) ? (off_post_max - off_pre) : 999999;
+        const uint64_t post_underruns = (underruns_after_relock != UINT64_MAX && rx_live.rx_underruns >= underruns_after_relock)
+                                            ? (rx_live.rx_underruns - underruns_after_relock)
+                                            : 999u;
+        std::printf("LOOP_TIMELINE_LOCK pre_frames=%llu post_frames=%llu off_pre=%lld timeline_shift_samples=%lld..%lld "
+                    "max_err=%d tl_relocks=%llu tl_fallbacks=%llu tl_delta=%lld post_underruns=%llu state=\"%s\"\n",
+                    static_cast<unsigned long long>(pre_frames), static_cast<unsigned long long>(post_frames),
+                    static_cast<long long>(off_pre), static_cast<long long>(shift_min), static_cast<long long>(shift_max),
+                    max_err_outside, static_cast<unsigned long long>(rx_live.rx_tl_relocks),
+                    static_cast<unsigned long long>(rx_live.rx_tl_fallbacks), static_cast<long long>(rx_live.rx_tl_last_delta),
+                    static_cast<unsigned long long>(post_underruns), state_name(rx_live.state));
+        CHECK(saw_gap && rx_live.rx_link_gaps == 1u, "TL link_gaps %llu saw=%d", static_cast<unsigned long long>(rx_live.rx_link_gaps), saw_gap ? 1 : 0);
+        CHECK(rx_live.state == EngineState::LiveL0BitExact, "TL state %s", state_name(rx_live.state));
+        CHECK(pre_frames > 40000u && post_frames > 70000u && pre_jiggle == 0u, "TL frames %llu / %llu jiggle %llu",
+              static_cast<unsigned long long>(pre_frames), static_cast<unsigned long long>(post_frames), static_cast<unsigned long long>(pre_jiggle));
+        CHECK(shift_min == 0 && shift_max == 0, "TL timeline_shift_samples %lld..%lld (want 0)", static_cast<long long>(shift_min), static_cast<long long>(shift_max));
+        CHECK(max_err_outside == 0, "TL max_err %d", max_err_outside);
+        CHECK(rx_live.rx_tl_relocks == 1u && rx_live.rx_tl_fallbacks == 0u, "TL relocks=%llu fallbacks=%llu",
+              static_cast<unsigned long long>(rx_live.rx_tl_relocks), static_cast<unsigned long long>(rx_live.rx_tl_fallbacks));
+        CHECK(post_underruns == 0u, "TL post_underruns=%llu", static_cast<unsigned long long>(post_underruns));
     }
 
     std::printf("%s test_engine_loopback failures=%d\n", fails == 0 ? "PASS" : "FAIL", fails);
