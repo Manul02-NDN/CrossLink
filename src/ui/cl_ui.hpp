@@ -95,6 +95,7 @@ private:
     void draw_zone_session(Canvas &c);
     void draw_zone_patch(Canvas &c);
     void draw_zone_codec(Canvas &c);
+    void draw_zone_fabric_server(Canvas &c);
     void draw_zone_meters(Canvas &c);
     void draw_control(Canvas &c, const Control &k);
 
@@ -123,8 +124,29 @@ private:
     std::vector<std::string> midi_ins_;
     std::vector<std::string> midi_outs_;
     size_t device_idx_ = 0u;
+    size_t primary_out_idx_ = 0u;
     size_t midi_in_idx_ = 0u;
     size_t midi_out_idx_ = 0u;
+
+    /* v1.3.0-fabric: Local Matrix vs Central LAN Fabric & ChronoOS Server Control + Simple Auth */
+    bool        fabric_view_ = false;
+    bool        auth_req_tab_ = false;
+    bool        auth_show_pass_ = false;
+    bool        auth_remember_ = true;
+    bool        allow_central_ctrl_ = true;
+    bool        nudge_hidden_ = false;
+    uint8_t     auth_req_role_idx_ = 0u; /* 0=Engineer, 1=Talent, 2=Observer, 3=Admin */
+    uint8_t     auth_req_aux_ = 1u;
+    double      srv_preamp_db_ = 24.0;
+    std::string auth_server_text_ = "http://127.0.0.1:8080";
+    std::string auth_user_text_ = "admin";
+    std::string auth_pass_text_;
+    std::string auth_note_text_ = "FOH Engineer";
+    std::vector<FabricNodeView>     fabric_nodes_;
+    std::vector<FabricRouteView>    fabric_routes_;
+    std::vector<PendingRoleRequest> pending_reqs_;
+    uint32_t    fabric_op_epoch_ = 0u;
+
     std::string toast_;
     int toast_ticks_ = 0;
     int list_ticks_ = 0;

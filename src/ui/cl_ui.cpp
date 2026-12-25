@@ -157,6 +157,9 @@ void StudioUi::build() {
         segs("mode", 1, 210, y1, 86, bh, { "TX", "RX", "DUPLEX" },
              [this](size_t i) { cfg_.mode = static_cast<Mode>(i); apply(); },
              [this](size_t i) { return cfg_.mode == static_cast<Mode>(i); });
+        segs("workspace.view", 1, 480, y1, 134, bh, { "LOCAL MATRIX", "LAN FABRIC" },
+             [this](size_t i) { fabric_view_ = (i == 1u); build(); say(fabric_view_ ? "Central LAN Fabric & ChronoOS Server" : "Local Device Matrix"); },
+             [this](size_t i) { return fabric_view_ == (i == 1u); });
         add("driver.check", "Check Driver", Kind::Button, 1, { 760, y1, 128, bh }, [this]() {
             const EngineStatus s = e_.status();
 #if defined(__APPLE__)
@@ -244,8 +247,8 @@ void StudioUi::build() {
         }
     }
 
-    /* ================= zone 2: audio I/O & 256-ch bank patchbay ================= */
-    {
+    /* ================= zone 2: audio I/O & 256-ch bank patchbay OR Central LAN Fabric & Auth ================= */
+    if (!fabric_view_) {
         const float x = 12, bh = 24;
         float y = z2_.y + 30;
 #if defined(_WIN32)
@@ -267,12 +270,22 @@ void StudioUi::build() {
              [this](size_t i) { cfg_.test_signal = static_cast<TestSignal>(i); apply(); },
              [this](size_t i) { return cfg_.test_signal == static_cast<TestSignal>(i); });
         y += bh + 6;
-        add("io.device", "Device", Kind::Button, 2, { x + 70, y, 312, bh }, [this]() {
+        add("io.device", "Device", Kind::Button, 2, { x + 70, y, 220, bh }, [this]() {
             devices_ = AudioIo::list_devices();
             device_idx_ = devices_.empty() ? 0u : (device_idx_ + 1u) % devices_.size();
             cfg_.physical_device = (device_idx_ == 0u || devices_.empty()) ? std::string() : devices_[device_idx_];
             apply();
             say("physical device: " + (cfg_.physical_device.empty() ? std::string("system default") : cfg_.physical_device));
+        });
+        add("io.primary_out", "Primary Out", Kind::Button, 2, { x + 294, y, 90, bh }, [this]() {
+            devices_ = AudioIo::list_devices();
+            primary_out_idx_ = devices_.empty() ? 0u : (primary_out_idx_ + 1u) % devices_.size();
+            const std::string dev = (primary_out_idx_ == 0u || devices_.empty()) ? std::string("System default") : devices_[primary_out_idx_];
+            std::string err;
+            (void)e_.rack().set_primary_output(dev, cfg_.physical_backend, 2u, cfg_.sample_rate, err);
+            e_.rack().patchbay().set_monitor_pair(kDevIdLanTrunk, 0u, 1u, e_.rack().primary_output_slot());
+            ++fabric_op_epoch_;
+            say("Primary Audio Output: " + dev);
         });
         add("io.devch.minus", "-", Kind::Button, 2, { x + 388, y, 30, bh }, [this]() {
             cfg_.physical_channels = static_cast<uint16_t>(std::max(1, cfg_.physical_channels / 2));
@@ -340,6 +353,174 @@ void StudioUi::build() {
                 [this, ch]() { (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).toggle_solo(ch); },
                 [this, ch]() { return (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).snapshot().soloed(ch); });
         }
+    } else {
+        /* ================= Central LAN Fabric & Simple Browser-Style Server Auth ================= */
+        const float x = 12, bh = 26;
+        float y = z2_.y + 32;
+        segs("auth.tab", 2, x, y, 160, bh, { "SIGN IN", "REQUEST ROLE" },
+             [this](size_t i) { auth_req_tab_ = (i == 1u); build(); },
+             [this](size_t i) { return auth_req_tab_ == (i == 1u); });
+        add("fabric.allow_central", "Allow Central Ctrl", Kind::Toggle, 2, { x + 332, y, 196, bh },
+            [this]() { allow_central_ctrl_ = !allow_central_ctrl_; ++fabric_op_epoch_; say(allow_central_ctrl_ ? "Central server control ON" : "Central server control OFF"); },
+            [this]() { return allow_central_ctrl_; });
+        y += bh + 8;
+        add("auth.server.field", "Server URL", Kind::Field, 2, { x + 90, y, 260, bh }, [this]() { focus_ = "auth.server.field"; });
+        add("auth.remember", "Remember", Kind::Toggle, 2, { x + 356, y, 172, bh },
+            [this]() { auth_remember_ = !auth_remember_; ++fabric_op_epoch_; },
+            [this]() { return auth_remember_; });
+        y += bh + 6;
+        add("auth.user.field", "Username", Kind::Field, 2, { x + 90, y, 180, bh }, [this]() { focus_ = "auth.user.field"; });
+        add("auth.pass.field", "Password", Kind::Field, 2, { x + 276, y, 190, bh }, [this]() { focus_ = "auth.pass.field"; });
+        add("auth.pass.eye", "EYE", Kind::Toggle, 2, { x + 470, y, 58, bh },
+            [this]() { auth_show_pass_ = !auth_show_pass_; ++fabric_op_epoch_; },
+            [this]() { return auth_show_pass_; });
+        y += bh + 8;
+        if (!auth_req_tab_) {
+            add("auth.login.btn", "Sign In to Server", Kind::Button, 2, { x, y, 180, bh }, [this]() {
+                std::string err;
+                if (e_.server().login(auth_server_text_, auth_user_text_, auth_pass_text_, auth_remember_, err)) {
+                    const auto s = e_.server().session();
+                    if (!s.tandem_key_hex.empty()) { cfg_.tandem_key_hex = s.tandem_key_hex; apply(); }
+                    say("Signed in as " + s.username + " [" + s.role + "]");
+                } else {
+                    say("Sign in failed: " + err);
+                }
+                ++fabric_op_epoch_;
+            });
+            add("auth.logout.btn", "Logout", Kind::Button, 2, { x + 186, y, 100, bh }, [this]() {
+                e_.server().logout();
+                ++fabric_op_epoch_;
+                say("Logged out from ChronoOS server");
+            });
+            add("auth.nudge.dismiss", "Keep admin/admin", Kind::Button, 2, { x + 292, y, 130, bh }, [this]() {
+                nudge_hidden_ = true;
+                std::string err;
+                (void)e_.server().dismiss_default_creds_prompt(err);
+                ++fabric_op_epoch_;
+                say("Default credentials prompt dismissed");
+            });
+            add("auth.reqs.approve", "Approve Req", Kind::Button, 2, { x + 428, y, 100, bh }, [this]() {
+                std::string err;
+                if (!pending_reqs_.empty()) {
+                    (void)e_.server().decide_role_request(pending_reqs_.front().username, true, err);
+                    say("Approved " + pending_reqs_.front().username);
+                } else {
+                    say("No pending role requests");
+                }
+                ++fabric_op_epoch_;
+            });
+        } else {
+            const std::vector<std::string> roles{ "Engineer", "Talent", "Observer", "Admin" };
+            segs("auth.req.role", 2, x, y, 82, bh, roles,
+                 [this](size_t i) { auth_req_role_idx_ = static_cast<uint8_t>(i); ++fabric_op_epoch_; },
+                 [this](size_t i) { return auth_req_role_idx_ == static_cast<uint8_t>(i); });
+            add("auth.req.submit", "Send Request", Kind::Button, 2, { x + 348, y, 180, bh }, [this, roles]() {
+                std::string err;
+                const std::string role = roles[auth_req_role_idx_ % roles.size()];
+                if (e_.server().request_role(auth_server_text_, auth_user_text_, auth_pass_text_, role, auth_req_aux_, auth_note_text_, err))
+                    say("Role request sent (" + role + ") - awaiting Admin approval");
+                else
+                    say("Role request failed: " + err);
+                ++fabric_op_epoch_;
+            });
+        }
+        y += bh + 14;
+        /* Central LAN Fabric Orchestrator controls */
+        add("fabric.refresh", "Sync LAN Fabric", Kind::Button, 2, { x, y, 130, bh }, [this]() {
+            std::string err;
+            const auto devs = MultiDeviceRack::enumerate_audio_devices();
+            (void)e_.server().register_local_node(cfg_.node_name.empty() ? host_name() : cfg_.node_name,
+                                                  cfg_.primary_nic.empty() ? std::string("127.0.0.1") : cfg_.primary_nic,
+                                                  allow_central_ctrl_, devs, err);
+            (void)e_.server().fetch_fabric_topology(fabric_nodes_, fabric_routes_, err);
+            if (e_.server().can_manage_users()) (void)e_.server().fetch_pending_requests(pending_reqs_, err);
+            ++fabric_op_epoch_;
+            say("LAN Fabric synced: " + std::to_string(fabric_nodes_.size()) + " nodes, " + std::to_string(fabric_routes_.size()) + " routes");
+        });
+        add("fabric.route.add", "Patch 1:1 Route", Kind::Button, 2, { x + 136, y, 130, bh }, [this]() {
+            if (e_.server().is_observer()) { say("Read-Only Observer role cannot edit Central LAN Fabric"); ++fabric_op_epoch_; return; }
+            FabricRouteView rv{};
+            rv.src_node = fabric_nodes_.empty() ? host_name() : fabric_nodes_.front().node_id;
+            rv.dst_node = fabric_nodes_.size() > 1u ? fabric_nodes_.back().node_id : rv.src_node;
+            rv.src_dev_id = 0u; rv.src_ch = 0u;
+            rv.dst_dev_id = 3u; rv.dst_ch = 0u;
+            rv.label = "Studio->Monitor";
+            std::string err;
+            if (e_.server().set_fabric_route(rv, false, err)) say("Central route applied");
+            else say("Route status: " + err);
+            ++fabric_op_epoch_;
+        });
+        add("fabric.scene.save", "Save Scene", Kind::Button, 2, { x + 272, y, 124, bh }, [this]() {
+            std::string err;
+            if (e_.server().save_fabric_scene("live_show", err)) say("Saved Fabric Snapshot 'live_show'");
+            else say("Scene save: " + err);
+            ++fabric_op_epoch_;
+        });
+        add("fabric.scene.load", "Load Scene", Kind::Button, 2, { x + 402, y, 126, bh }, [this]() {
+            std::string err;
+            if (e_.server().load_fabric_scene("live_show", err)) say("Loaded Fabric Snapshot 'live_show'");
+            else say("Scene load: " + err);
+            ++fabric_op_epoch_;
+        });
+        y += bh + 12;
+        /* Direct ChronoOS Server Controls */
+        add("srv.on_air", "ON AIR LOCK", Kind::Toggle, 2, { x, y, 126, bh }, [this]() {
+            std::string err;
+            const bool next = !e_.server().session().on_air_locked;
+            (void)e_.server().set_on_air(next, err);
+            ++fabric_op_epoch_;
+            say(next ? "Server ON AIR LOCKED" : "Server ON AIR UNLOCKED");
+        }, [this]() { return e_.server().session().on_air_locked; });
+        add("srv.rec", "SERVER REC 260ch", Kind::Toggle, 2, { x + 132, y, 134, bh }, [this]() {
+            std::string err;
+            const bool next = !e_.server().session().rec_active;
+            (void)e_.server().set_recorder(next, err);
+            ++fabric_op_epoch_;
+            say(next ? "Server 260-ch RF64 REC started" : "Server RF64 REC stopped");
+        }, [this]() { return e_.server().session().rec_active; });
+        add("srv.mt.play", "VSC Play", Kind::Button, 2, { x + 272, y, 80, bh }, [this]() {
+            std::string err;
+            (void)e_.server().set_multitrack_transport("play", "", err);
+            ++fabric_op_epoch_;
+            say("Virtual Soundcheck PLAY");
+        });
+        add("srv.mt.stop", "VSC Stop", Kind::Button, 2, { x + 356, y, 80, bh }, [this]() {
+            std::string err;
+            (void)e_.server().set_multitrack_transport("stop", "", err);
+            ++fabric_op_epoch_;
+            say("Virtual Soundcheck STOP");
+        });
+        add("srv.gh_check", "GitHub Upd", Kind::Button, 2, { x + 440, y, 88, bh }, [this]() {
+            std::string st_out, err;
+            if (e_.server().check_github_update(st_out, err)) say("GitHub Update: " + st_out);
+            else say("GitHub check: " + err);
+            ++fabric_op_epoch_;
+        });
+        y += bh + 8;
+        add("srv.preamp.minus", "Preamp -3dB", Kind::Button, 2, { x, y, 126, bh }, [this]() {
+            srv_preamp_db_ = std::max(0.0, srv_preamp_db_ - 3.0);
+            std::string err;
+            (void)e_.server().set_preamp(0u, srv_preamp_db_, err);
+            ++fabric_op_epoch_;
+            say("Stage Ch1 Preamp " + fmt("%.1f dB", srv_preamp_db_));
+        });
+        add("srv.preamp.plus", "Preamp +3dB", Kind::Button, 2, { x + 132, y, 126, bh }, [this]() {
+            srv_preamp_db_ = std::min(60.0, srv_preamp_db_ + 3.0);
+            std::string err;
+            (void)e_.server().set_preamp(0u, srv_preamp_db_, err);
+            ++fabric_op_epoch_;
+            say("Stage Ch1 Preamp " + fmt("%.1f dB", srv_preamp_db_));
+        });
+        add("srv.web_open", "Open Web UI", Kind::Button, 2, { x + 264, y, 126, bh }, [this]() {
+            ++fabric_op_epoch_;
+            say("Web UI URL: " + auth_server_text_);
+        });
+        add("srv.reboot", "Safe Reboot", Kind::Button, 2, { x + 396, y, 132, bh }, [this]() {
+            std::string err;
+            if (e_.server().can_manage_users()) (void)e_.server().request_server_power("reboot", err);
+            ++fabric_op_epoch_;
+            say(e_.server().can_manage_users() ? "Safe Reboot requested" : "Admin role required for server power");
+        });
     }
 
     /* ================= zone 3: ULAC-256 codec & sync deck ================= */
@@ -478,6 +659,9 @@ bool StudioUi::press(const std::string &id) {
 void StudioUi::key_text(const std::string &t) {
     if (focus_ == "peer.field") peer_text_ += t;
     else if (focus_ == "name.field") name_text_ += t;
+    else if (focus_ == "auth.server.field") auth_server_text_ += t;
+    else if (focus_ == "auth.user.field") auth_user_text_ += t;
+    else if (focus_ == "auth.pass.field") auth_pass_text_ += t;
     else if (focus_ == "net.port.field") {
         std::string s = std::to_string(cfg_.listen_port);
         for (char ch : t) if (ch >= '0' && ch <= '9') s += ch;
@@ -490,6 +674,9 @@ void StudioUi::key_text(const std::string &t) {
 void StudioUi::key_backspace() {
     if (focus_ == "peer.field" && !peer_text_.empty()) peer_text_.pop_back();
     else if (focus_ == "name.field" && !name_text_.empty()) name_text_.pop_back();
+    else if (focus_ == "auth.server.field" && !auth_server_text_.empty()) auth_server_text_.pop_back();
+    else if (focus_ == "auth.user.field" && !auth_user_text_.empty()) auth_user_text_.pop_back();
+    else if (focus_ == "auth.pass.field" && !auth_pass_text_.empty()) auth_pass_text_.pop_back();
     else if (focus_ == "net.port.field") cfg_.listen_port = static_cast<uint16_t>(cfg_.listen_port / 10u);
 }
 
@@ -521,8 +708,11 @@ std::string StudioUi::fingerprint() const {
     f += "|txrev " + std::to_string(e_.tx_patch().revision()) + " rxrev " + std::to_string(e_.rx_patch().revision());
     f += "|focus " + focus_ + "|toast " + toast_ + "|view " + std::to_string(meter_view_) + " side " + std::to_string(meters_tx_ ? 1 : 0);
     f += "|bank " + std::to_string(bank_) + " page " + std::to_string(dst_page_) + " prx " + std::to_string(patch_rx_ ? 1 : 0);
-    f += "|dev " + std::to_string(device_idx_) + " min " + std::to_string(midi_in_idx_) + " mout " + std::to_string(midi_out_idx_) +
+    f += "|dev " + std::to_string(device_idx_) + " pout " + std::to_string(primary_out_idx_) +
+         " min " + std::to_string(midi_in_idx_) + " mout " + std::to_string(midi_out_idx_) +
          " peer " + peer_text_ + " name " + name_text_;
+    f += "|fab " + std::to_string(fabric_view_ ? 1 : 0) + " rt " + std::to_string(auth_req_tab_ ? 1 : 0) +
+         " op " + std::to_string(fabric_op_epoch_) + " au " + auth_user_text_ + " as " + auth_server_text_;
     return f;
 }
 
@@ -558,6 +748,9 @@ void StudioUi::draw_control(Canvas &c, const Control &k) {
     else if (k.id == "nic.primary") label = "NIC A: " + (cfg_.primary_nic.empty() ? std::string("any") : cfg_.primary_nic);
     else if (k.id == "nic.secondary") label = "NIC B: " + (cfg_.secondary_nic.empty() ? std::string("off") : cfg_.secondary_nic);
     else if (k.id == "io.device") label = "Device: " + (cfg_.physical_device.empty() ? std::string("system default") : cfg_.physical_device);
+    else if (k.id == "auth.server.field") label = auth_server_text_;
+    else if (k.id == "auth.user.field") label = auth_user_text_.empty() ? "admin" : auth_user_text_;
+    else if (k.id == "auth.pass.field") label = auth_show_pass_ ? auth_pass_text_ : std::string(auth_pass_text_.size(), '*');
     else if (k.id == "midi.in") label = "IN: " + (cfg_.midi_port_in.empty() ? std::string("auto") : cfg_.midi_port_in);
     else if (k.id == "midi.out") label = "OUT: " + (cfg_.midi_port_out.empty() ? std::string("auto") : cfg_.midi_port_out);
     else if (k.id.rfind("peers.node.", 0) == 0) {
@@ -578,13 +771,14 @@ void StudioUi::draw_zone_session(Canvas &c) {
     c.fill(z1_, kPanel);
     c.line(0, z1_.h - 0.5f, w_, z1_.h - 0.5f, kLine);
     c.text({ 12, 10, 190, 28 }, "CrossLink Studio", Font::Big, kText);
-    c.text({ 12, 36 - 6, 196, 14 }, "v1.2.0-unified · ULAC-256 v1.9", Font::Small, kDim);
-    /* driver status */
-    const bool ready = st_.driver_ready, inst = st_.driver_installed;
-    c.fill({ 480, 10, 272, 28 }, ready ? Color{ 0.10f, 0.30f, 0.18f, 1 } : Color{ 0.30f, 0.20f, 0.08f, 1 });
-    c.text({ 480, 10, 272, 28 }, ready ? "VIRTUAL DRIVER READY" : (inst ? "VIRTUAL DRIVER INSTALLED - IDLE" : "VIRTUAL DRIVER NOT INSTALLED"), Font::Bold,
-           ready ? kGreen : kAmber, Align::Center);
-    c.text({ 896, 10, 260, 28 }, "Clock " + fmt("%+.2f ppm", st_.driver_clock_ppm) + "  clients " + std::to_string(st_.driver_io_clients), Font::Small, kDim);
+    c.text({ 12, 36 - 6, 196, 14 }, "v1.3.0-unified · ULAC-256 v1.9", Font::Small, kDim);
+    /* user/server session badge */
+    const auto ss = e_.server().session();
+    const bool ready = st_.driver_ready;
+    c.text({ 896, 10, 260, 28 },
+           ss.connected ? ("User: " + ss.username + " [" + ss.role + "]")
+                        : (ready ? ("Driver READY  clients " + std::to_string(st_.driver_io_clients)) : "Local Mode (No Login Required)"),
+           Font::Small, ss.connected ? kGreen : kDim);
     /* main badge */
     const float bx = std::max(990.f, w_ - 470.f);
     const Rect badge{ bx, 46, w_ - 172.f - bx, 62 };
@@ -732,11 +926,40 @@ void StudioUi::draw_zone_meters(Canvas &c) {
         }
 }
 
+void StudioUi::draw_zone_fabric_server(Canvas &c) {
+    c.fill(z2_, kPanel);
+    c.line(z2_.w - 0.5f, z2_.y, z2_.w - 0.5f, z2_.y + z2_.h, kLine);
+    const auto ss = e_.server().session();
+    c.text({ 12, z2_.y + 6, 520, 20 },
+           ss.connected ? ("CHRONOOS SERVER & LAN FABRIC (" + ss.username + " / " + ss.role + ")")
+                        : "CHRONOOS SERVER AUTH & CENTRAL LAN FABRIC",
+           Font::Bold, ss.connected ? kGreen : kAccent);
+    c.text({ 12, z2_.y + 66, 86, 24 }, "SERVER", Font::Small, kDim);
+    c.text({ 12, z2_.y + 98, 86, 24 }, "LOGIN", Font::Small, kDim);
+    for (const auto &k : controls_) if (k.zone == 2) draw_control(c, k);
+    /* Live topology tree preview */
+    float ty = z2_.y + 290.f;
+    c.text({ 12, ty, 520, 18 }, "CONNECTED LAN NODES & AUDIO DEVICES (" + std::to_string(fabric_nodes_.size()) + ")", Font::Bold, kDim);
+    ty += 22.f;
+    for (const auto &n : fabric_nodes_) {
+        if (ty > z2_.y + z2_.h - 40.f) break;
+        c.text({ 14, ty, 520, 16 },
+               n.node_id + " (" + n.ip + ") - " + std::to_string(n.devices.size()) + " devices" + (n.is_stagebox ? " [STAGEBOX]" : ""),
+               Font::Mono, kText);
+        ty += 18.f;
+    }
+    c.text({ 12, z2_.y + z2_.h - 26, 536, 20 },
+           "LUFS-M " + fmt("%.1f", ss.lufs_m) + "   dBTP " + fmt("%.1f", ss.dbtp) +
+           "   RT Jitter " + fmt("%.2f us", ss.rt_jitter_max_us) + "   Reqs " + std::to_string(pending_reqs_.size()),
+           Font::Small, kAccent);
+}
+
 void StudioUi::draw(Canvas &c) {
     c.fill({ 0, 0, w_, h_ }, kBg);
     draw_zone_session(c);
     for (const auto &k : controls_) if (k.zone == 1) draw_control(c, k);
-    draw_zone_patch(c);
+    if (fabric_view_) draw_zone_fabric_server(c);
+    else draw_zone_patch(c);
     draw_zone_codec(c);
     draw_zone_meters(c);
     /* health strip */

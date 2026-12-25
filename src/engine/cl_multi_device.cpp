@@ -1,0 +1,406 @@
+#include "cl_multi_device.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace crosslink {
+
+namespace {
+
+inline int32_t clamp24(int64_t v) noexcept {
+    constexpr int64_t kMax =  8388607LL;
+    constexpr int64_t kMin = -8388608LL;
+    if (v > kMax) return static_cast<int32_t>(kMax);
+    if (v < kMin) return static_cast<int32_t>(kMin);
+    return static_cast<int32_t>(v);
+}
+
+inline int32_t gain_q16_from_db_x10(int16_t db_x10) noexcept {
+    if (db_x10 == 0) return 65536;
+    if (db_x10 <= -600) return 0;
+    const double db = static_cast<double>(db_x10) * 0.1;
+    const double lin = std::pow(10.0, db / 20.0);
+    return static_cast<int32_t>(lin * 65536.0 + 0.5);
+}
+
+} /* namespace */
+
+/* ============================ LocalPatchbay ============================ */
+
+LocalPatchbay::LocalPatchbay() {
+    clear();
+}
+
+void LocalPatchbay::publish_locked() {
+    edit_.active_tx_mask[0] = edit_.active_tx_mask[1] = 0u;
+    edit_.active_tx_mask[2] = edit_.active_tx_mask[3] = 0u;
+    for (uint32_t i = 0u; i < edit_.count; ++i) {
+        const auto &r = edit_.routes[i];
+        if ((r.flags & CHRONO_ROUTE_FLAG_ACTIVE) && !(r.flags & CHRONO_ROUTE_FLAG_MUTE)) {
+            if (r.dst_dev_id == kDevIdLanTrunk && r.dst_ch < 256u) {
+                edit_.active_tx_mask[r.dst_ch >> 6] |= (1ULL << (r.dst_ch & 63u));
+            }
+        }
+    }
+    ++edit_.revision;
+    live_.store(edit_);
+}
+
+void LocalPatchbay::clear() {
+    std::lock_guard<std::mutex> lk(m_);
+    edit_.count = 0u;
+    publish_locked();
+}
+
+bool LocalPatchbay::add_route(const LocalRouteEntry &r) {
+    std::lock_guard<std::mutex> lk(m_);
+    for (uint32_t i = 0u; i < edit_.count; ++i) {
+        auto &e = edit_.routes[i];
+        if (e.src_dev_id == r.src_dev_id && e.src_ch == r.src_ch &&
+            e.dst_dev_id == r.dst_dev_id && e.dst_ch == r.dst_ch) {
+            e = r;
+            publish_locked();
+            return true;
+        }
+    }
+    if (edit_.count >= kMaxLocalPatchRoutes) return false;
+    edit_.routes[edit_.count++] = r;
+    publish_locked();
+    return true;
+}
+
+bool LocalPatchbay::remove_route(uint8_t src_dev, uint16_t src_ch, uint8_t dst_dev, uint16_t dst_ch) {
+    std::lock_guard<std::mutex> lk(m_);
+    for (uint32_t i = 0u; i < edit_.count; ++i) {
+        const auto &e = edit_.routes[i];
+        if (e.src_dev_id == src_dev && e.src_ch == src_ch &&
+            e.dst_dev_id == dst_dev && e.dst_ch == dst_ch) {
+            edit_.routes[i] = edit_.routes[edit_.count - 1u];
+            --edit_.count;
+            publish_locked();
+            return true;
+        }
+    }
+    return false;
+}
+
+void LocalPatchbay::set_monitor_pair(uint8_t src_dev, uint16_t src_ch_l, uint16_t src_ch_r, uint8_t primary_out_dev) {
+    std::lock_guard<std::mutex> lk(m_);
+    /* Replace existing routes feeding primary_out_dev ch 0 & 1 */
+    uint32_t w = 0u;
+    for (uint32_t i = 0u; i < edit_.count; ++i) {
+        const auto &e = edit_.routes[i];
+        if (e.dst_dev_id == primary_out_dev && (e.dst_ch == 0u || e.dst_ch == 1u)) continue;
+        edit_.routes[w++] = e;
+    }
+    edit_.count = w;
+    if (edit_.count + 2u <= kMaxLocalPatchRoutes) {
+        LocalRouteEntry rl{};
+        rl.src_dev_id = src_dev; rl.src_ch = src_ch_l;
+        rl.dst_dev_id = primary_out_dev; rl.dst_ch = 0u;
+        rl.gain_db_x10 = 0; rl.flags = CHRONO_ROUTE_FLAG_ACTIVE;
+        std::snprintf(rl.label, sizeof(rl.label), "Monitor L");
+        edit_.routes[edit_.count++] = rl;
+
+        LocalRouteEntry rr{};
+        rr.src_dev_id = src_dev; rr.src_ch = src_ch_r;
+        rr.dst_dev_id = primary_out_dev; rr.dst_ch = 1u;
+        rr.gain_db_x10 = 0; rr.flags = CHRONO_ROUTE_FLAG_ACTIVE;
+        std::snprintf(rr.label, sizeof(rr.label), "Monitor R");
+        edit_.routes[edit_.count++] = rr;
+    }
+    publish_locked();
+}
+
+void LocalPatchbay::set_identity_trunk(uint8_t dev_id, uint16_t ch_count) {
+    std::lock_guard<std::mutex> lk(m_);
+    edit_.count = 0u;
+    const uint16_t n = std::min<uint16_t>(ch_count, static_cast<uint16_t>(kMaxLocalPatchRoutes / 2u));
+    for (uint16_t c = 0u; c < n; ++c) {
+        LocalRouteEntry tx{};
+        tx.src_dev_id = dev_id; tx.src_ch = c;
+        tx.dst_dev_id = kDevIdLanTrunk; tx.dst_ch = c;
+        tx.gain_db_x10 = 0; tx.flags = CHRONO_ROUTE_FLAG_ACTIVE;
+        edit_.routes[edit_.count++] = tx;
+
+        LocalRouteEntry rx{};
+        rx.src_dev_id = kDevIdLanTrunk; rx.src_ch = c;
+        rx.dst_dev_id = dev_id; rx.dst_ch = c;
+        rx.gain_db_x10 = 0; rx.flags = CHRONO_ROUTE_FLAG_ACTIVE;
+        edit_.routes[edit_.count++] = rx;
+    }
+    publish_locked();
+}
+
+LocalPatchSnapshot LocalPatchbay::snapshot() const noexcept {
+    LocalPatchSnapshot s{};
+    (void)live_.load(s);
+    return s;
+}
+
+uint32_t LocalPatchbay::revision() const noexcept {
+    LocalPatchSnapshot s{};
+    (void)live_.load(s);
+    return s.revision;
+}
+
+void LocalPatchbay::apply_rt(const LocalPatchSnapshot &snap,
+                             const int32_t *const *in_ptrs, const uint16_t *in_ch,
+                             int32_t *const *out_ptrs, const uint16_t *out_ch,
+                             uint32_t slot_count,
+                             const int32_t *lan_rx, uint16_t lan_rx_ch,
+                             int32_t *lan_tx, uint16_t lan_tx_ch,
+                             uint32_t frames, uint32_t stride) noexcept {
+    /* Zero outputs before sparse accumulation */
+    for (uint32_t s = 0u; s < slot_count; ++s) {
+        if (out_ptrs && out_ptrs[s] && out_ch && out_ch[s] > 0u) {
+            for (uint16_t c = 0u; c < out_ch[s]; ++c) {
+                std::memset(out_ptrs[s] + static_cast<size_t>(c) * stride, 0, frames * sizeof(int32_t));
+            }
+        }
+    }
+    if (lan_tx && lan_tx_ch > 0u) {
+        for (uint16_t c = 0u; c < lan_tx_ch; ++c) {
+            std::memset(lan_tx + static_cast<size_t>(c) * stride, 0, frames * sizeof(int32_t));
+        }
+    }
+
+    /* Track first-writer per destination for bit-exact unity fast path */
+    uint8_t slot_written[kMaxLocalSlots][64]{};
+    uint8_t lan_written[256]{};
+
+    const uint32_t rcnt = std::min<uint32_t>(snap.count, kMaxLocalPatchRoutes);
+    for (uint32_t i = 0u; i < rcnt; ++i) {
+        const auto &r = snap.routes[i];
+        if (!(r.flags & CHRONO_ROUTE_FLAG_ACTIVE) || (r.flags & CHRONO_ROUTE_FLAG_MUTE)) continue;
+
+        const int32_t *src = nullptr;
+        if (r.src_dev_id == kDevIdLanTrunk) {
+            if (lan_rx && r.src_ch < lan_rx_ch) src = lan_rx + static_cast<size_t>(r.src_ch) * stride;
+        } else if (r.src_dev_id < slot_count && in_ptrs && in_ptrs[r.src_dev_id] && in_ch && r.src_ch < in_ch[r.src_dev_id]) {
+            src = in_ptrs[r.src_dev_id] + static_cast<size_t>(r.src_ch) * stride;
+        }
+        if (!src) continue;
+
+        int32_t *dst = nullptr;
+        uint8_t *wflag = nullptr;
+        if (r.dst_dev_id == kDevIdLanTrunk) {
+            if (lan_tx && r.dst_ch < lan_tx_ch) {
+                dst = lan_tx + static_cast<size_t>(r.dst_ch) * stride;
+                if (r.dst_ch < 256u) wflag = &lan_written[r.dst_ch];
+            }
+        } else if (r.dst_dev_id < slot_count && out_ptrs && out_ptrs[r.dst_dev_id] && out_ch && r.dst_ch < out_ch[r.dst_dev_id]) {
+            dst = out_ptrs[r.dst_dev_id] + static_cast<size_t>(r.dst_ch) * stride;
+            if (r.dst_dev_id < kMaxLocalSlots && r.dst_ch < 64u) wflag = &slot_written[r.dst_dev_id][r.dst_ch];
+        }
+        if (!dst) continue;
+
+        const bool inv = (r.flags & CHRONO_ROUTE_FLAG_PHASE_INV) != 0u;
+        const bool is_unity = (r.gain_db_x10 == 0 && !inv);
+        const bool first = (wflag != nullptr && *wflag == 0u);
+        if (wflag) *wflag = 1u;
+
+        if (is_unity && first) {
+            /* 100% bit-exact copy (max_err == 0) */
+            std::memcpy(dst, src, frames * sizeof(int32_t));
+        } else if (is_unity) {
+            for (uint32_t f = 0u; f < frames; ++f) {
+                dst[f] = clamp24(static_cast<int64_t>(dst[f]) + static_cast<int64_t>(src[f]));
+            }
+        } else {
+            const int64_t gq16 = static_cast<int64_t>(gain_q16_from_db_x10(r.gain_db_x10)) * (inv ? -1LL : 1LL);
+            for (uint32_t f = 0u; f < frames; ++f) {
+                const int64_t scaled = (static_cast<int64_t>(src[f]) * gq16) >> 16;
+                dst[f] = clamp24(static_cast<int64_t>(dst[f]) + scaled);
+            }
+        }
+    }
+}
+
+/* ============================ MultiDeviceRack ============================ */
+
+MultiDeviceRack::MultiDeviceRack() {
+    /* Slots 0..2 are the permanent 3 virtual SHM buses */
+    slots_[0].desc = { 0u, static_cast<uint8_t>(chrono::fabric::DeviceKind::VirtualSystemShm),    256u, 256u, true,  true,  false, true,  0.0, -120.0f, "CrossLink_Virtual_System (ASIO/HAL)", "shm-v2.1" };
+    slots_[1].desc = { 1u, static_cast<uint8_t>(chrono::fabric::DeviceKind::VirtualDawDirect),    256u, 256u, true,  true,  false, false, 0.0, -120.0f, "CrossLink_DAW_Direct (BroadcastDAW)", "shm-v2.1" };
+    slots_[2].desc = { 2u, static_cast<uint8_t>(chrono::fabric::DeviceKind::VirtualBroadcastTap),   0u, 256u, true,  true,  false, false, 0.0, -120.0f, "CrossLink_Broadcast_Tap (OBS Studio)", "shm-spmc" };
+    slots_[3].desc = { 3u, static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalWasapi),        2u,   2u, false, false, true,  false, 0.0, -120.0f, "System default", "" };
+}
+
+MultiDeviceRack::~MultiDeviceRack() {
+    for (uint8_t s = 0u; s < kMaxLocalSlots; ++s) detach_slot(s);
+}
+
+std::vector<LocalDeviceDesc> MultiDeviceRack::enumerate_audio_devices() {
+    std::vector<LocalDeviceDesc> out;
+    out.push_back({ 0u, static_cast<uint8_t>(chrono::fabric::DeviceKind::VirtualSystemShm),    256u, 256u, true, true,  false, true,  0.0, -120.0f, "CrossLink_Virtual_System (ASIO/HAL)", "shm-v2.1" });
+    out.push_back({ 1u, static_cast<uint8_t>(chrono::fabric::DeviceKind::VirtualDawDirect),    256u, 256u, true, true,  false, false, 0.0, -120.0f, "CrossLink_DAW_Direct (BroadcastDAW)", "shm-v2.1" });
+    out.push_back({ 2u, static_cast<uint8_t>(chrono::fabric::DeviceKind::VirtualBroadcastTap),   0u, 256u, true, true,  false, false, 0.0, -120.0f, "CrossLink_Broadcast_Tap (OBS Studio)", "shm-spmc" });
+
+    const auto phys = AudioIo::list_devices();
+    uint8_t id = 3u;
+    for (const auto &line : phys) {
+        if (id >= CHRONO_FABRIC_MAX_DEVS_PER_NODE) break;
+        LocalDeviceDesc d{};
+        d.dev_id = id++;
+        d.is_virtual = false;
+        d.is_attached = false;
+        d.is_primary_out = (d.dev_id == 3u);
+        d.name = line;
+        d.in_channels = 2u;
+        d.out_channels = 2u;
+#if defined(_WIN32)
+        if (line.find("ASIO") != std::string::npos || line.find("asio") != std::string::npos) {
+            d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAsio);
+            d.backend = "asio";
+            d.in_channels = 16u;
+            d.out_channels = 16u;
+        } else if (line.find("Loopback") != std::string::npos) {
+            d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalLoopback);
+            d.backend = "wasapi-loopback";
+            d.out_channels = 0u;
+        } else {
+            d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalWasapi);
+            d.backend = "wasapi-shared";
+        }
+#elif defined(__APPLE__)
+        d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalCoreAudio);
+        d.backend = "coreaudio";
+#else
+        d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAlsa);
+        d.backend = "alsa";
+#endif
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
+bool MultiDeviceRack::configure_slot(uint8_t slot_id, const LocalDeviceDesc &desc,
+                                     uint32_t sample_rate, uint32_t max_block_frames,
+                                     bool open_hardware, std::string &err) {
+    if (slot_id >= kMaxLocalSlots) { err = "invalid slot_id"; return false; }
+    std::lock_guard<std::mutex> lk(m_);
+    auto &st = slots_[slot_id];
+    if (st.io) { st.io->close(); st.io.reset(); }
+
+    st.desc = desc;
+    st.desc.dev_id = slot_id;
+    const uint32_t ch = std::max<uint32_t>(2u, std::max<uint32_t>(desc.in_channels, desc.out_channels));
+    const uint32_t capped_ch = std::min<uint32_t>(ch, 64u);
+    const uint32_t blk = std::max<uint32_t>(max_block_frames, 256u);
+
+    /* Preallocate PolyphaseAsrc for secondary clock domains (0 RT heap allocations!) */
+    st.asrc.configure(static_cast<uint16_t>(capped_ch), 24u, false, blk);
+    st.asrc.set_step_q32(ulac::sync::ppm_to_step_q32(static_cast<int32_t>(desc.asrc_ppm)));
+    st.max_ch = capped_ch;
+    st.max_frames = blk;
+    st.drift_ppm.store(desc.asrc_ppm, std::memory_order_release);
+
+    if (open_hardware && !desc.is_virtual) {
+        AudioIoConfig ac{};
+        ac.sample_rate = sample_rate;
+        ac.channels = static_cast<uint16_t>(capped_ch);
+        ac.input = desc.in_channels > 0u;
+        ac.output = desc.out_channels > 0u;
+        ac.loopback = (desc.kind == static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalLoopback));
+        ac.backend = desc.backend;
+        ac.device = (desc.name == "System default") ? std::string() : desc.name;
+        auto io = std::make_unique<AudioIo>();
+        if (!io->open(ac, err)) {
+            st.desc.is_attached = false;
+            return false;
+        }
+        io->arm_playback();
+        st.io = std::move(io);
+    }
+    st.desc.is_attached = true;
+    if (desc.is_primary_out) {
+        for (uint8_t i = 0u; i < kMaxLocalSlots; ++i) slots_[i].desc.is_primary_out = (i == slot_id);
+        primary_out_slot_.store(slot_id, std::memory_order_release);
+    }
+    return true;
+}
+
+void MultiDeviceRack::detach_slot(uint8_t slot_id) {
+    if (slot_id >= kMaxLocalSlots) return;
+    std::lock_guard<std::mutex> lk(m_);
+    auto &st = slots_[slot_id];
+    if (st.io) { st.io->close(); st.io.reset(); }
+    if (!st.desc.is_virtual) st.desc.is_attached = false;
+}
+
+bool MultiDeviceRack::set_primary_output(const std::string &device_name, const std::string &backend,
+                                         uint16_t channels, uint32_t sample_rate, std::string &err) {
+    LocalDeviceDesc d{};
+    d.dev_id = 3u;
+    d.name = device_name.empty() ? std::string("System default") : device_name;
+    d.backend = backend;
+    d.in_channels = 0u;
+    d.out_channels = std::max<uint16_t>(2u, channels);
+    d.is_virtual = false;
+    d.is_primary_out = true;
+    d.is_attached = true;
+#if defined(_WIN32)
+    d.kind = static_cast<uint8_t>(backend == "asio" ? chrono::fabric::DeviceKind::PhysicalAsio : chrono::fabric::DeviceKind::PhysicalWasapi);
+#elif defined(__APPLE__)
+    d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalCoreAudio);
+#else
+    d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAlsa);
+#endif
+    return configure_slot(3u, d, sample_rate, 512u, false, err);
+}
+
+void MultiDeviceRack::set_slot_drift_ppm(uint8_t slot_id, double ppm) noexcept {
+    if (slot_id >= kMaxLocalSlots) return;
+    slots_[slot_id].drift_ppm.store(ppm, std::memory_order_release);
+    slots_[slot_id].asrc.set_step_q32(ulac::sync::ppm_to_step_q32(static_cast<int32_t>(ppm)));
+}
+
+uint32_t MultiDeviceRack::process_slot_input_rt(uint8_t slot_id, const int32_t *in_planar,
+                                                uint32_t in_frames, uint32_t in_stride,
+                                                int32_t *out_planar, uint32_t out_cap_frames,
+                                                uint32_t out_stride) noexcept {
+    if (slot_id >= kMaxLocalSlots || !in_planar || !out_planar || in_frames == 0u) return 0u;
+    auto &st = slots_[slot_id];
+    const uint32_t ch = std::min<uint32_t>(st.max_ch, 64u);
+    if (ch == 0u) return 0u;
+    const double ppm = st.drift_ppm.load(std::memory_order_acquire);
+    if (std::fabs(ppm) < 1e-6) {
+        const uint32_t n = std::min<uint32_t>(in_frames, out_cap_frames);
+        for (uint32_t c = 0u; c < ch; ++c) {
+            std::memcpy(out_planar + static_cast<size_t>(c) * out_stride,
+                        in_planar  + static_cast<size_t>(c) * in_stride,
+                        n * sizeof(int32_t));
+        }
+        return n;
+    }
+    uint32_t produced = 0u;
+    (void)st.asrc.process_planar(in_planar, in_frames, in_stride,
+                                 out_planar, out_cap_frames, out_stride, &produced);
+    return produced;
+}
+
+std::vector<LocalDeviceDesc> MultiDeviceRack::list_slots() const {
+    std::lock_guard<std::mutex> lk(m_);
+    std::vector<LocalDeviceDesc> v;
+    v.reserve(kMaxLocalSlots);
+    for (const auto &s : slots_) {
+        LocalDeviceDesc d = s.desc;
+        d.asrc_ppm = s.drift_ppm.load(std::memory_order_relaxed);
+        v.push_back(std::move(d));
+    }
+    return v;
+}
+
+uint64_t MultiDeviceRack::total_xruns() const noexcept {
+    uint64_t sum = 0u;
+    for (const auto &s : slots_) {
+        sum += s.xruns;
+        if (s.io) sum += s.io->xruns();
+    }
+    return sum;
+}
+
+} /* namespace crosslink */

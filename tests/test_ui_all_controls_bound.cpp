@@ -58,6 +58,9 @@ int main() {
             if (id == "peer.field") { ui.key_text("127.0.0.1:50298"); ui.key_enter(); }
             if (id == "name.field") { ui.key_text("cl-test"); ui.key_enter(); }
             if (id == "net.port.field") { ui.key_backspace(); ui.key_text("8"); ui.key_enter(); }
+            if (id == "auth.server.field") { ui.key_text("0"); ui.key_enter(); }
+            if (id == "auth.user.field") { ui.key_text("1"); ui.key_enter(); }
+            if (id == "auth.pass.field") { ui.key_text("x"); ui.key_enter(); }
             ui.tick();
             ui.draw(nc);
             const std::string after = ui.fingerprint();
@@ -88,6 +91,12 @@ int main() {
         }
     };
     sweep();
+    /* Sweep Central LAN Fabric & Browser-Style Server Auth tabs */
+    ui.press("workspace.view.LAN_FABRIC");
+    sweep();
+    ui.press("auth.tab.REQUEST_ROLE");
+    sweep();
+    ui.press("workspace.view.LOCAL_MATRIX");
     for (const char *b : { "patch.bank.8", "patch.bank.16", "patch.bank.32" }) {
         ui.press(b);
         for (const char *side : { "patch.side.TX", "patch.side.RX" }) {

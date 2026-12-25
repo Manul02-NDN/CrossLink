@@ -16,8 +16,10 @@
 
 #include "cl_meter.hpp"
 #include "cl_midi_bridge.hpp"
+#include "cl_multi_device.hpp"
 #include "cl_patchbay.hpp"
 #include "cl_seqlock.hpp"
+#include "cl_server_ctrl.hpp"
 #include "cl_stagebox_sync.hpp"
 #include "ulac/ulac_midi.h"
 
@@ -28,7 +30,7 @@
 #include <string>
 #include <vector>
 
-#define CROSSLINK_VERSION_STRING "1.2.0-unified"
+#define CROSSLINK_VERSION_STRING "1.3.0-unified"
 
 namespace crosslink {
 
@@ -220,6 +222,10 @@ public:
 
     Patchbay &tx_patch() { return tx_patch_; }
     Patchbay &rx_patch() { return rx_patch_; }
+    MultiDeviceRack &rack() { return rack_; }
+    const MultiDeviceRack &rack() const { return rack_; }
+    ChronoServerController &server() { return server_; }
+    const ChronoServerController &server() const { return server_; }
 
     std::vector<PeerInfo> peers() const;
     bool connect_peer(size_t index);
@@ -234,8 +240,10 @@ private:
     std::unique_ptr<Impl> impl_;
     std::atomic<bool>     running_{false};
     std::atomic<uint64_t> control_epoch_{0u};
-    Patchbay              tx_patch_;
-    Patchbay              rx_patch_;
+    Patchbay               tx_patch_;
+    Patchbay               rx_patch_;
+    MultiDeviceRack        rack_;
+    ChronoServerController server_;
 };
 
 } /* namespace crosslink */
