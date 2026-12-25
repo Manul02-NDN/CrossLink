@@ -204,8 +204,6 @@ private:
     uint32_t bank_ = 16u;
     uint32_t dst_page_ = 0u;
     bool patch_rx_ = false;
-    int filter_src_idx_ = 0;
-    int filter_dst_idx_ = 0;
     uint16_t sel_src_ch_ = 0u;
     uint16_t sel_dst_ch_ = 0u;
     double insp_trim_db_ = 0.0;
