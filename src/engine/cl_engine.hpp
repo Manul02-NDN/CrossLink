@@ -15,8 +15,10 @@
 #define CROSSLINK_ENGINE_HPP
 
 #include "cl_meter.hpp"
+#include "cl_midi_bridge.hpp"
 #include "cl_patchbay.hpp"
 #include "cl_seqlock.hpp"
+#include "cl_stagebox_sync.hpp"
 #include "ulac/ulac_midi.h"
 
 #include <atomic>
@@ -26,7 +28,7 @@
 #include <string>
 #include <vector>
 
-#define CROSSLINK_VERSION_STRING "1.1.0-ulac"
+#define CROSSLINK_VERSION_STRING "1.2.0-unified"
 
 namespace crosslink {
 
@@ -90,11 +92,26 @@ struct EngineConfig {
     std::string shm_name = "";            /* primary SPSC bus slot: "" = system slot, or "CrossLink_DAW_Direct" */
     uint32_t    prewarm_ms = 0u;          /* TX SESSION / PTP pre-warm before first media: 0 = 20 ms Eth / 200 ms Wi-Fi */
 
-    /* v1.1.0-ulac unified ecosystem options */
+    /* v1.1.0 / v1.2.0-unified ecosystem options */
     bool        direct_stagebox = false;       /* auto-accept ULAC-256 Container v3 without waiting for CLNK SESSION */
     bool        enable_daw_direct_slot = true; /* when shm_name=="", also serve Slot 2 CrossLink_DAW_Direct in parallel */
     bool        enable_broadcast_tap = true;   /* publish Slot 3 CrossLink_Broadcast_Tap (256-ch SPMC for OBS/Monitor) */
     bool        enable_legacy_mirror = true;   /* dormant CrossLinkAudioBus_v1 64-ch float32 AVX2 mirror (0% CPU idle) */
+
+    /* v1.2.0-unified Stagebox CSPL2 (:50211) Name Sync, Built-in LAN MIDI2 (:50215) Bridge & CIEM2 (:50212) Stage IEM */
+    bool           cspl2_sync        = true;
+    uint16_t       cspl2_port        = CHRONO_PORT_MANIFEST; /* 50211 */
+    bool           midi_bridge       = false;
+    MidiBridgeMode midi_mode         = MidiBridgeMode::Direct;
+    bool           midi_multicast    = false;
+    bool           midi_require_hmac = true;
+    uint16_t       midi_port         = ULAC_MIDI_DEFAULT_PORT; /* 50215 */
+    std::string    midi_stagebox_ip  = "";
+    std::string    midi_port_in      = "auto";
+    std::string    midi_port_out     = "auto";
+    uint8_t        iem_bus           = 0u; /* 0 = OFF, 1..16 = Aux/IEM 1..16 (:50212, 0.50 ms 24-sample + Twin-Tail) */
+    uint16_t       iem_port          = CHRONO_PORT_ULAC_IEM; /* 50212 */
+    std::string    tandem_key_hex    = ""; /* optional 64-hex shared HMAC-SHA256-64 key */
 
     uint16_t frame_size() const {
         if (frame_samples == 24u || frame_samples == 32u || frame_samples == 48u || frame_samples == 96u || frame_samples == 192u)
@@ -160,8 +177,10 @@ struct EngineStatus {
     double   calibrated_ms = 0.0;
     uint16_t rx_channels = 0u;
     uint8_t  rx_profile = 0u;
-    /* Network MIDI2 (ulac/ulac_midi.h) */
+    /* Network MIDI2 (ulac/ulac_midi.h) + v1.2.0 Built-in LAN MIDI2 Bridge (:50215), CSPL2 (:50211) & CIEM2 (:50212) */
     uint64_t midi_tx_events = 0u, midi_rx_events = 0u, midi_rx_dedup = 0u, midi_auth_failures = 0u;
+    MidiBridgeStats   midi_bridge;
+    StageboxSyncStats stagebox;
     /* process */
     double   cpu_pct = 0.0;
     double   ram_mb = 0.0;
@@ -193,6 +212,11 @@ public:
     bool   send_midi(uint8_t status, uint8_t data1, uint8_t data2, uint8_t port_index = 0u, uint64_t media_ts_us = 0u) noexcept;
     size_t poll_midi(ulac::midi::UlacMidiEvent *out_events, size_t max_events) noexcept;
     void   set_midi_auth_key(const uint8_t *key32, bool require_rx_auth = false) noexcept;
+
+    /* v1.2.0-unified Built-in LAN MIDI2 (:50215) Bridge & CSPL2 (:50211) / CIEM2 (:50212) accessors */
+    bool   send_bridge_midi(uint8_t status, uint8_t data1, uint8_t data2, uint8_t port_index = 0u, uint64_t media_ts_us = 0u) noexcept;
+    size_t poll_bridge_midi(ulac::midi::UlacMidiEvent *out_events, size_t max_events) noexcept;
+    std::string channel_name(uint32_t ch) const;
 
     Patchbay &tx_patch() { return tx_patch_; }
     Patchbay &rx_patch() { return rx_patch_; }

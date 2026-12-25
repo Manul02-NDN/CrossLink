@@ -78,6 +78,18 @@ std::string preset_to_text(const EngineConfig &c, const PatchMap &tx, const Patc
     o << "physical_channels = " << c.physical_channels << "\n";
     o << "node_name = " << c.node_name << "\n";
     o << "verify = " << (c.verify ? 1 : 0) << "\n";
+    o << "cspl2_sync = " << (c.cspl2_sync ? 1 : 0) << "\n";
+    o << "cspl2_port = " << c.cspl2_port << "\n";
+    o << "midi_bridge = " << (c.midi_bridge ? 1 : 0) << "\n";
+    o << "midi_mode = " << static_cast<int>(c.midi_mode) << "\n";
+    o << "midi_multicast = " << (c.midi_multicast ? 1 : 0) << "\n";
+    o << "midi_require_hmac = " << (c.midi_require_hmac ? 1 : 0) << "\n";
+    o << "midi_port = " << c.midi_port << "\n";
+    o << "midi_stagebox_ip = " << c.midi_stagebox_ip << "\n";
+    o << "midi_port_in = " << c.midi_port_in << "\n";
+    o << "midi_port_out = " << c.midi_port_out << "\n";
+    o << "iem_bus = " << static_cast<int>(c.iem_bus) << "\n";
+    o << "iem_port = " << c.iem_port << "\n";
     put_map(o, "tx", tx);
     put_map(o, "rx", rx);
     return o.str();
@@ -130,6 +142,18 @@ bool preset_from_text(const std::string &text, EngineConfig &out, PatchMap &tx_o
         else if (k == "physical_channels") c.physical_channels = static_cast<uint16_t>(iv);
         else if (k == "node_name") c.node_name = v;
         else if (k == "verify") c.verify = iv != 0;
+        else if (k == "cspl2_sync") c.cspl2_sync = iv != 0;
+        else if (k == "cspl2_port") c.cspl2_port = static_cast<uint16_t>(iv);
+        else if (k == "midi_bridge") c.midi_bridge = iv != 0;
+        else if (k == "midi_mode") c.midi_mode = iv != 0 ? MidiBridgeMode::AudioSynced : MidiBridgeMode::Direct;
+        else if (k == "midi_multicast") c.midi_multicast = iv != 0;
+        else if (k == "midi_require_hmac") c.midi_require_hmac = iv != 0;
+        else if (k == "midi_port") c.midi_port = static_cast<uint16_t>(iv);
+        else if (k == "midi_stagebox_ip") c.midi_stagebox_ip = v;
+        else if (k == "midi_port_in") c.midi_port_in = v;
+        else if (k == "midi_port_out") c.midi_port_out = v;
+        else if (k == "iem_bus") c.iem_bus = static_cast<uint8_t>(iv >= 0 && iv <= 16 ? iv : 0);
+        else if (k == "iem_port") c.iem_port = static_cast<uint16_t>(iv);
         else if (k.size() > 3u && (k.compare(0, 3, "tx.") == 0 || k.compare(0, 3, "rx.") == 0)) {
             PatchMap &m = k[0] == 't' ? tx : rx;
             const std::string rest = k.substr(3u);

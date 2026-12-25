@@ -98,6 +98,8 @@ void StudioUi::refresh_lists() {
     for (const auto &n : list_nics()) nics_.push_back(n.ip);
     presets_ = list_presets();
     devices_ = AudioIo::list_devices();
+    midi_ins_ = LanMidiBridge::list_inputs();
+    midi_outs_ = LanMidiBridge::list_outputs();
 }
 
 void StudioUi::say(const std::string &s) {
@@ -129,8 +131,8 @@ void StudioUi::layout(float w, float h) {
     h_ = std::max(h, 760.f);
     z1_ = { 0, 0, w_, 118 };
     z2_ = { 0, 118, 560, h_ - 118 - 44 };
-    z3_ = { 560, 118, w_ - 560, 318 };
-    z4_ = { 560, 436, w_ - 560, h_ - 436 - 44 };
+    z3_ = { 560, 118, w_ - 560, 378 };
+    z4_ = { 560, 496, w_ - 560, h_ - 496 - 44 };
     build();
 }
 
@@ -391,6 +393,54 @@ void StudioUi::build() {
                 apply();
             });
         add("net.port.field", "Port", Kind::Field, 3, { x + 330, y, 90, bh }, [this]() { focus_ = "net.port.field"; });
+        y += bh + 6;
+        /* v1.2.0-unified Built-in LAN MIDI2 (:50215) Hub Bridge */
+        add("midi.bridge", "MIDI :50215", Kind::Toggle, 3, { x, y, 82, bh },
+            [this]() { cfg_.midi_bridge = !cfg_.midi_bridge; apply(); },
+            [this]() { return cfg_.midi_bridge; });
+        segs("midi.mode", 3, x + 86, y, 74, bh, { "DIRECT", "AUD-SYNC" },
+             [this](size_t i) { cfg_.midi_mode = i == 0u ? MidiBridgeMode::Direct : MidiBridgeMode::AudioSynced; apply(); },
+             [this](size_t i) { return cfg_.midi_mode == (i == 0u ? MidiBridgeMode::Direct : MidiBridgeMode::AudioSynced); });
+        add("midi.hmac", "HMAC", Kind::Toggle, 3, { x + 242, y, 56, bh },
+            [this]() { cfg_.midi_require_hmac = !cfg_.midi_require_hmac; apply(); },
+            [this]() { return cfg_.midi_require_hmac; });
+        add("midi.in", "MIDI IN", Kind::Button, 3, { x + 302, y, 114, bh }, [this]() {
+            midi_ins_ = LanMidiBridge::list_inputs();
+            std::vector<std::string> opts{ "auto", "off" };
+            opts.insert(opts.end(), midi_ins_.begin(), midi_ins_.end());
+            midi_in_idx_ = (midi_in_idx_ + 1u) % opts.size();
+            cfg_.midi_port_in = opts[midi_in_idx_];
+            apply();
+            say("MIDI IN: " + cfg_.midi_port_in);
+        });
+        add("midi.out", "MIDI OUT", Kind::Button, 3, { x + 420, y, 114, bh }, [this]() {
+            midi_outs_ = LanMidiBridge::list_outputs();
+            std::vector<std::string> opts{ "auto", "off" };
+            opts.insert(opts.end(), midi_outs_.begin(), midi_outs_.end());
+            midi_out_idx_ = (midi_out_idx_ + 1u) % opts.size();
+            cfg_.midi_port_out = opts[midi_out_idx_];
+            apply();
+            say("MIDI OUT: " + cfg_.midi_port_out);
+        });
+        y += bh + 6;
+        /* v1.2.0-unified Personal Stage Monitor CIEM2 (:50212, 0.50 ms 24-sample + Twin-Tail) & CSPL2 Names */
+        add("iem.enable", "CIEM2 :50212", Kind::Toggle, 3, { x, y, 96, bh },
+            [this]() { cfg_.iem_bus = (cfg_.iem_bus == 0u ? 1u : 0u); apply(); },
+            [this]() { return cfg_.iem_bus > 0u; });
+        add("iem.bus.minus", "-", Kind::Button, 3, { x + 100, y, 32, bh }, [this]() {
+            cfg_.iem_bus = (cfg_.iem_bus <= 1u) ? 16u : static_cast<uint8_t>(cfg_.iem_bus - 1u);
+            apply();
+        });
+        add("iem.bus.plus", "+", Kind::Button, 3, { x + 216, y, 32, bh }, [this]() {
+            cfg_.iem_bus = (cfg_.iem_bus >= 16u) ? 1u : static_cast<uint8_t>(cfg_.iem_bus + 1u);
+            apply();
+        });
+        add("midi.mcast", "MCAST .215", Kind::Toggle, 3, { x + 256, y, 90, bh },
+            [this]() { cfg_.midi_multicast = !cfg_.midi_multicast; apply(); },
+            [this]() { return cfg_.midi_multicast; });
+        add("cspl2.sync", "CSPL2 Names", Kind::Toggle, 3, { x + 350, y, 114, bh },
+            [this]() { cfg_.cspl2_sync = !cfg_.cspl2_sync; apply(); },
+            [this]() { return cfg_.cspl2_sync; });
     }
 
     /* ================= zone 4: meter bridge & health strip ================= */
@@ -471,7 +521,8 @@ std::string StudioUi::fingerprint() const {
     f += "|txrev " + std::to_string(e_.tx_patch().revision()) + " rxrev " + std::to_string(e_.rx_patch().revision());
     f += "|focus " + focus_ + "|toast " + toast_ + "|view " + std::to_string(meter_view_) + " side " + std::to_string(meters_tx_ ? 1 : 0);
     f += "|bank " + std::to_string(bank_) + " page " + std::to_string(dst_page_) + " prx " + std::to_string(patch_rx_ ? 1 : 0);
-    f += "|dev " + std::to_string(device_idx_) + " peer " + peer_text_ + " name " + name_text_;
+    f += "|dev " + std::to_string(device_idx_) + " min " + std::to_string(midi_in_idx_) + " mout " + std::to_string(midi_out_idx_) +
+         " peer " + peer_text_ + " name " + name_text_;
     return f;
 }
 
@@ -507,6 +558,8 @@ void StudioUi::draw_control(Canvas &c, const Control &k) {
     else if (k.id == "nic.primary") label = "NIC A: " + (cfg_.primary_nic.empty() ? std::string("any") : cfg_.primary_nic);
     else if (k.id == "nic.secondary") label = "NIC B: " + (cfg_.secondary_nic.empty() ? std::string("off") : cfg_.secondary_nic);
     else if (k.id == "io.device") label = "Device: " + (cfg_.physical_device.empty() ? std::string("system default") : cfg_.physical_device);
+    else if (k.id == "midi.in") label = "IN: " + (cfg_.midi_port_in.empty() ? std::string("auto") : cfg_.midi_port_in);
+    else if (k.id == "midi.out") label = "OUT: " + (cfg_.midi_port_out.empty() ? std::string("auto") : cfg_.midi_port_out);
     else if (k.id.rfind("peers.node.", 0) == 0) {
         const size_t i = static_cast<size_t>(std::stoi(k.id.substr(11)));
         label = i < peers_.size() ? peers_[i].name + "  " + peers_[i].ip : "-";
@@ -525,7 +578,7 @@ void StudioUi::draw_zone_session(Canvas &c) {
     c.fill(z1_, kPanel);
     c.line(0, z1_.h - 0.5f, w_, z1_.h - 0.5f, kLine);
     c.text({ 12, 10, 190, 28 }, "CrossLink Studio", Font::Big, kText);
-    c.text({ 12, 36 - 6, 190, 14 }, "ULAC-256 v1.8.1-eth", Font::Small, kDim);
+    c.text({ 12, 36 - 6, 196, 14 }, "v1.2.0-unified · ULAC-256 v1.9", Font::Small, kDim);
     /* driver status */
     const bool ready = st_.driver_ready, inst = st_.driver_installed;
     c.fill({ 480, 10, 272, 28 }, ready ? Color{ 0.10f, 0.30f, 0.18f, 1 } : Color{ 0.30f, 0.20f, 0.08f, 1 });
@@ -567,9 +620,12 @@ void StudioUi::draw_zone_patch(Canvas &c) {
     (void)nb;
     /* channel strip header + footer */
     const uint32_t ch0 = dst_page_ * bank_ + 1u;
+    const std::string stg_nm = e_.channel_name(ch0 - 1u);
     for (const auto &k : controls_)
         if (k.id == "patch.bank.solo")
-            c.text({ k.rect.x + 70, k.rect.y, 300, k.rect.h }, "destination ch " + std::to_string(ch0) + "-" + std::to_string(ch0 + bank_ - 1u) + (patch_rx_ ? " (RX out)" : " (TX in)"),
+            c.text({ k.rect.x + 70, k.rect.y, 300, k.rect.h },
+                   "destination ch " + std::to_string(ch0) + "-" + std::to_string(ch0 + bank_ - 1u) +
+                   (stg_nm.empty() ? "" : (" [" + stg_nm + "]")) + (patch_rx_ ? " (RX out)" : " (TX in)"),
                    Font::Small, kText);
     const float fy = z2_.y + z2_.h - 26;
     c.text({ 12, fy, 536, 20 },
@@ -582,7 +638,7 @@ void StudioUi::draw_zone_codec(Canvas &c) {
     c.fill(z3_, kPanel);
     c.text({ z3_.x + 12, z3_.y + 6, 400, 20 }, "ULAC-256 CODEC & SYNC DECK", Font::Bold, kDim);
     float y = z3_.y + 30;
-    for (const char *l : { "CHANNELS", "RATE / DEPTH", "PROFILE", "TRANSPORT", "FEC", "BUFFER", "ASRC", "THREADS TX/RX", "A/V DELAY" }) {
+    for (const char *l : { "CHANNELS", "RATE / DEPTH", "PROFILE", "TRANSPORT", "FEC", "BUFFER", "ASRC", "THREADS TX/RX", "A/V DELAY", "LAN MIDI", "STAGE IEM" }) {
         c.text({ z3_.x + 12, y, 96, 24 }, l, Font::Small, kDim);
         y += 30;
     }
@@ -593,6 +649,9 @@ void StudioUi::draw_zone_codec(Canvas &c) {
     c.text({ x + 2 * 90 + 66, z3_.y + 30 + 5 * 30, 56, 24 }, fmt("%.0f ms", cfg_.buffer_ms), Font::Bold, kText, Align::Center);
     c.text({ x + 92, z3_.y + 30 + 8 * 30, 60, 24 }, std::to_string(cfg_.av_delay_ms) + " ms", Font::Bold, kText, Align::Center);
     c.text({ x + 4 * 34 + 4, z3_.y + 30 + 7 * 30, 56, 24 }, "RX", Font::Small, kDim, Align::Center);
+    c.text({ x + 134, z3_.y + 30 + 10 * 30, 80, 24 },
+           cfg_.iem_bus == 0u ? "Aux OFF" : ("Aux " + std::to_string(cfg_.iem_bus) + " 0.5m"),
+           Font::Bold, cfg_.iem_bus > 0u ? kGreen : kDim, Align::Center);
     /* live sync readouts */
     const float rx = z3_.x + z3_.w - 210;
     float ry = z3_.y + 34;
@@ -612,6 +671,14 @@ void StudioUi::draw_zone_codec(Canvas &c) {
         row("TX profile", "L" + std::to_string(st_.tx_profile) + " FEC " + std::to_string(st_.tx_fec_pct) + "%", kText);
     row("Calibrated", st_.calibrated_ms > 0 ? fmt("%.0f ms", st_.calibrated_ms) : "-", kText);
     row("max_err", std::to_string(st_.rx_max_err), st_.rx_max_err == 0 ? kGreen : kRed);
+    row("MIDI TX/RX", std::to_string(st_.midi_bridge.tx_events + st_.midi_tx_events) + "/" +
+                      std::to_string(st_.midi_bridge.rx_events + st_.midi_rx_events) + " d" +
+                      std::to_string(st_.midi_bridge.rx_dedup + st_.midi_rx_dedup),
+        st_.midi_bridge.running ? kGreen : kDim);
+    row("CIEM2/CSPL", std::to_string(st_.stagebox.iem_rx_frames) + "/h" +
+                      std::to_string(st_.stagebox.iem_twintail_healed) + " n" +
+                      std::to_string(st_.stagebox.synced_names_count),
+        (st_.stagebox.cspl2_online || st_.stagebox.iem_online) ? kGreen : kDim);
 }
 
 void StudioUi::draw_zone_meters(Canvas &c) {
@@ -654,12 +721,14 @@ void StudioUi::draw_zone_meters(Canvas &c) {
     c.fill_many(red.data(), red.size(), kRed);
     c.fill_many(rms.data(), rms.size(), kAccent);
     c.fill_many(hold.data(), hold.size(), kText);
-    /* channel numbers on large cells */
-    if (chh >= 18 && cw >= 30)
+    /* channel numbers (+ synced CSPL2 stage channel labels) on large cells */
+    if (chh >= 16 && cw >= 30)
         for (uint32_t i = 0; i < std::min<uint32_t>(ch, 256u); ++i) {
             const int col = meter_view_ == 2 ? static_cast<int>(i / bank_) : static_cast<int>(i % cols);
             const int row = meter_view_ == 2 ? static_cast<int>(i % bank_) : static_cast<int>(i / cols);
-            c.text({ area.x + col * cw + 3, area.y + row * chh + 1, cw - 4, 12 }, std::to_string(i + 1u), Font::Small, kDim);
+            const std::string snm = e_.channel_name(i);
+            const std::string lbl = snm.empty() ? std::to_string(i + 1u) : (std::to_string(i + 1u) + " " + snm);
+            c.text({ area.x + col * cw + 3, area.y + row * chh + 1, cw - 4, 12 }, lbl, Font::Small, snm.empty() ? kDim : kText);
         }
 }
 

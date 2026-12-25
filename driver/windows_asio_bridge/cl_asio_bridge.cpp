@@ -79,6 +79,7 @@ public:
     ~CrossLinkAsio() {
         stop();
         disposeBuffers();
+        tap_.close();
         bus_.close();
         g_objects.fetch_sub(1);
     }
@@ -103,6 +104,7 @@ public:
 
     ASIOBool init(void *) override {
         if (!bus_.open(nullptr, true)) { set_err("CrossLink SHM bus could not be opened"); return ASIOFalse; }
+        (void)tap_.open_slot(CL_SHM_BROADCAST_TAP, false);
         h_ = bus_.header();
         h_->driver_channels.store(static_cast<uint32_t>(ch_count_), std::memory_order_release);
         const uint32_t er = h_->sample_rate.load(std::memory_order_acquire);
@@ -110,7 +112,7 @@ public:
         return ASIOTrue;
     }
     void getDriverName(char *name) override { std::snprintf(name, 32, "%s", drv_name_); }
-    long getDriverVersion() override { return 0x00010100; /* 1.1.0 */ }
+    long getDriverVersion() override { return 0x00010200; /* 1.2.0 */ }
     void getErrorMessage(char *s) override { std::snprintf(s, 124, "%s", err_); }
 
     ASIOError start() override {
@@ -192,6 +194,18 @@ public:
         info->isActive = active_[info->isInput ? 0 : 1][info->channel] ? ASIOTrue : ASIOFalse;
         info->channelGroup = 0;
         info->type = ASIOSTInt32LSB;
+        if (info->isInput != ASIOFalse) {
+            if (!tap_.is_open()) (void)tap_.open_slot(CL_SHM_BROADCAST_TAP, false);
+            if (tap_.is_open() && tap_host_alive(*tap_.block(), qpc_ns())) {
+                const char *tn = tap_.block()->ch_names[info->channel];
+                const bool is_default = (tn[0] == 'C' && tn[1] == 'L' && tn[2] == ' ' &&
+                                         tn[3] == 'C' && tn[4] == 'h' && tn[5] == ' ');
+                if (tn[0] != '\0' && !is_default) {
+                    std::snprintf(info->name, sizeof(info->name), "%.*s", 31, tn);
+                    return ASE_OK;
+                }
+            }
+        }
         std::snprintf(info->name, sizeof(info->name), "CL %s %ld", info->isInput ? "In" : "Out", info->channel + 1);
         return ASE_OK;
     }
@@ -342,6 +356,7 @@ private:
     const char * const drv_name_;
     std::atomic<long> refs_{ 1 };
     ShmMapping bus_;
+    TapMapping tap_;
     ClShmHeader *h_ = nullptr;
     std::atomic<uint32_t> rate_{ 48000u };
     long bufsize_ = 0;

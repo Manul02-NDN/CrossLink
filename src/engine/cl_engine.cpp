@@ -104,6 +104,11 @@ int sanitize(EngineConfig &c) {
         c.frame_samples = 0u; ++n;
     }
     if (c.prewarm_ms > 1000u) { c.prewarm_ms = 1000u; ++n; }
+    if (c.cspl2_port == 0u) { c.cspl2_port = CHRONO_PORT_MANIFEST; ++n; }
+    if (c.midi_port == 0u) { c.midi_port = ULAC_MIDI_DEFAULT_PORT; ++n; }
+    if (static_cast<uint8_t>(c.midi_mode) > 1u) { c.midi_mode = MidiBridgeMode::Direct; ++n; }
+    if (c.iem_bus > 16u) { c.iem_bus = 0u; ++n; }
+    if (c.iem_port == 0u) { c.iem_port = CHRONO_PORT_ULAC_IEM; ++n; }
     {
         char nm[64];
         if (!c.shm_name.empty() && !shm_platform_name(c.shm_name.c_str(), nm, sizeof(nm))) { c.shm_name.clear(); ++n; }
@@ -306,7 +311,8 @@ struct RingServo {
             last_min = win_min;
             win_min = 1e18;
             win_samples = 0u;
-            const double err = (last_min - target_frames * n) / n;
+            const double tf = (io >= 512u) ? std::max(target_frames, 4.0) : target_frames;
+            const double err = (last_min - tf * n) / n;
             const double e = err > 0.5 ? err - 0.5 : (err < -0.5 ? err + 0.5 : 0.0);
             corr = std::clamp((producer ? -e : e) * kGainPpmPerFrame, -kMaxCorrPpm, kMaxCorrPpm);
         }
@@ -372,7 +378,10 @@ struct RingGateState {
         gate_aligned = false;
     }
 
-    static uint64_t start_level(uint64_t io, uint32_t n) { return io + 2u * static_cast<uint64_t>(n); }
+    static uint64_t start_level(uint64_t io, uint32_t n) {
+        const uint64_t margin = (io >= 512u) ? 4u : 2u;
+        return io + margin * static_cast<uint64_t>(n);
+    }
 
     bool gate(ClShmRing &r, uint64_t io_n, uint32_t n) {
         const uint64_t w = r.write_pos.load(std::memory_order_acquire);
@@ -430,6 +439,10 @@ struct Engine::Impl {
 
     AudioIo io;
     std::string last_error;
+
+    /* v1.2.0-unified Built-in LAN MIDI2 (:50215) Bridge & CSPL2 (:50211) / CIEM2 (:50212) Stagebox Sync */
+    LanMidiBridge      midi_bridge_eng;
+    StageboxSyncClient stagebox_sync;
 
     /* Lock-free Network MIDI2 queues (0 RT heap allocations) */
     FixedSpscQueue<MidiOutCmd, 512>                  tx_midi_q;
@@ -1457,7 +1470,7 @@ void Engine::Impl::rx_main() {
             return true;
         }
         if (!consumed) { if (drive_servo) ++sink_align_skips; return false; }
-        const uint64_t want = 3u * static_cast<uint64_t>(S.N);
+        const uint64_t want = ((iob >= 512u) ? 5u : 3u) * static_cast<uint64_t>(S.N);
         uint64_t have = ring_available(R);
         while (have + S.N <= want) {
             ring_write(base, R, chans, S.N, [&](uint32_t) -> const int32_t * { return zero_frame.data(); });
@@ -1948,6 +1961,11 @@ void Engine::Impl::disc_main() {
                 if (r <= 0) break;
                 proto::Beacon b{};
                 if (!proto::read_beacon(buf, static_cast<size_t>(r), b) || b.node_id == node_id) continue;
+                if (b.mode == 2u && b.channels >= 64u) {
+                    const EngineConfig ec = snap();
+                    if (ec.peer_ip.empty()) stagebox_sync.update_stagebox_ip(rx_ip);
+                    if (ec.midi_stagebox_ip.empty() && ec.peer_ip.empty()) midi_bridge_eng.update_stagebox_ip(rx_ip, ec.midi_port);
+                }
                 std::lock_guard<std::mutex> g(peers_m);
                 bool found = false;
                 for (auto &p : peers) {
@@ -2046,19 +2064,27 @@ bool Engine::virtual_driver_installed() {
 }
 
 bool Engine::send_midi(uint8_t status, uint8_t data1, uint8_t data2, uint8_t port_index, uint64_t media_ts_us) noexcept {
+    bool ok_br = false;
+    if (impl_->midi_bridge_eng.running()) {
+        ok_br = impl_->midi_bridge_eng.inject_event(status, data1, data2, port_index, media_ts_us);
+    }
     MidiOutCmd cmd{};
     cmd.media_ts_us = media_ts_us;
     cmd.status = status;
     cmd.data1 = data1;
     cmd.data2 = data2;
     cmd.port_index = static_cast<uint8_t>(port_index & 0x0Fu);
-    return impl_->tx_midi_q.push(cmd);
+    const bool ok_q = impl_->tx_midi_q.push(cmd);
+    return ok_br || ok_q;
 }
 
 size_t Engine::poll_midi(ulac::midi::UlacMidiEvent *out_events, size_t max_events) noexcept {
     if (out_events == nullptr || max_events == 0u) return 0u;
     size_t n = 0u;
     while (n < max_events && impl_->rx_midi_q.pop(out_events[n])) ++n;
+    if (n < max_events && impl_->midi_bridge_eng.running()) {
+        n += impl_->midi_bridge_eng.poll_events(out_events + n, max_events - n);
+    }
     return n;
 }
 
@@ -2073,6 +2099,22 @@ void Engine::set_midi_auth_key(const uint8_t *key32, bool require_rx_auth) noexc
         impl_->midi_has_key.store(false, std::memory_order_release);
     }
     impl_->midi_key_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    impl_->midi_bridge_eng.set_auth_key(key32, require_rx_auth);
+    impl_->stagebox_sync.set_auth_key(key32, require_rx_auth);
+}
+
+bool Engine::send_bridge_midi(uint8_t status, uint8_t data1, uint8_t data2, uint8_t port_index, uint64_t media_ts_us) noexcept {
+    return impl_->midi_bridge_eng.inject_event(status, data1, data2, port_index, media_ts_us);
+}
+
+size_t Engine::poll_bridge_midi(ulac::midi::UlacMidiEvent *out_events, size_t max_events) noexcept {
+    return impl_->midi_bridge_eng.poll_events(out_events, max_events);
+}
+
+std::string Engine::channel_name(uint32_t ch) const {
+    char nm[16]{};
+    if (impl_->stagebox_sync.get_channel_name(ch, nm)) return std::string(nm);
+    return std::string();
 }
 
 bool Engine::start(const EngineConfig &cfg_in) {
@@ -2130,35 +2172,37 @@ bool Engine::start(const EngineConfig &cfg_in) {
         }
     }
 
-    /* Slot 3 (SPMC Broadcast Tap) & Dormant Legacy 64-ch Bus Mirror: published by RX / Duplex engines */
+    /* Slot 3 (SPMC Broadcast Tap) & Dormant Legacy 64-ch Bus Mirror: published by RX / Duplex / CIEM2 engines */
     I.tap_ok = false;
     I.legacy_ok = false;
-    if (c.rx_active()) {
+    if (c.rx_active() || c.iem_bus > 0u) {
         if (c.enable_broadcast_tap) {
             I.tap_ok = I.tap.open_slot(CL_SHM_BROADCAST_TAP, true);
             if (I.tap_ok) {
                 ClBroadcastTapBlock *tb = I.tap.block();
                 tb->sample_rate.store(c.sample_rate, std::memory_order_relaxed);
-                tb->active_channels.store(c.channels, std::memory_order_relaxed);
+                tb->active_channels.store(c.rx_active() ? c.channels : 2u, std::memory_order_relaxed);
                 tb->host_pid.store(pid, std::memory_order_release);
                 tb->host_heartbeat_ns.store(now, std::memory_order_release);
             }
         }
-        if (c.enable_legacy_mirror) {
+        if (c.rx_active() && c.enable_legacy_mirror) {
             I.legacy_ok = I.legacy_bus.open(nullptr, true);
             if (I.legacy_ok) I.legacy_bus.host_heartbeat(c.sample_rate, c.channels);
         }
     }
 
     /* physical device */
-    const bool want_io = (c.tx_active() && (c.source == AudioSource::Physical || c.source == AudioSource::Loopback)) || (c.rx_active() && c.sink == AudioSink::Physical);
+    const bool iem_only_phys = (!c.rx_active() && c.iem_bus > 0u && c.sink == AudioSink::Physical);
+    const bool want_io = (c.tx_active() && (c.source == AudioSource::Physical || c.source == AudioSource::Loopback)) ||
+                         (c.rx_active() && c.sink == AudioSink::Physical) || iem_only_phys;
     if (want_io) {
         AudioIoConfig a{};
         a.sample_rate = c.sample_rate;
-        a.channels = c.physical_channels;
-        a.frames_per_callback = c.frame_size();
+        a.channels = iem_only_phys ? std::max<uint16_t>(2u, c.physical_channels) : c.physical_channels;
+        a.frames_per_callback = iem_only_phys ? 24u : c.frame_size();
         a.input = c.tx_active() && c.source == AudioSource::Physical;
-        a.output = c.rx_active() && c.sink == AudioSink::Physical;
+        a.output = (c.rx_active() && c.sink == AudioSink::Physical) || iem_only_phys;
         a.loopback = c.tx_active() && c.source == AudioSource::Loopback;
         a.defer_output_dma = true;
         a.backend = c.physical_backend;
@@ -2173,6 +2217,83 @@ bool Engine::start(const EngineConfig &cfg_in) {
             return false;
         }
     }
+
+    /* Resolve shared Tandem HMAC-SHA256-64 key (explicit hex -> set_midi_auth_key -> env -> bootstrap seed) */
+    uint8_t shared_key[CHRONO_TANDEM_KEY_BYTES]{};
+    bool have_shared_key = true;
+    chrono::tandem::derive_default_tandem_key(shared_key);
+    if (const char *env_hex = std::getenv("CHRONO_TANDEM_KEY_HEX")) {
+        (void)chrono::tandem::parse_key_hex32(env_hex, shared_key);
+    }
+    if (I.midi_has_key.load(std::memory_order_acquire)) {
+        std::memcpy(shared_key, I.midi_key, CHRONO_TANDEM_KEY_BYTES);
+    }
+    if (!c.tandem_key_hex.empty()) {
+        (void)chrono::tandem::parse_key_hex32(c.tandem_key_hex.c_str(), shared_key);
+    }
+
+    /* Start v1.2.0-unified Stagebox CSPL2 (:50211) Name Sync & CIEM2 (:50212) Personal Stage Monitor */
+    const bool is_local_loopback_test = (c.peer_ip == "127.0.0.1" && c.peer_port != CHRONO_PORT_SPLIT_TX_A &&
+                                         c.cspl2_port == CHRONO_PORT_MANIFEST && c.iem_bus == 0u && !c.direct_stagebox);
+    if ((c.cspl2_sync || c.iem_bus > 0u) && !is_local_loopback_test) {
+        StageboxSyncConfig sc{};
+        sc.cspl2_enabled     = c.cspl2_sync;
+        sc.require_hmac      = c.midi_require_hmac;
+        sc.cspl2_port        = c.cspl2_port;
+        sc.iem_bus           = c.iem_bus;
+        sc.iem_frame_samples = 24u;
+        sc.iem_profile       = static_cast<uint8_t>(std::min<uint8_t>(static_cast<uint8_t>(c.quality), 2u));
+        sc.iem_port          = c.iem_port;
+        sc.stagebox_ip       = !c.peer_ip.empty() ? c.peer_ip : c.midi_stagebox_ip;
+        std::memcpy(sc.key32, shared_key, CHRONO_TANDEM_KEY_BYTES);
+        sc.has_key           = have_shared_key;
+        sc.tap_block         = I.tap_ok ? I.tap.block() : nullptr;
+        const uint32_t iem_sr = c.sample_rate;
+        const bool feed_iem_out = !c.rx_active();
+        if (feed_iem_out) {
+            sc.on_iem_stereo = [&I, iem_sr, iem_only_phys](const int32_t *l, const int32_t *r, uint32_t frames) {
+                const int64_t t_now = monotonic_time_ns();
+                if (I.tap_ok && frames <= 192u) {
+                    int32_t planar[2 * 192];
+                    std::memcpy(&planar[0], l, frames * sizeof(int32_t));
+                    std::memcpy(&planar[frames], r, frames * sizeof(int32_t));
+                    tap_publish_planar(*I.tap.block(), planar, 2u, frames, frames, iem_sr, t_now, t_now);
+                }
+                if (iem_only_phys && I.io.is_open() && I.io.playback().ready()) {
+                    LocalRing &pr = I.io.playback();
+                    const uint32_t pch = std::max<uint32_t>(2u, I.io.channels());
+                    ring_write(pr.base(), pr.ring(), pch, frames, [&](uint32_t ch) -> const int32_t * {
+                        return ch == 0u ? l : (ch == 1u ? r : nullptr);
+                    });
+                    if (!I.io.is_playback_armed()) {
+                        const uint64_t want = std::max<uint64_t>(96u, 3u * static_cast<uint64_t>(I.io.burst_frames()));
+                        if (ring_available(pr.ring()) >= want) (void)I.io.arm_playback();
+                    }
+                }
+            };
+        }
+        (void)I.stagebox_sync.start(sc);
+    }
+
+    /* Start v1.2.0-unified Built-in Virtual MIDI Loopback <-> LAN MIDI2 (:50215) Hub Bridge */
+    if (c.midi_bridge) {
+        MidiBridgeConfig mc{};
+        mc.enabled      = true;
+        mc.mode         = c.midi_mode;
+        mc.multicast    = c.midi_multicast;
+        mc.require_hmac = c.midi_require_hmac;
+        mc.hub_port     = c.midi_port;
+        mc.sample_rate  = c.sample_rate;
+        mc.buffer_ms    = c.buffer_ms;
+        mc.stagebox_ip  = !c.midi_stagebox_ip.empty() ? c.midi_stagebox_ip : c.peer_ip;
+        mc.local_nic_ip = c.primary_nic;
+        mc.port_in      = c.midi_port_in;
+        mc.port_out     = c.midi_port_out;
+        mc.node_name    = c.node_name.empty() ? "CrossLink" : c.node_name;
+        std::memcpy(mc.key32, shared_key, ULAC_MIDI_KEY_BYTES);
+        mc.has_key      = have_shared_key;
+        (void)I.midi_bridge_eng.start(mc);
+    }
     running_.store(true, std::memory_order_release);
     if (c.tx_active()) I.tx_th = std::thread([&I]() { I.tx_main(); });
     if (c.rx_active()) I.rx_th = std::thread([&I]() { I.rx_main(); });
@@ -2184,6 +2305,8 @@ void Engine::stop() {
     Impl &I = *impl_;
     if (!running_.load() && !I.tx_th.joinable() && !I.rx_th.joinable() && !I.disc_th.joinable()) return;
     I.stop.store(true, std::memory_order_release);
+    I.midi_bridge_eng.stop();
+    I.stagebox_sync.stop();
     if (I.tx_th.joinable()) I.tx_th.join();
     if (I.rx_th.joinable()) I.rx_th.join();
     if (I.disc_th.joinable()) I.disc_th.join();
@@ -2230,7 +2353,13 @@ void Engine::set_config(const EngineConfig &in) {
                       old.duration_s == c.duration_s && old.tx_blackout_ms == c.tx_blackout_ms && old.timeline_lock == c.timeline_lock &&
                       old.frame_samples == c.frame_samples && old.prewarm_ms == c.prewarm_ms && old.shm_name == c.shm_name &&
                       old.direct_stagebox == c.direct_stagebox && old.enable_daw_direct_slot == c.enable_daw_direct_slot &&
-                      old.enable_broadcast_tap == c.enable_broadcast_tap && old.enable_legacy_mirror == c.enable_legacy_mirror;
+                      old.enable_broadcast_tap == c.enable_broadcast_tap && old.enable_legacy_mirror == c.enable_legacy_mirror &&
+                      old.cspl2_sync == c.cspl2_sync && old.cspl2_port == c.cspl2_port &&
+                      old.midi_bridge == c.midi_bridge && old.midi_mode == c.midi_mode &&
+                      old.midi_multicast == c.midi_multicast && old.midi_require_hmac == c.midi_require_hmac &&
+                      old.midi_port == c.midi_port && old.midi_stagebox_ip == c.midi_stagebox_ip &&
+                      old.midi_port_in == c.midi_port_in && old.midi_port_out == c.midi_port_out &&
+                      old.iem_bus == c.iem_bus && old.iem_port == c.iem_port && old.tandem_key_hex == c.tandem_key_hex;
     {
         std::lock_guard<std::mutex> g(impl_->cfg_m);
         impl_->cfg = c;
@@ -2298,6 +2427,8 @@ EngineStatus Engine::status() const {
     s.midi_rx_events = I.midi_rx_cnt.load(std::memory_order_relaxed);
     s.midi_rx_dedup = I.midi_dedup_cnt.load(std::memory_order_relaxed);
     s.midi_auth_failures = I.midi_auth_fail_cnt.load(std::memory_order_relaxed);
+    s.midi_bridge = I.midi_bridge_eng.stats();
+    s.stagebox = I.stagebox_sync.stats();
     s.cpu_pct = p.cpu_pct;
     s.ram_mb = p.ram_mb;
     s.uptime_s = running() ? static_cast<double>(now - I.t_start) / 1e9 : 0.0;

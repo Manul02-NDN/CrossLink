@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CrossLink VERSION 1.1.0 LANGUAGES C CXX)
+project(CrossLink VERSION 1.2.0 LANGUAGES C CXX)
 
 # CrossLink — ULAC-256 Edition. Own code on native OS APIs only; no third-party libraries (see THIRD_PARTY_NOTICES.md).
 
@@ -52,10 +52,10 @@ endif()
 
 if(MSVC)
     # C4324: alignas(64) padding of the SHM / SeqLock structures is intended (cache-line separation)
-    set(CL_WARN /W4 /permissive- /utf-8 /arch:AVX2 /wd4324)
+    set(CL_WARN /W4 /WX /permissive- /utf-8 /arch:AVX2 /wd4324)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 else()
-    set(CL_WARN -Wall -Wextra -Wpedantic -Wno-gnu-zero-variadic-macro-arguments)
+    set(CL_WARN -Wall -Wextra -Wpedantic -Werror -Wno-gnu-zero-variadic-macro-arguments)
 endif()
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -68,11 +68,15 @@ add_library(crosslink_engine STATIC
     src/engine/cl_audio_io.cpp
     src/engine/cl_net_util.cpp
     src/engine/cl_preset.cpp
+    src/engine/cl_midi_bridge.cpp
+    src/engine/cl_stagebox_sync.cpp
     ${ULAC256_DIR}/tests/test_signals.cpp   # integer reference signal generator of ULAC-256 (StudioHarmonicMix)
 )
 if(WIN32)
     target_sources(crosslink_engine PRIVATE src/engine/cl_wasapi_loopback.cpp)
-    target_link_libraries(crosslink_engine PUBLIC iphlpapi ole32 advapi32 avrt)
+    target_link_libraries(crosslink_engine PUBLIC iphlpapi ole32 advapi32 avrt winmm ws2_32)
+elseif(APPLE)
+    target_link_libraries(crosslink_engine PUBLIC "-framework CoreMIDI" "-framework CoreFoundation")
 endif()
 target_include_directories(crosslink_engine
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/engine

@@ -120,7 +120,11 @@ private:
     std::vector<std::string> nics_;
     std::vector<std::string> presets_;
     std::vector<std::string> devices_;
+    std::vector<std::string> midi_ins_;
+    std::vector<std::string> midi_outs_;
     size_t device_idx_ = 0u;
+    size_t midi_in_idx_ = 0u;
+    size_t midi_out_idx_ = 0u;
     std::string toast_;
     int toast_ticks_ = 0;
     int list_ticks_ = 0;

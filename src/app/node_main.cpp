@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
     double discover_s = 0.0;
     int log_ms = 1000;
     uint32_t midi_test_n = 0u;
+    uint32_t midi_bridge_send_n = 0u;
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
         auto next = [&]() -> const char * { return i + 1 < argc ? argv[++i] : ""; };
@@ -62,6 +63,19 @@ int main(int argc, char **argv) {
         else if (eq(a, "--legacy-mirror")) c.enable_legacy_mirror = std::atoi(next()) != 0;
         else if (eq(a, "--daw-direct-slot")) c.enable_daw_direct_slot = std::atoi(next()) != 0;
         else if (eq(a, "--midi-test")) midi_test_n = static_cast<uint32_t>(std::max(0, std::atoi(next())));
+        else if (eq(a, "--cspl2-sync")) c.cspl2_sync = std::atoi(next()) != 0;
+        else if (eq(a, "--cspl2-port")) c.cspl2_port = static_cast<uint16_t>(std::atoi(next()));
+        else if (eq(a, "--midi-bridge")) c.midi_bridge = std::atoi(next()) != 0;
+        else if (eq(a, "--midi-port-in")) { c.midi_port_in = next(); c.midi_bridge = true; }
+        else if (eq(a, "--midi-port-out")) { c.midi_port_out = next(); c.midi_bridge = true; }
+        else if (eq(a, "--midi-stagebox-ip")) { c.midi_stagebox_ip = next(); c.midi_bridge = true; }
+        else if (eq(a, "--midi-mode")) { const char *v = next(); c.midi_mode = eq(v, "audio-synced") ? MidiBridgeMode::AudioSynced : MidiBridgeMode::Direct; c.midi_bridge = true; }
+        else if (eq(a, "--midi-multicast")) { c.midi_multicast = std::atoi(next()) != 0; c.midi_bridge = true; }
+        else if (eq(a, "--midi-hmac")) c.midi_require_hmac = std::atoi(next()) != 0;
+        else if (eq(a, "--midi-bridge-send")) { midi_bridge_send_n = static_cast<uint32_t>(std::max(0, std::atoi(next()))); c.midi_bridge = true; }
+        else if (eq(a, "--iem-bus")) c.iem_bus = static_cast<uint8_t>(std::clamp(std::atoi(next()), 0, 16));
+        else if (eq(a, "--iem-port")) c.iem_port = static_cast<uint16_t>(std::atoi(next()));
+        else if (eq(a, "--tandem-key-hex")) c.tandem_key_hex = next();
         else if (eq(a, "--ch")) c.channels = static_cast<uint16_t>(std::atoi(next()));
         else if (eq(a, "--rate")) c.sample_rate = static_cast<uint32_t>(std::atoi(next()));
         else if (eq(a, "--bits")) c.bit_depth = static_cast<uint8_t>(std::atoi(next()));
@@ -153,9 +167,30 @@ int main(int argc, char **argv) {
     EngineStatus s{};
     bool device_printed = false;
     uint32_t midi_sent = 0u, midi_rcvd = 0u, midi_order_err = 0u;
+    uint32_t mb_sent = 0u, mb_rcvd = 0u;
     ulac::midi::UlacMidiEvent midi_ev[64]{};
-    std::thread midi_worker;
+    std::thread midi_worker, mb_worker;
     std::atomic<bool> midi_stop{false};
+    if (c.midi_bridge && (midi_bridge_send_n > 0u || c.duration_s > 0u)) {
+        mb_worker = std::thread([&]() {
+            for (int w = 0; w < 60 && !g_stop.load() && !midi_stop.load(); ++w)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            ulac::midi::UlacMidiEvent bev[64]{};
+            while (!g_stop.load() && !midi_stop.load()) {
+                if (mb_sent < midi_bridge_send_n) {
+                    const uint8_t note = static_cast<uint8_t>(36u + (mb_sent % 48u));
+                    const bool is_off = ((mb_sent & 1u) != 0u);
+                    const uint8_t st_b = is_off ? 0x80u : 0x90u;
+                    const uint8_t n_b  = static_cast<uint8_t>(36u + ((mb_sent / 2u) % 48u));
+                    const uint8_t vel  = is_off ? 0u : 100u;
+                    if (e.send_bridge_midi(st_b, n_b, vel, 0u, 0u)) ++mb_sent;
+                    (void)note;
+                }
+                mb_rcvd += static_cast<uint32_t>(e.poll_bridge_midi(bev, 64u));
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            }
+        });
+    }
     if (midi_test_n > 0u) {
         midi_worker = std::thread([&]() {
             /* Wait 1.5 s for both peers to be up before injecting deterministic MIDI2 burst */
@@ -205,6 +240,8 @@ int main(int argc, char **argv) {
     }
     midi_stop.store(true);
     if (midi_worker.joinable()) midi_worker.join();
+    if (mb_worker.joinable()) mb_worker.join();
+    while (const size_t got = e.poll_bridge_midi(midi_ev, 64u)) mb_rcvd += static_cast<uint32_t>(got);
     /* Final MIDI drain */
     if (midi_test_n > 0u) {
         while (const size_t got = e.poll_midi(midi_ev, 64u)) {
@@ -227,6 +264,32 @@ int main(int argc, char **argv) {
                     midi_test_n, midi_sent, midi_rcvd, midi_order_err,
                     static_cast<unsigned long long>(s.midi_rx_dedup),
                     static_cast<unsigned long long>(s.midi_auth_failures));
+    }
+    if (c.midi_bridge) {
+        std::printf("CL_MIDI_BRIDGE mode=%s hmac=%d online=%d sub_acks=%llu tx_ev=%llu tx_pkt=%llu rx_ev=%llu rx_pkt=%llu dedup=%llu auth_fail=%llu polled=%u\n",
+                    c.midi_mode == MidiBridgeMode::AudioSynced ? "audio-synced" : "direct",
+                    s.midi_bridge.hmac_active ? 1 : 0, s.midi_bridge.hub_online ? 1 : 0,
+                    static_cast<unsigned long long>(s.midi_bridge.sub_acks),
+                    static_cast<unsigned long long>(s.midi_bridge.tx_events),
+                    static_cast<unsigned long long>(s.midi_bridge.tx_packets),
+                    static_cast<unsigned long long>(s.midi_bridge.rx_events),
+                    static_cast<unsigned long long>(s.midi_bridge.rx_packets),
+                    static_cast<unsigned long long>(s.midi_bridge.rx_dedup),
+                    static_cast<unsigned long long>(s.midi_bridge.auth_failures),
+                    mb_rcvd);
+    }
+    if (c.cspl2_sync || c.iem_bus > 0u) {
+        std::printf("CL_STAGEBOX cspl2_online=%d cspl2_rx=%llu cspl2_rej=%llu names=%u ch1=\"%s\" iem_bus=%u iem_online=%d iem_fsmp=%u iem_pkts=%llu iem_frames=%llu iem_healed=%llu iem_drops=%llu iem_l_db=%.1f iem_r_db=%.1f\n",
+                    s.stagebox.cspl2_online ? 1 : 0,
+                    static_cast<unsigned long long>(s.stagebox.cspl2_rx_manifests),
+                    static_cast<unsigned long long>(s.stagebox.cspl2_auth_rejected),
+                    s.stagebox.synced_names_count, e.channel_name(0u).c_str(),
+                    s.stagebox.iem_bus, s.stagebox.iem_online ? 1 : 0, s.stagebox.iem_frame_samples,
+                    static_cast<unsigned long long>(s.stagebox.iem_rx_packets),
+                    static_cast<unsigned long long>(s.stagebox.iem_rx_frames),
+                    static_cast<unsigned long long>(s.stagebox.iem_twintail_healed),
+                    static_cast<unsigned long long>(s.stagebox.iem_dropouts),
+                    s.stagebox.iem_peak_l_dbfs, s.stagebox.iem_peak_r_dbfs);
     }
     std::printf("CL_SUMMARY state=\"%s\" tx_frames=%llu rx_frames=%llu complete=%llu exact=%llu mismatch=%llu max_err=%d healed=%llu plc=%llu underruns=%llu link_gaps=%llu cpu_avg=%.2f%% ram_max=%.1f MB\n",
                 state_name(s.state), static_cast<unsigned long long>(s.tx_frames), static_cast<unsigned long long>(s.rx_frames), static_cast<unsigned long long>(s.rx_complete),

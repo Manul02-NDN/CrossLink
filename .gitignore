@@ -1,5 +1,7 @@
 build/
 build-*/
+.secrets/
+probe_logs/
 .DS_Store
 *.user
 *.log
