@@ -24,6 +24,12 @@ if(CROSSLINK_BUILD_UI)
     target_compile_options(test_ui_all_controls_bound PRIVATE ${CL_WARN})
     add_test(NAME test_ui_all_controls_bound COMMAND test_ui_all_controls_bound)
     set_tests_properties(test_ui_all_controls_bound PROPERTIES TIMEOUT 300)
+
+    add_executable(test_ui_layout_no_overlap test_ui_layout_no_overlap.cpp)
+    target_link_libraries(test_ui_layout_no_overlap PRIVATE crosslink_ui_core)
+    target_compile_options(test_ui_layout_no_overlap PRIVATE ${CL_WARN})
+    add_test(NAME test_ui_layout_no_overlap COMMAND test_ui_layout_no_overlap)
+    set_tests_properties(test_ui_layout_no_overlap PROPERTIES TIMEOUT 60)
 endif()
 
 # driver-side bus emulator for the live two-machine test (tool, not a ctest)

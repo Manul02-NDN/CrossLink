@@ -51,6 +51,28 @@ public:
         CGContextSetRGBStrokeColor(cg, c.r, c.g, c.b, c.a);
         CGContextStrokeRectWithWidth(cg, CGRectMake(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1), w);
     }
+    void fill_rounded(const URect &r, float radius, Color c) override {
+        CGPathRef p = CGPathCreateWithRoundedRect(CGRectMake(r.x, r.y, r.w, r.h), radius, radius, nullptr);
+        CGContextSetRGBFillColor(cg, c.r, c.g, c.b, c.a);
+        CGContextAddPath(cg, p);
+        CGContextFillPath(cg);
+        CGPathRelease(p);
+    }
+    void stroke_rounded(const URect &r, float radius, Color c, float w) override {
+        CGPathRef p = CGPathCreateWithRoundedRect(CGRectMake(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1), radius, radius, nullptr);
+        CGContextSetRGBStrokeColor(cg, c.r, c.g, c.b, c.a);
+        CGContextSetLineWidth(cg, w);
+        CGContextAddPath(cg, p);
+        CGContextStrokePath(cg);
+        CGPathRelease(p);
+    }
+    void push_clip(const URect &r) override {
+        CGContextSaveGState(cg);
+        CGContextClipToRect(cg, CGRectMake(r.x, r.y, r.w, r.h));
+    }
+    void pop_clip() override {
+        CGContextRestoreGState(cg);
+    }
     void line(float x0, float y0, float x1, float y1, Color c, float w) override {
         CGContextSetRGBStrokeColor(cg, c.r, c.g, c.b, c.a);
         CGContextSetLineWidth(cg, w);
@@ -120,6 +142,7 @@ private:
         _engine = std::make_unique<Engine>();
         _ui = std::make_unique<StudioUi>(*_engine);
         _canvas = std::make_unique<CgCanvas>();
+        [self syncSystemAppearance];
         _ui->layout(static_cast<float>(r.size.width), static_cast<float>(r.size.height));
         __weak ClView *weakSelf = self;
         _timer = [NSTimer timerWithTimeInterval:1.0 / 60.0 repeats:YES block:^(NSTimer *) {
@@ -146,15 +169,30 @@ private:
     [super setFrameSize:s];
     _ui->layout(static_cast<float>(s.width), static_cast<float>(s.height));
 }
+- (void)syncSystemAppearance {
+    if (!_ui) return;
+    NSAppearanceName best = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+    _ui->set_system_light([best isEqualToString:NSAppearanceNameAqua]);
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self syncSystemAppearance];
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
     _canvas->cg = [[NSGraphicsContext currentContext] CGContext];
     _canvas->height = self.bounds.size.height;
+    const CGFloat s = static_cast<CGFloat>(_ui->ui_scale());
+    CGContextSaveGState(_canvas->cg);
+    CGContextScaleCTM(_canvas->cg, s, s);
     _ui->draw(*_canvas);
+    CGContextRestoreGState(_canvas->cg);
 }
 - (void)mouseDown:(NSEvent *)ev {
     const NSPoint p = [self convertPoint:ev.locationInWindow fromView:nil];
-    _ui->click(static_cast<float>(p.x), static_cast<float>(p.y));
+    const float s = _ui->ui_scale();
+    _ui->click(static_cast<float>(p.x) / s, static_cast<float>(p.y) / s);
     [self.window makeFirstResponder:self];
     [self setNeedsDisplay:YES];
 }

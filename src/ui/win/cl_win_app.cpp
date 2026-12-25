@@ -91,6 +91,20 @@ public:
         color(c);
         rt->DrawRectangle(D2D1::RectF(r.x + 0.5f, r.y + 0.5f, r.x + r.w - 0.5f, r.y + r.h - 0.5f), brush, w);
     }
+    void fill_rounded(const Rect &r, float radius, Color c) override {
+        color(c);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h), radius, radius), brush);
+    }
+    void stroke_rounded(const Rect &r, float radius, Color c, float w) override {
+        color(c);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.x + 0.5f, r.y + 0.5f, r.x + r.w - 0.5f, r.y + r.h - 0.5f), radius, radius), brush, w);
+    }
+    void push_clip(const Rect &r) override {
+        rt->PushAxisAlignedClip(D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+    void pop_clip() override {
+        rt->PopAxisAlignedClip();
+    }
     void line(float x0, float y0, float x1, float y1, Color c, float w) override {
         color(c);
         rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), brush, w);
@@ -138,7 +152,8 @@ struct App {
     void paint() {
         if (!make_target()) return;
         rt->BeginDraw();
-        rt->SetTransform(D2D1::Matrix3x2F::Identity());
+        const float s = ui ? ui->ui_scale() : 1.0f;
+        rt->SetTransform(D2D1::Matrix3x2F::Scale(s, s));
         ui->draw(canvas);
         if (rt->EndDraw() == D2DERR_RECREATE_TARGET) drop_target();
     }
@@ -149,6 +164,17 @@ struct App {
     float dip(LPARAM v) const { return static_cast<float>(static_cast<short>(v)) * 96.0f / dpi; }
 };
 App *g_app = nullptr;
+
+bool detect_windows_light_theme() {
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &val, &cb) == ERROR_SUCCESS) {
+        return val != 0;
+    }
+    return false;
+}
 
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     App *a = g_app;
@@ -176,15 +202,25 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_SETTINGCHANGE:
+        if (a != nullptr && a->ui) {
+            a->ui->set_system_light(detect_windows_light_theme());
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
     case WM_GETMINMAXINFO: {
         auto *mm = reinterpret_cast<MINMAXINFO *>(lp);
         const float s = a != nullptr ? a->dpi / 96.0f : 1.0f;
-        mm->ptMinTrackSize.x = static_cast<LONG>(1200 * s);
-        mm->ptMinTrackSize.y = static_cast<LONG>(760 * s);
+        mm->ptMinTrackSize.x = static_cast<LONG>(1120 * s);
+        mm->ptMinTrackSize.y = static_cast<LONG>(720 * s);
         return 0;
     }
     case WM_LBUTTONDOWN:
-        if (a != nullptr && a->ui) { a->ui->click(a->dip(LOWORD(lp)), a->dip(HIWORD(lp))); InvalidateRect(h, nullptr, FALSE); }
+        if (a != nullptr && a->ui) {
+            const float sc = a->ui->ui_scale();
+            a->ui->click(a->dip(LOWORD(lp)) / sc, a->dip(HIWORD(lp)) / sc);
+            InvalidateRect(h, nullptr, FALSE);
+        }
         SetFocus(h);
         return 0;
     case WM_CHAR:

@@ -1,8 +1,7 @@
 /*
- * CrossLink Studio UI — platform-neutral core: control registry, layout of the four zones, input handling and drawing
- * through an abstract Canvas. The platform shells (macOS: Cocoa + CoreGraphics + CoreText, Windows: Win32 + Direct2D +
- * DirectWrite) only implement Canvas and forward mouse / keyboard / timer events. Every control has an action bound to
- * CrossLinkEngine; test_ui_all_controls_bound presses all of them through the same click path as a user.
+ * CrossLink Studio UI v1.4.0 — LanVid Studio Neutral Grey Design System (Auto / Light / Dark, UA / EN).
+ * Platform-neutral core: 4-tab responsive layout (1120x720+), rounded Canvas primitives, clip stack,
+ * ui_scale (75%..150%), and overlay DropdownPopup that intercepts clicks before underlying controls.
  */
 #ifndef CROSSLINK_UI_HPP
 #define CROSSLINK_UI_HPP
@@ -20,6 +19,11 @@ namespace crosslink::ui {
 struct Rect {
     float x = 0, y = 0, w = 0, h = 0;
     bool contains(float px, float py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+    bool overlaps(const Rect &o) const {
+        constexpr float kEps = 0.5f;
+        return (x + kEps < o.x + o.w) && (o.x + kEps < x + w) &&
+               (y + kEps < o.y + o.h) && (o.y + kEps < y + h);
+    }
 };
 
 struct Color {
@@ -28,8 +32,46 @@ struct Color {
 
 enum class Font : uint8_t { Small = 0, Normal = 1, Bold = 2, Big = 3, Mono = 4 };
 enum class Align : uint8_t { Left = 0, Center = 1, Right = 2 };
+enum class ThemeMode : uint8_t { Auto = 0, Light = 1, Dark = 2 };
+enum class UiLang : uint8_t { UA = 0, EN = 1 };
+enum class StudioTab : uint8_t { Routing = 0, Devices = 1, Server = 2, Transport = 3 };
 
-/* Drawing backend (one per platform) */
+struct ThemePalette {
+    Color bg_canvas;
+    Color bg_topbar;
+    Color bg_card;
+    Color bg_card_hover;
+    Color bg_inset;
+    Color bg_pill_track;
+    Color bg_pill_active;
+    Color border;
+    Color border_subtle;
+    Color text_primary;
+    Color text_secondary;
+    Color text_muted;
+    Color cta_bg;
+    Color cta_hover;
+    Color cta_text;
+    Color btn_sec;
+    Color btn_sec_hover;
+    Color toggle_off;
+    Color accent_blue;
+    Color accent_blue_soft;
+    Color accent_blue_txt;
+    Color green;
+    Color green_soft;
+    Color amber;
+    Color amber_soft;
+    Color red;
+    Color red_soft;
+    Color purple;
+    Color purple_soft;
+};
+
+ThemePalette dark_studio_palette() noexcept;
+ThemePalette light_studio_palette() noexcept;
+
+/* Drawing backend (Win32 Direct2D / macOS CoreGraphics / NullCanvas for tests) */
 class Canvas {
 public:
     virtual ~Canvas() = default;
@@ -37,68 +79,102 @@ public:
     virtual void stroke(const Rect &r, Color c, float width = 1.0f) = 0;
     virtual void line(float x0, float y0, float x1, float y1, Color c, float width = 1.0f) = 0;
     virtual void text(const Rect &r, const std::string &s, Font f, Color c, Align a = Align::Left) = 0;
-    /* batched rectangles (meter bridge): one call per frame and colour group */
+    virtual void fill_rounded(const Rect &r, float radius, Color c) { (void)radius; fill(r, c); }
+    virtual void stroke_rounded(const Rect &r, float radius, Color c, float width = 1.0f) { (void)radius; stroke(r, c, width); }
+    virtual void push_clip(const Rect &r) { (void)r; }
+    virtual void pop_clip() {}
     virtual void fill_many(const Rect *rs, size_t n, Color c) {
         for (size_t i = 0; i < n; ++i) fill(rs[i], c);
     }
 };
 
-enum class Kind : uint8_t { Button, Toggle, Segment, Field, Cell, ListItem };
+enum class Kind : uint8_t { Button, Toggle, Segment, Field, Cell, ListItem, Dropdown, Cta };
 
 struct Control {
-    std::string id;        /* stable identifier ("mode.tx", "codec.fec.raid6", "patch.cell.3.5", ...) */
+    std::string id;
     std::string label;
     Kind kind = Kind::Button;
-    int zone = 0;          /* 1..4 */
+    int zone = 0; /* 1 = topbar, 2 = main content, 3 = popup overlay */
+    float radius = 8.0f;
     Rect rect;
-    std::function<void()> action;          /* the binding to the engine */
-    std::function<bool()> active;          /* highlighted state (segments / toggles), optional */
-    std::function<bool()> enabled;         /* greyed out when false (still pressable: shows why), optional */
+    std::function<void()> action;
+    std::function<bool()> active;
+    std::function<bool()> enabled;
+};
+
+struct DropdownPopup {
+    bool                     open = false;
+    std::string              owner_id;
+    Rect                     anchor{};
+    std::vector<std::string> items;
+    int                      selected_index = 0;
+    std::function<void(int)> on_select;
 };
 
 class StudioUi {
 public:
     explicit StudioUi(Engine &e);
 
-    /* layout for a window size (points); rebuilds the control list */
     void layout(float w, float h);
-    /* draws the whole window */
     void draw(Canvas &c);
-    /* 60 FPS tick: pulls engine status + meters (SeqLock snapshots) */
     void tick();
 
-    /* input */
-    bool click(float x, float y);                 /* true when a control was hit */
-    void key_text(const std::string &utf8);       /* typed text into the focused field */
+    bool click(float x, float y);
+    void key_text(const std::string &utf8);
     void key_backspace();
     void key_enter();
     void key_escape();
 
-    /* introspection (tests) */
+    /* Theme, Scale & Language */
+    void set_system_light(bool light);
+    void set_theme_mode(ThemeMode m);
+    ThemeMode theme_mode() const noexcept { return theme_mode_; }
+    bool is_light_active() const noexcept;
+    void set_ui_scale(float s);
+    float ui_scale() const noexcept { return ui_scale_; }
+    void set_lang(UiLang l);
+    UiLang lang() const noexcept { return lang_; }
+    StudioTab current_tab() const noexcept { return tab_; }
+
+    /* Introspection (tests) */
     const std::vector<Control> &controls() const { return controls_; }
-    bool press(const std::string &id);            /* clicks the centre of the control with this id */
+    bool press(const std::string &id);
+    bool popup_open() const noexcept { return popup_.open; }
     std::string focused_field() const { return focus_; }
     const std::string &toast() const { return toast_; }
     const EngineConfig &pending() const { return cfg_; }
     const EngineStatus &last_status() const { return st_; }
-    /* everything a control can change (engine config / patch / epoch / UI view state): the bound-control test */
     std::string fingerprint() const;
     void clear_toast() { toast_.clear(); toast_ticks_ = 0; }
 
 private:
     void build();
-    void add(const std::string &id, const std::string &label, Kind k, int zone, Rect r, std::function<void()> act,
-             std::function<bool()> active = nullptr, std::function<bool()> enabled = nullptr);
-    void apply(); /* pushes cfg_ to the engine (live or restart) */
+    void build_topbar();
+    void build_tab_routing();
+    void build_tab_devices();
+    void build_tab_server();
+    void build_tab_transport();
+    void add(const std::string &id, const std::string &label, Kind k, int zone, Rect r,
+             std::function<void()> act, std::function<bool()> active = nullptr,
+             std::function<bool()> enabled = nullptr, float radius = 8.0f);
+    void open_dropdown(const std::string &owner_id, Rect anchor, std::vector<std::string> items,
+                       int selected, std::function<void(int)> on_select);
+    void close_dropdown();
+    void apply();
     void say(const std::string &s);
     void refresh_lists();
+    const char *tr(const char *ua, const char *en) const noexcept { return lang_ == UiLang::UA ? ua : en; }
+    ThemePalette pal() const noexcept { return is_light_active() ? light_studio_palette() : dark_studio_palette(); }
 
-    void draw_zone_session(Canvas &c);
-    void draw_zone_patch(Canvas &c);
-    void draw_zone_codec(Canvas &c);
-    void draw_zone_fabric_server(Canvas &c);
-    void draw_zone_meters(Canvas &c);
-    void draw_control(Canvas &c, const Control &k);
+    void draw_topbar(Canvas &c, const ThemePalette &p);
+    void draw_tab_routing(Canvas &c, const ThemePalette &p);
+    void draw_tab_devices(Canvas &c, const ThemePalette &p);
+    void draw_tab_server(Canvas &c, const ThemePalette &p);
+    void draw_tab_transport(Canvas &c, const ThemePalette &p);
+    void draw_meters_card(Canvas &c, const ThemePalette &p, Rect area);
+    void draw_control(Canvas &c, const ThemePalette &p, const Control &k);
+    void draw_popup(Canvas &c, const ThemePalette &p);
+    void draw_footer(Canvas &c, const ThemePalette &p);
 
     Engine &e_;
     EngineConfig cfg_;
@@ -106,18 +182,31 @@ private:
     MeterSnapshot meters_{};
     bool meters_tx_ = false;
     std::vector<Control> controls_;
-    float w_ = 1440, h_ = 900;
-    Rect z1_, z2_, z3_, z4_;
-    /* patchbay view */
+    DropdownPopup popup_;
+
+    float raw_w_ = 1440.f, raw_h_ = 900.f;
+    float w_ = 1440.f, h_ = 900.f;
+    float ui_scale_ = 1.0f;
+    ThemeMode theme_mode_ = ThemeMode::Auto;
+    bool system_light_ = false;
+    UiLang lang_ = UiLang::UA;
+    StudioTab tab_ = StudioTab::Routing;
+
+    /* Routing state */
+    bool routing_fabric_scope_ = false;
     uint32_t bank_ = 16u;
-    uint32_t dst_page_ = 0u, src_page_ = 0u;
+    uint32_t dst_page_ = 0u;
     bool patch_rx_ = false;
-    /* meter view: 0 = 16x16, 1 = 8x32, 2 = bank strips */
+    int filter_src_idx_ = 0;
+    int filter_dst_idx_ = 0;
+    double insp_trim_db_ = 0.0;
+    bool insp_phase_inv_ = false;
+    bool mon_muted_ = false;
     int meter_view_ = 0;
-    /* text fields */
+
+    /* Text fields */
     std::string focus_;
     std::string peer_text_, name_text_;
-    /* lists */
     std::vector<PeerInfo> peers_;
     std::vector<std::string> nics_;
     std::vector<std::string> presets_;
@@ -129,14 +218,13 @@ private:
     size_t midi_in_idx_ = 0u;
     size_t midi_out_idx_ = 0u;
 
-    /* v1.3.0-fabric: Local Matrix vs Central LAN Fabric & ChronoOS Server Control + Simple Auth */
-    bool        fabric_view_ = false;
+    /* Server Auth & Fabric */
     bool        auth_req_tab_ = false;
     bool        auth_show_pass_ = false;
     bool        auth_remember_ = true;
     bool        allow_central_ctrl_ = true;
     bool        nudge_hidden_ = false;
-    uint8_t     auth_req_role_idx_ = 0u; /* 0=Engineer, 1=Talent, 2=Observer, 3=Admin */
+    uint8_t     auth_req_role_idx_ = 0u;
     uint8_t     auth_req_aux_ = 1u;
     double      srv_preamp_db_ = 24.0;
     std::string auth_server_text_ = "http://127.0.0.1:8080";
@@ -146,8 +234,8 @@ private:
     std::vector<FabricNodeView>     fabric_nodes_;
     std::vector<FabricRouteView>    fabric_routes_;
     std::vector<PendingRoleRequest> pending_reqs_;
-    uint32_t    fabric_op_epoch_ = 0u;
-    lanvid::updater::SuiteAutoUpdater suite_upd_{"CrossLinkStudio.exe", "3.6.0"};
+    uint32_t    ui_op_epoch_ = 0u;
+    lanvid::updater::SuiteAutoUpdater suite_upd_{"CrossLinkStudio.exe", "3.7.0"};
 
     std::string toast_;
     int toast_ticks_ = 0;

@@ -61,6 +61,7 @@ int main() {
             if (id == "auth.server.field") { ui.key_text("0"); ui.key_enter(); }
             if (id == "auth.user.field") { ui.key_text("1"); ui.key_enter(); }
             if (id == "auth.pass.field") { ui.key_text("x"); ui.key_enter(); }
+            if (ui.popup_open()) ui.key_escape();
             ui.tick();
             ui.draw(nc);
             const std::string after = ui.fingerprint();
@@ -91,12 +92,16 @@ int main() {
         }
     };
     sweep();
-    /* Sweep Central LAN Fabric & Browser-Style Server Auth tabs */
-    ui.press("workspace.view.LAN_FABRIC");
-    sweep();
-    ui.press("auth.tab.REQUEST_ROLE");
-    sweep();
-    ui.press("workspace.view.LOCAL_MATRIX");
+    /* Sweep all 4 LanVid Studio Neutral Grey tabs */
+    for (const char *tab : { "tab.devices", "tab.server", "tab.transport", "tab.routing" }) {
+        ui.press(tab);
+        sweep();
+        if (std::string(tab) == "tab.server") {
+            ui.press("auth.tab.request");
+            sweep();
+            ui.press("auth.tab.signin");
+        }
+    }
     for (const char *b : { "patch.bank.8", "patch.bank.16", "patch.bank.32" }) {
         ui.press(b);
         for (const char *side : { "patch.side.TX", "patch.side.RX" }) {
