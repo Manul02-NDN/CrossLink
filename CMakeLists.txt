@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CrossLink VERSION 1.3.0 LANGUAGES C CXX)
+project(CrossLink VERSION 1.3.1 LANGUAGES C CXX)
 
 # CrossLink — ULAC-256 Edition. Own code on native OS APIs only; no third-party libraries (see THIRD_PARTY_NOTICES.md).
 
@@ -72,6 +72,7 @@ add_library(crosslink_engine STATIC
     src/engine/cl_stagebox_sync.cpp
     src/engine/cl_multi_device.cpp
     src/engine/cl_server_ctrl.cpp
+    src/engine/crypto_primitives.cpp
     ${ULAC256_DIR}/tests/test_signals.cpp   # integer reference signal generator of ULAC-256 (StudioHarmonicMix)
 )
 if(WIN32)

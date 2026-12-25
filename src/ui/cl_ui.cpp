@@ -160,7 +160,7 @@ void StudioUi::build() {
         segs("workspace.view", 1, 480, y1, 134, bh, { "LOCAL MATRIX", "LAN FABRIC" },
              [this](size_t i) { fabric_view_ = (i == 1u); build(); say(fabric_view_ ? "Central LAN Fabric & ChronoOS Server" : "Local Device Matrix"); },
              [this](size_t i) { return fabric_view_ == (i == 1u); });
-        add("driver.check", "Check Driver", Kind::Button, 1, { 760, y1, 128, bh }, [this]() {
+        add("driver.check", "Check Driver", Kind::Button, 1, { 760, y1, 104, bh }, [this]() {
             const EngineStatus s = e_.status();
 #if defined(__APPLE__)
             say(s.driver_installed ? (s.driver_ready ? "Virtual driver installed and running" : "Driver installed; idle (no app is using CrossLink Virtual Audio)")
@@ -168,6 +168,27 @@ void StudioUi::build() {
 #else
             say(s.driver_installed ? "CrossLink driver registered" : "Driver not registered: run scripts\\install_windows_driver.ps1 as administrator");
 #endif
+        });
+        add("suite.update.check", "Update", Kind::Button, 1, { 868, y1, 68, bh }, [this]() {
+            const auto st = suite_upd_.status();
+            ++fabric_op_epoch_;
+            if (e_.server().session().on_air_locked) {
+                say("Quiet Show Mode: updates paused while ON AIR");
+            } else if (st.update_available) {
+                say("Suite v" + st.latest_version + " ready (Ed25519 verified)");
+            } else {
+                say("Suite v" + st.current_version + " up to date");
+            }
+        });
+        add("suite.update.later", "Later", Kind::Button, 1, { 940, y1, 52, bh }, [this]() {
+            suite_upd_.dismiss_later();
+            ++fabric_op_epoch_;
+            say("Update reminder postponed for this session");
+        });
+        add("suite.update.skip", "Skip", Kind::Button, 1, { 996, y1, 48, bh }, [this]() {
+            suite_upd_.skip_version();
+            ++fabric_op_epoch_;
+            say("Skipped current update version");
         });
         add("session.startstop", "START", Kind::Button, 1, { w_ - 160, y1, 148, 62 }, [this]() {
             if (e_.running()) { e_.stop(); say("stopped"); }
@@ -771,13 +792,13 @@ void StudioUi::draw_zone_session(Canvas &c) {
     c.fill(z1_, kPanel);
     c.line(0, z1_.h - 0.5f, w_, z1_.h - 0.5f, kLine);
     c.text({ 12, 10, 190, 28 }, "CrossLink Studio", Font::Big, kText);
-    c.text({ 12, 36 - 6, 196, 14 }, "v1.3.0-unified · ULAC-256 v1.9", Font::Small, kDim);
+    c.text({ 12, 36 - 6, 196, 14 }, "v1.3.1-unified · ULAC-256 v1.9", Font::Small, kDim);
     /* user/server session badge */
     const auto ss = e_.server().session();
     const bool ready = st_.driver_ready;
-    c.text({ 896, 10, 260, 28 },
+    c.text({ 1052, 10, 210, 28 },
            ss.connected ? ("User: " + ss.username + " [" + ss.role + "]")
-                        : (ready ? ("Driver READY  clients " + std::to_string(st_.driver_io_clients)) : "Local Mode (No Login Required)"),
+                        : (ready ? ("Driver READY  clients " + std::to_string(st_.driver_io_clients)) : "Local Mode (No Login)"),
            Font::Small, ss.connected ? kGreen : kDim);
     /* main badge */
     const float bx = std::max(990.f, w_ - 470.f);

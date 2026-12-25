@@ -8,6 +8,7 @@
 #define CROSSLINK_UI_HPP
 
 #include "cl_engine.hpp"
+#include "lanvid/suite_auto_updater.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -146,6 +147,7 @@ private:
     std::vector<FabricRouteView>    fabric_routes_;
     std::vector<PendingRoleRequest> pending_reqs_;
     uint32_t    fabric_op_epoch_ = 0u;
+    lanvid::updater::SuiteAutoUpdater suite_upd_{"CrossLinkStudio.exe", "3.6.0"};
 
     std::string toast_;
     int toast_ticks_ = 0;
