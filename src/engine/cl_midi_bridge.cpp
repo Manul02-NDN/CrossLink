@@ -84,6 +84,7 @@ bool parse_host_port(const std::string &spec, uint16_t def_port, uint32_t &ip_be
     return true;
 }
 
+#if defined(_WIN32)
 bool match_port_name(const std::string &dev, const std::string &want) {
     if (want == "off" || want == "none") return false;
     if (want.empty() || want == "auto") {
@@ -94,6 +95,7 @@ bool match_port_name(const std::string &dev, const std::string &want) {
     }
     return dev.find(want) != std::string::npos;
 }
+#endif
 
 } /* namespace */
 
