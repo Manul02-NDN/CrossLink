@@ -332,8 +332,12 @@ void StudioUi::build_tab_routing() {
             [this, i]() { return !slot_collapsed_[i]; }, nullptr, 7.0f);
     }
     const float clk_x = w_ - pad - clk_w;
-    add("vb.clock.master", tr("* MASTER CLK", "* MASTER CLK"), Kind::Dropdown, 2, { clk_x, rack_y, clk_w, rack_h }, [this, clk_x, rack_y, rack_h]() {
-        std::vector<std::string> opts{ "Auto / Primary", "ASIO1 (HW)", "WDM1 (WASAPI)", "LAN PI-PLL (Xeon)", "Internal Steady" };
+    add("vb.clock.master", tr("★ МАЙСТЕР", "★ MASTER CLK"), Kind::Dropdown, 2, { clk_x, rack_y, clk_w, rack_h }, [this, clk_x, rack_y, rack_h]() {
+        std::vector<std::string> opts{
+            tr("Авто / Основний вихід", "Auto / Primary"),
+            "ASIO1 (HW)", "WDM1 (WASAPI)", "LAN PI-PLL (Xeon)",
+            tr("Внутрішній клок", "Internal Steady")
+        };
         int cur = 0;
         const uint8_t m = e_.rack().master_clock_slot();
         if (m == 0u) cur = 1;
@@ -353,38 +357,38 @@ void StudioUi::build_tab_routing() {
         });
     }, nullptr, nullptr, 7.0f);
 
-    /* Row 2: VB-Grid Matrix Toolbar (y = 96, h = 26) — fits cleanly within 1092px */
+    /* Row 2: VB-Grid Matrix Toolbar (y = 96, h = 26) — clean UA/EN labels, fits cleanly within 1092px */
     const float top = 96.f, bh = 26.f;
     float x = pad;
-    add("route.scope.local", tr("Цей ПК", "This PC"), Kind::Segment, 2, { x, top, 72.f, bh },
+    add("route.scope.local", tr("Цей ПК", "This PC"), Kind::Segment, 2, { x, top, 62.f, bh },
         [this]() { routing_fabric_scope_ = false; ++ui_op_epoch_; }, [this]() { return !routing_fabric_scope_; });
-    x += 76.f;
-    add("route.scope.fabric", tr("Уся LAN", "LAN"), Kind::Segment, 2, { x, top, 72.f, bh },
+    x += 65.f;
+    add("route.scope.fabric", tr("LAN", "LAN"), Kind::Segment, 2, { x, top, 46.f, bh },
         [this]() { routing_fabric_scope_ = true; ++ui_op_epoch_; }, [this]() { return routing_fabric_scope_; });
-    x += 78.f;
+    x += 51.f;
 
-    add("vb.mode.grid", "VB-Grid", Kind::Segment, 2, { x, top, 66.f, bh },
+    add("vb.mode.grid", "VB-Grid", Kind::Segment, 2, { x, top, 62.f, bh },
         [this]() { vb_grid_mode_ = true; build(); ++ui_op_epoch_; }, [this]() { return vb_grid_mode_; });
-    x += 70.f;
-    add("vb.mode.pair", tr("Блоки", "Blocks"), Kind::Segment, 2, { x, top, 56.f, bh },
+    x += 65.f;
+    add("vb.mode.pair", tr("Блоки", "Blocks"), Kind::Segment, 2, { x, top, 50.f, bh },
         [this]() { vb_grid_mode_ = false; build(); ++ui_op_epoch_; }, [this]() { return !vb_grid_mode_; });
-    x += 62.f;
+    x += 55.f;
 
-    add("vb.expand_all", "+All", Kind::Button, 2, { x, top, 38.f, bh }, [this]() {
+    add("vb.expand_all", tr("Розгорнути", "Expand All"), Kind::Button, 2, { x, top, 78.f, bh }, [this]() {
         for (int i = 0; i < 6; ++i) slot_collapsed_[i] = false;
         build(); ++ui_op_epoch_; say(tr("Усі групи розгорнуто", "All slot groups expanded"));
     });
-    x += 41.f;
-    add("vb.collapse_all", "-All", Kind::Button, 2, { x, top, 38.f, bh }, [this]() {
+    x += 81.f;
+    add("vb.collapse_all", tr("Згорнути", "Collapse All"), Kind::Button, 2, { x, top, 68.f, bh }, [this]() {
         for (int i = 0; i < 6; ++i) slot_collapsed_[i] = true;
         build(); ++ui_op_epoch_; say(tr("Усі групи згорнуто", "All slot groups collapsed"));
     });
-    x += 44.f;
+    x += 73.f;
 
     /* Quick Matrix Snapshots A / B / C / D + Save */
     static const char *kScNames[4] = { "A", "B", "C", "D" };
     for (int s = 0; s < 4; ++s) {
-        add("vb.scene." + std::to_string(s), kScNames[s], Kind::Toggle, 2, { x, top, 26.f, bh }, [this, s]() {
+        add("vb.scene." + std::to_string(s), kScNames[s], Kind::Toggle, 2, { x, top, 24.f, bh }, [this, s]() {
             if (quick_scene_save_armed_) {
                 e_.rack().patchbay().save_quick_scene(static_cast<uint8_t>(s));
                 quick_scene_save_armed_ = false;
@@ -402,59 +406,59 @@ void StudioUi::build_tab_routing() {
             }
             ++ui_op_epoch_;
         }, [this, s]() { return active_quick_scene_ == s; }, nullptr, 6.0f);
-        x += 29.f;
+        x += 26.f;
     }
-    add("vb.scene.save", tr("Збер.", "Save"), Kind::Toggle, 2, { x, top, 46.f, bh }, [this]() {
+    add("vb.scene.save", tr("Зберегти", "Save"), Kind::Toggle, 2, { x + 1.f, top, 64.f, bh }, [this]() {
         quick_scene_save_armed_ = !quick_scene_save_armed_;
         ++ui_op_epoch_;
         say(quick_scene_save_armed_ ? tr("Натисніть A/B/C/D для збереження", "Click A/B/C/D to save snapshot")
                                     : tr("Режим збереження скасовано", "Scene save cancelled"));
     }, [this]() { return quick_scene_save_armed_; });
-    x += 52.f;
+    x += 70.f;
 
-    add("vb.loop_guard", "LoopGuard", Kind::Toggle, 2, { x, top, 78.f, bh }, [this]() {
+    add("vb.loop_guard", tr("Захист петель", "Loop Guard"), Kind::Toggle, 2, { x, top, 94.f, bh }, [this]() {
         const bool next = !e_.rack().patchbay().loop_guard_enabled();
         e_.rack().patchbay().set_loop_guard(next);
         ++ui_op_epoch_;
         say(next ? tr("Захист від петель УВІМК", "Feedback Loop Guard ON")
                  : tr("Захист від петель ВИМК", "Feedback Loop Guard OFF"));
     }, [this]() { return e_.rack().patchbay().loop_guard_enabled(); });
-    x += 82.f;
+    x += 97.f;
 
-    add("vb.clear_solo", "Clear Solo", Kind::Toggle, 2, { x, top, 74.f, bh }, [this]() {
+    add("vb.clear_solo", tr("Скинути Solo", "Clear Solo"), Kind::Toggle, 2, { x, top, 86.f, bh }, [this]() {
         e_.rack().patchbay().clear_pfl_solo();
         e_.tx_patch().clear_mute_solo();
         e_.rx_patch().clear_mute_solo();
         ++ui_op_epoch_;
         say(tr("PFL Solo скинуто", "PFL Solo cleared"));
     }, [this]() { return e_.rack().patchbay().snapshot().pfl_active != 0u; });
-    x += 80.f;
+    x += 91.f;
 
-    add("patch.side.TX", "TX", Kind::Segment, 2, { x, top, 30.f, bh }, [this]() { patch_rx_ = false; ++ui_op_epoch_; }, [this]() { return !patch_rx_; });
-    x += 33.f;
-    add("patch.side.RX", "RX", Kind::Segment, 2, { x, top, 30.f, bh }, [this]() { patch_rx_ = true; ++ui_op_epoch_; }, [this]() { return patch_rx_; });
-    x += 36.f;
+    add("patch.side.TX", "TX", Kind::Segment, 2, { x, top, 26.f, bh }, [this]() { patch_rx_ = false; ++ui_op_epoch_; }, [this]() { return !patch_rx_; });
+    x += 28.f;
+    add("patch.side.RX", "RX", Kind::Segment, 2, { x, top, 26.f, bh }, [this]() { patch_rx_ = true; ++ui_op_epoch_; }, [this]() { return patch_rx_; });
+    x += 30.f;
 
     for (int i = 0; i < 3; ++i) {
         const uint32_t bval = 8u << i;
-        add("patch.bank." + std::to_string(bval), std::to_string(bval), Kind::Segment, 2, { x, top, 26.f, bh },
+        add("patch.bank." + std::to_string(bval), std::to_string(bval), Kind::Segment, 2, { x, top, 24.f, bh },
             [this, bval]() { bank_ = bval; dst_page_ = std::min(dst_page_, 256u / bank_ - 1u); build(); ++ui_op_epoch_; },
             [this, bval]() { return bank_ == bval; });
-        x += 29.f;
+        x += 26.f;
     }
-    x += 3.f;
-    add("patch.identity", "1:1", Kind::Button, 2, { x, top, 36.f, bh }, [this]() {
+    x += 2.f;
+    add("patch.identity", tr("Патч 1:1", "Patch 1:1"), Kind::Button, 2, { x, top, 64.f, bh }, [this]() {
         (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).identity(256u);
         say(tr("Матриця 1:1", "Identity 1:1"));
     });
-    x += 39.f;
-    add("patch.headphones", "Mon", Kind::Button, 2, { x, top, 40.f, bh }, [this]() {
+    x += 67.f;
+    add("patch.headphones", tr("У монітор", "Monitor"), Kind::Button, 2, { x, top, 68.f, bh }, [this]() {
         e_.rack().patchbay().set_monitor_pair(kDevIdLanTrunk, static_cast<uint16_t>(dst_page_ * bank_), static_cast<uint16_t>(dst_page_ * bank_ + 1u), e_.rack().primary_output_slot());
         ++ui_op_epoch_;
         say(tr("Пару виведено на основний вихід", "Routed pair to Primary Out"));
     });
-    x += 43.f;
-    add("patch.clear", "Clr", Kind::Button, 2, { x, top, 36.f, bh }, [this]() {
+    x += 71.f;
+    add("patch.clear", tr("Очистити", "Clear"), Kind::Button, 2, { x, top, 62.f, bh }, [this]() {
         (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).clear();
         e_.rack().patchbay().clear();
         say(tr("Матрицю очищено", "Patch cleared"));
@@ -948,11 +952,11 @@ bool StudioUi::right_click(float x, float y) {
     for (const auto &c : controls_) {
         if (c.kind != Kind::Cell || !c.rect.contains(x, y)) continue;
         std::vector<std::string> items{
-            tr("Скинути 0.0 dB (Bit-Exact)", "Reset 0.0 dB (Bit-Exact)"),
-            "Trim -3.0 dB",
-            "Trim +3.0 dB",
-            tr("Фаза 180 (Ø)", "Toggle Phase (Ø)"),
-            tr("PFL Прослуховування", "PFL Solo Bus"),
+            tr("Скинути 0.0 дБ (Bit-Exact)", "Reset 0.0 dB (Bit-Exact)"),
+            tr("Послабити -3.0 дБ", "Trim -3.0 dB"),
+            tr("Підсилити +3.0 дБ", "Trim +3.0 dB"),
+            tr("Інверсія фази (Ø)", "Toggle Phase (Ø)"),
+            tr("Прослуховування (PFL Solo)", "PFL Solo Bus"),
             tr("Видалити маршрут", "Delete Route")
         };
         const float px = std::min(x, w_ - 210.f);
@@ -1130,7 +1134,7 @@ void StudioUi::draw_topbar(Canvas &c, const ThemePalette &p) {
     c.stroke_rounded({ 12.f, 11.f, 32.f, 32.f }, 16.f, p.accent_blue, 1.5f);
     c.text({ 12.f, 11.f, 32.f, 32.f }, "~", Font::Big, p.accent_blue_txt, Align::Center);
     c.text({ 50.f, 8.f, 132.f, 22.f }, "CrossLink Studio", Font::Bold, p.text_primary);
-    c.text({ 50.f, 28.f, 132.f, 16.f }, std::string("v1.5.0 · ") + state_name(st_.state), Font::Small, state_color(st_.state, p));
+    c.text({ 50.f, 28.f, 132.f, 16.f }, std::string("v1.5.1 · ") + state_name(st_.state), Font::Small, state_color(st_.state, p));
     for (const auto &k : controls_) if (k.zone == 1) draw_control(c, p, k);
 }
 

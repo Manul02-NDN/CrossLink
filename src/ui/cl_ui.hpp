@@ -243,7 +243,7 @@ private:
     std::vector<FabricRouteView>    fabric_routes_;
     std::vector<PendingRoleRequest> pending_reqs_;
     uint32_t    ui_op_epoch_ = 0u;
-    lanvid::updater::SuiteAutoUpdater suite_upd_{"CrossLinkStudio.exe", "3.8.0"};
+    lanvid::updater::SuiteAutoUpdater suite_upd_{"CrossLinkStudio.exe", "3.8.1"};
 
     std::string toast_;
     int toast_ticks_ = 0;

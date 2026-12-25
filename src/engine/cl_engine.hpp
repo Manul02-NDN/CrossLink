@@ -30,7 +30,7 @@
 #include <string>
 #include <vector>
 
-#define CROSSLINK_VERSION_STRING "1.5.0-unified"
+#define CROSSLINK_VERSION_STRING "1.5.1-unified"
 
 namespace crosslink {
 
