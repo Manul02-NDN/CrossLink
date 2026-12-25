@@ -54,8 +54,25 @@ void LocalPatchbay::clear() {
     publish_locked();
 }
 
-bool LocalPatchbay::add_route(const LocalRouteEntry &r) {
+bool LocalPatchbay::would_create_feedback_loop_locked(const LocalRouteEntry &r) const noexcept {
+    if (r.src_dev_id == kDevIdLanTrunk || r.dst_dev_id == kDevIdLanTrunk) return false;
+    /* Direct self-loop: always block exact-channel self-loop and physical hardware duplex self-loop (slot >= 3) */
+    if (r.src_dev_id == r.dst_dev_id && (r.src_dev_id >= 3u || r.src_ch == r.dst_ch)) return true;
+    /* 2-hop cycle detection: existing dst_dev -> src_dev */
+    for (uint32_t i = 0u; i < edit_.count; ++i) {
+        const auto &e = edit_.routes[i];
+        if ((e.flags & CHRONO_ROUTE_FLAG_ACTIVE) && !(e.flags & CHRONO_ROUTE_FLAG_MUTE)) {
+            if (e.src_dev_id == r.dst_dev_id && e.dst_dev_id == r.src_dev_id) return true;
+        }
+    }
+    return false;
+}
+
+bool LocalPatchbay::add_route(const LocalRouteEntry &r, bool force_override) {
     std::lock_guard<std::mutex> lk(m_);
+    if (!force_override && loop_guard_.load(std::memory_order_acquire) && would_create_feedback_loop_locked(r)) {
+        return false;
+    }
     for (uint32_t i = 0u; i < edit_.count; ++i) {
         auto &e = edit_.routes[i];
         if (e.src_dev_id == r.src_dev_id && e.src_ch == r.src_ch &&
@@ -69,6 +86,104 @@ bool LocalPatchbay::add_route(const LocalRouteEntry &r) {
     edit_.routes[edit_.count++] = r;
     publish_locked();
     return true;
+}
+
+void LocalPatchbay::paint_diagonal(uint8_t src_dev, uint16_t src_ch0, uint8_t dst_dev, uint16_t dst_ch0,
+                                   uint16_t count, bool erase, bool force_override) {
+    for (uint16_t k = 0u; k < count; ++k) {
+        const uint16_t sc = static_cast<uint16_t>(src_ch0 + k);
+        const uint16_t dc = static_cast<uint16_t>(dst_ch0 + k);
+        if (erase) (void)remove_route(src_dev, sc, dst_dev, dc);
+        else {
+            LocalRouteEntry r{};
+            r.src_dev_id = src_dev; r.src_ch = sc;
+            r.dst_dev_id = dst_dev; r.dst_ch = dc;
+            r.gain_db_x10 = 0; r.flags = CHRONO_ROUTE_FLAG_ACTIVE;
+            (void)add_route(r, force_override);
+        }
+    }
+}
+
+bool LocalPatchbay::set_route_trim(uint8_t src_dev, uint16_t src_ch, uint8_t dst_dev, uint16_t dst_ch, int16_t gain_db_x10) {
+    std::lock_guard<std::mutex> lk(m_);
+    const int16_t clamped = std::clamp<int16_t>(gain_db_x10, -600, 120);
+    for (uint32_t i = 0u; i < edit_.count; ++i) {
+        auto &e = edit_.routes[i];
+        if (e.src_dev_id == src_dev && e.src_ch == src_ch && e.dst_dev_id == dst_dev && e.dst_ch == dst_ch) {
+            e.gain_db_x10 = clamped;
+            publish_locked();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LocalPatchbay::toggle_route_phase(uint8_t src_dev, uint16_t src_ch, uint8_t dst_dev, uint16_t dst_ch) {
+    std::lock_guard<std::mutex> lk(m_);
+    for (uint32_t i = 0u; i < edit_.count; ++i) {
+        auto &e = edit_.routes[i];
+        if (e.src_dev_id == src_dev && e.src_ch == src_ch && e.dst_dev_id == dst_dev && e.dst_ch == dst_ch) {
+            e.flags ^= CHRONO_ROUTE_FLAG_PHASE_INV;
+            publish_locked();
+            return true;
+        }
+    }
+    return false;
+}
+
+void LocalPatchbay::set_pfl_solo(bool active, uint8_t src_dev, uint16_t src_ch, uint8_t monitor_dev) {
+    std::lock_guard<std::mutex> lk(m_);
+    edit_.pfl_active  = active ? 1u : 0u;
+    edit_.pfl_src_dev = src_dev;
+    edit_.pfl_src_ch  = src_ch;
+    edit_.pfl_mon_dev = monitor_dev;
+    publish_locked();
+}
+
+void LocalPatchbay::clear_pfl_solo() {
+    std::lock_guard<std::mutex> lk(m_);
+    edit_.pfl_active = 0u;
+    publish_locked();
+}
+
+void LocalPatchbay::set_loop_guard(bool enabled) noexcept { loop_guard_.store(enabled, std::memory_order_release); }
+bool LocalPatchbay::loop_guard_enabled() const noexcept { return loop_guard_.load(std::memory_order_acquire); }
+
+bool LocalPatchbay::save_quick_scene(uint8_t slot_idx) {
+    if (slot_idx >= 4u) return false;
+    std::lock_guard<std::mutex> lk(m_);
+    quick_scenes_[slot_idx] = edit_;
+    quick_scene_valid_[slot_idx] = true;
+    return true;
+}
+
+bool LocalPatchbay::recall_quick_scene(uint8_t slot_idx) {
+    if (slot_idx >= 4u) return false;
+    std::lock_guard<std::mutex> lk(m_);
+    if (!quick_scene_valid_[slot_idx]) return false;
+    const uint32_t rev = edit_.revision;
+    edit_ = quick_scenes_[slot_idx];
+    edit_.revision = rev;
+    publish_locked();
+    return true;
+}
+
+bool LocalPatchbay::quick_scene_occupied(uint8_t slot_idx) const {
+    if (slot_idx >= 4u) return false;
+    std::lock_guard<std::mutex> lk(m_);
+    return quick_scene_valid_[slot_idx];
+}
+
+void LocalPatchbay::set_channel_label(uint8_t dev_id, uint16_t ch, const std::string &lbl) {
+    std::lock_guard<std::mutex> lk(m_);
+    const size_t idx = (static_cast<size_t>(dev_id & 7u) * 64u) + (ch & 63u);
+    if (idx < ch_labels_.size()) ch_labels_[idx] = lbl.substr(0u, 23u);
+}
+
+std::string LocalPatchbay::get_channel_label(uint8_t dev_id, uint16_t ch) const {
+    std::lock_guard<std::mutex> lk(m_);
+    const size_t idx = (static_cast<size_t>(dev_id & 7u) * 64u) + (ch & 63u);
+    return idx < ch_labels_.size() ? ch_labels_[idx] : std::string();
 }
 
 bool LocalPatchbay::remove_route(uint8_t src_dev, uint16_t src_ch, uint8_t dst_dev, uint16_t dst_ch) {
@@ -217,6 +332,23 @@ void LocalPatchbay::apply_rt(const LocalPatchSnapshot &snap,
             }
         }
     }
+
+    /* Non-destructive PFL Solo Bus: overrides ONLY monitor stereo pair (ch 0..1 of pfl_mon_dev)
+       leaving ASIO / BroadcastDAW / OBS Tap / LAN Trunk 100% untouched & bit-exact! */
+    if (snap.pfl_active != 0u && snap.pfl_mon_dev < slot_count && out_ptrs && out_ptrs[snap.pfl_mon_dev] &&
+        out_ch && out_ch[snap.pfl_mon_dev] >= 2u) {
+        const int32_t *psrc = nullptr;
+        if (snap.pfl_src_dev == kDevIdLanTrunk) {
+            if (lan_rx && snap.pfl_src_ch < lan_rx_ch) psrc = lan_rx + static_cast<size_t>(snap.pfl_src_ch) * stride;
+        } else if (snap.pfl_src_dev < slot_count && in_ptrs && in_ptrs[snap.pfl_src_dev] &&
+                   in_ch && snap.pfl_src_ch < in_ch[snap.pfl_src_dev]) {
+            psrc = in_ptrs[snap.pfl_src_dev] + static_cast<size_t>(snap.pfl_src_ch) * stride;
+        }
+        if (psrc) {
+            std::memcpy(out_ptrs[snap.pfl_mon_dev], psrc, frames * sizeof(int32_t));
+            std::memcpy(out_ptrs[snap.pfl_mon_dev] + stride, psrc, frames * sizeof(int32_t));
+        }
+    }
 }
 
 /* ============================ MultiDeviceRack ============================ */
@@ -350,6 +482,13 @@ bool MultiDeviceRack::set_primary_output(const std::string &device_name, const s
     d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAlsa);
 #endif
     return configure_slot(3u, d, sample_rate, 512u, false, err);
+}
+
+void MultiDeviceRack::set_master_clock_slot(uint8_t slot_id) noexcept {
+    if (slot_id >= kMaxLocalSlots && slot_id != kDevIdLanTrunk && slot_id != 254u && slot_id != 255u) return;
+    std::lock_guard<std::mutex> lk(m_);
+    for (uint8_t i = 0u; i < kMaxLocalSlots; ++i) slots_[i].desc.is_clock_master = (i == slot_id);
+    master_clock_slot_.store(slot_id, std::memory_order_release);
 }
 
 void MultiDeviceRack::set_slot_drift_ppm(uint8_t slot_id, double ppm) noexcept {

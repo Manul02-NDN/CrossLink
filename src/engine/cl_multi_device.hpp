@@ -62,6 +62,10 @@ struct LocalPatchSnapshot {
     uint32_t        count = 0u;
     uint32_t        revision = 0u;
     uint64_t        active_tx_mask[4]{}; /* Silent-Skip bitmask for LAN Trunk TX 0..255 */
+    uint8_t         pfl_active = 0u;     /* 1 when any PFL Solo channel is active */
+    uint8_t         pfl_src_dev = 0u;
+    uint16_t        pfl_src_ch = 0u;
+    uint8_t         pfl_mon_dev = 3u;    /* Primary Audio Output slot for non-destructive PFL */
     LocalRouteEntry routes[kMaxLocalPatchRoutes]{};
 };
 
@@ -70,10 +74,32 @@ public:
     LocalPatchbay();
 
     void clear();
-    bool add_route(const LocalRouteEntry &r);
+    /* Returns false if Feedback Loop Guard blocks self-loop / cycle (unless force_override == true) */
+    bool add_route(const LocalRouteEntry &r, bool force_override = false);
     bool remove_route(uint8_t src_dev, uint16_t src_ch, uint8_t dst_dev, uint16_t dst_ch);
+    void paint_diagonal(uint8_t src_dev, uint16_t src_ch0, uint8_t dst_dev, uint16_t dst_ch0,
+                        uint16_t count, bool erase, bool force_override = false);
+    bool set_route_trim(uint8_t src_dev, uint16_t src_ch, uint8_t dst_dev, uint16_t dst_ch, int16_t gain_db_x10);
+    bool toggle_route_phase(uint8_t src_dev, uint16_t src_ch, uint8_t dst_dev, uint16_t dst_ch);
     void set_monitor_pair(uint8_t src_dev, uint16_t src_ch_l, uint16_t src_ch_r, uint8_t primary_out_dev);
     void set_identity_trunk(uint8_t dev_id, uint16_t ch_count);
+
+    /* Non-destructive PFL Solo Bus (routes to Primary Monitor Out without muting ASIO/DAW/OBS/LAN!) */
+    void set_pfl_solo(bool active, uint8_t src_dev, uint16_t src_ch, uint8_t monitor_dev);
+    void clear_pfl_solo();
+
+    /* Feedback Loop Guard (enabled by default; blocks direct self-loop & 2-hop A->B->A cycle) */
+    void set_loop_guard(bool enabled) noexcept;
+    bool loop_guard_enabled() const noexcept;
+
+    /* 4 Quick Matrix Snapshots (A=0, B=1, C=2, D=3) */
+    bool save_quick_scene(uint8_t slot_idx);
+    bool recall_quick_scene(uint8_t slot_idx);
+    bool quick_scene_occupied(uint8_t slot_idx) const;
+
+    /* Custom channel labels */
+    void        set_channel_label(uint8_t dev_id, uint16_t ch, const std::string &lbl);
+    std::string get_channel_label(uint8_t dev_id, uint16_t ch) const;
 
     LocalPatchSnapshot snapshot() const noexcept;
     uint32_t           revision() const noexcept;
@@ -94,10 +120,15 @@ public:
                          uint32_t frames, uint32_t stride) noexcept;
 
 private:
+    bool would_create_feedback_loop_locked(const LocalRouteEntry &r) const noexcept;
     void publish_locked();
-    mutable std::mutex          m_;
-    LocalPatchSnapshot          edit_{};
-    SeqLock<LocalPatchSnapshot> live_;
+    mutable std::mutex                    m_;
+    LocalPatchSnapshot                    edit_{};
+    SeqLock<LocalPatchSnapshot>           live_;
+    std::atomic<bool>                     loop_guard_{true};
+    std::array<LocalPatchSnapshot, 4>     quick_scenes_{};
+    std::array<bool, 4>                   quick_scene_valid_{};
+    std::array<std::string, 512>          ch_labels_{};
 };
 
 /*
@@ -118,6 +149,8 @@ public:
     void detach_slot(uint8_t slot_id);
     bool set_primary_output(const std::string &device_name, const std::string &backend,
                             uint16_t channels, uint32_t sample_rate, std::string &err);
+    void set_master_clock_slot(uint8_t slot_id) noexcept;
+    uint8_t master_clock_slot() const noexcept { return master_clock_slot_.load(std::memory_order_acquire); }
     void set_slot_drift_ppm(uint8_t slot_id, double ppm) noexcept;
 
     /* Hard-RT Zero-Allocation tick for a secondary slot with drift (runs preallocated PolyphaseAsrc) */
@@ -147,6 +180,7 @@ private:
     mutable std::mutex                       m_;
     std::array<SlotState, kMaxLocalSlots>    slots_;
     std::atomic<uint8_t>                     primary_out_slot_{3u}; /* slot 3 = default physical output */
+    std::atomic<uint8_t>                     master_clock_slot_{0u}; /* explicit MASTER CLOCK domain */
     LocalPatchbay                            patch_;
 };
 

@@ -1,7 +1,8 @@
 /*
- * CrossLink Studio UI v1.4.0 — LanVid Studio Neutral Grey Design System (Auto / Light / Dark, UA / EN).
- * Platform-neutral core: 4-tab responsive layout (1120x720+), rounded Canvas primitives, clip stack,
- * ui_scale (75%..150%), and overlay DropdownPopup that intercepts clicks before underlying controls.
+ * CrossLink Studio UI v1.5.0 — VB-Audio Matrix Class Multi-Slot Routing on LanVid Studio Neutral Grey Design System.
+ * Platform-neutral core: 4-tab responsive layout (1120x720+), Slot Rack Bar with Master Clock selector,
+ * VB-Grid collapsible multi-slot matrix, Quick Scenes A/B/C/D, PFL Solo Bus, Feedback Loop Guard,
+ * right-click crosspoint ContextMenuPopup, wheel dB trim, custom channel labels, and ui_scale (75%..150%).
  */
 #ifndef CROSSLINK_UI_HPP
 #define CROSSLINK_UI_HPP
@@ -120,6 +121,8 @@ public:
     void tick();
 
     bool click(float x, float y);
+    bool right_click(float x, float y);
+    bool scroll_wheel(float x, float y, float delta);
     void key_text(const std::string &utf8);
     void key_backspace();
     void key_enter();
@@ -192,17 +195,24 @@ private:
     UiLang lang_ = UiLang::UA;
     StudioTab tab_ = StudioTab::Routing;
 
-    /* Routing state */
+    /* Routing & VB-Grid state */
     bool routing_fabric_scope_ = false;
+    bool vb_grid_mode_ = true;
+    bool quick_scene_save_armed_ = false;
+    int  active_quick_scene_ = -1;
+    bool slot_collapsed_[6] = { false, false, false, false, false, false };
     uint32_t bank_ = 16u;
     uint32_t dst_page_ = 0u;
     bool patch_rx_ = false;
     int filter_src_idx_ = 0;
     int filter_dst_idx_ = 0;
+    uint16_t sel_src_ch_ = 0u;
+    uint16_t sel_dst_ch_ = 0u;
     double insp_trim_db_ = 0.0;
     bool insp_phase_inv_ = false;
     bool mon_muted_ = false;
     int meter_view_ = 0;
+    std::string label_edit_text_;
 
     /* Text fields */
     std::string focus_;
@@ -235,7 +245,7 @@ private:
     std::vector<FabricRouteView>    fabric_routes_;
     std::vector<PendingRoleRequest> pending_reqs_;
     uint32_t    ui_op_epoch_ = 0u;
-    lanvid::updater::SuiteAutoUpdater suite_upd_{"CrossLinkStudio.exe", "3.7.0"};
+    lanvid::updater::SuiteAutoUpdater suite_upd_{"CrossLinkStudio.exe", "3.8.0"};
 
     std::string toast_;
     int toast_ticks_ = 0;

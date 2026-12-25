@@ -223,6 +223,23 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         SetFocus(h);
         return 0;
+    case WM_RBUTTONDOWN:
+        if (a != nullptr && a->ui) {
+            const float sc = a->ui->ui_scale();
+            a->ui->right_click(a->dip(LOWORD(lp)) / sc, a->dip(HIWORD(lp)) / sc);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (a != nullptr && a->ui) {
+            POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            ScreenToClient(h, &pt);
+            const float sc = a->ui->ui_scale();
+            const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<float>(WHEEL_DELTA);
+            a->ui->scroll_wheel(a->dip(pt.x) / sc, a->dip(pt.y) / sc, delta);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
     case WM_CHAR:
         if (a != nullptr && a->ui) {
             const wchar_t ch = static_cast<wchar_t>(wp);

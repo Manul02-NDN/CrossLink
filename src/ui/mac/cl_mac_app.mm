@@ -196,6 +196,18 @@ private:
     [self.window makeFirstResponder:self];
     [self setNeedsDisplay:YES];
 }
+- (void)rightMouseDown:(NSEvent *)ev {
+    const NSPoint p = [self convertPoint:ev.locationInWindow fromView:nil];
+    const float s = _ui->ui_scale();
+    _ui->right_click(static_cast<float>(p.x) / s, static_cast<float>(p.y) / s);
+    [self setNeedsDisplay:YES];
+}
+- (void)scrollWheel:(NSEvent *)ev {
+    const NSPoint p = [self convertPoint:ev.locationInWindow fromView:nil];
+    const float s = _ui->ui_scale();
+    _ui->scroll_wheel(static_cast<float>(p.x) / s, static_cast<float>(p.y) / s, static_cast<float>(ev.scrollingDeltaY));
+    [self setNeedsDisplay:YES];
+}
 - (void)keyDown:(NSEvent *)ev {
     const unsigned short code = ev.keyCode;
     if (code == 51) _ui->key_backspace();          /* delete */
