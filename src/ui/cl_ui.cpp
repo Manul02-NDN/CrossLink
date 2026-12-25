@@ -229,7 +229,7 @@ void StudioUi::build_topbar() {
     const float y = 10.f, h = 34.f;
     /* Primary Output Dropdown + Monitor Mute (left of center tabs) */
     const float out_x = 186.f, out_w = 136.f;
-    add("topbar.primary_out", tr("Вихід ПК", "PC Output"), Kind::Dropdown, 1, { out_x, y, out_w, h }, [this, out_x, y, out_w, h]() {
+    add("topbar.primary_out", tr("Вихід ПК", "PC Output"), Kind::Dropdown, 1, { out_x, y, out_w, h }, [this, out_x, y, h]() {
         devices_ = AudioIo::list_devices();
         if (devices_.empty()) devices_.push_back("System default");
         open_dropdown("topbar.primary_out", { out_x, y + h + 4.f, 220.f, 28.f }, devices_,
