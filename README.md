@@ -12,6 +12,12 @@ CrossLink передає до 256 каналів аудіо (48 / 96 kHz, 16 / 2
 Архітектура описана в [docs/crosslink_architecture.md](docs/crosslink_architecture.md), результати перевірки — у
 [docs/crosslink_ulac_virtual_driver_report.md](docs/crosslink_ulac_virtual_driver_report.md).
 
+## Готові інсталятори (`Suite v3.4.0`)
+
+- **Windows (x64):** [`LanVid-Suite-v3.4.0-Windows-x64-Setup.exe`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Suite-v3.4.0-Windows-x64-Setup.exe) (`CrossLink Studio v1.2.0` + `CrossLinkAsioV2.dll`)
+- **macOS (arm64):** [`LanVid-Suite-v3.4.0-macOS.pkg`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Suite-v3.4.0-macOS.pkg) / [`LanVid-Suite-v3.4.0-macOS.dmg`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Suite-v3.4.0-macOS.dmg) (`CrossLink Studio` + `crosslink_node` + `CrossLinkAudio.driver`)
+- **Linux (x86_64):** [`lanvid-suite_3.4.0_amd64.deb`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/lanvid-suite_3.4.0_amd64.deb) / [`LanVid-Suite-v3.4.0-Linux-x86_64.run`](https://github.com/Manul02-NDN/lanvid/releases/download/suite-v3.4.0/LanVid-Suite-v3.4.0-Linux-x86_64.run) (`crosslink_node` + `crosslink-virtual-sink` + `crosslink-node@.service`)
+
 ## Ліцензійна політика
 
 Тут лише власний код на нативних API ОС. Сторонніх компонентів 0, усі залежності — системні
