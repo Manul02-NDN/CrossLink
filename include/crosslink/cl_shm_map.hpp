@@ -112,7 +112,7 @@ public:
         created_ = create && !existed;
 #else
         const char *nm = name != nullptr ? name : CL_SHM_NAME_POSIX;
-        std::strncpy(name_, nm, sizeof(name_) - 1u);
+        std::snprintf(name_, sizeof(name_), "%s", nm);
         bool made = false;
         int fd = -1;
         if (create) {
@@ -220,7 +220,7 @@ public:
         }
         created_ = create && !existed;
 #else
-        std::strncpy(name_, nm, sizeof(name_) - 1u);
+        std::snprintf(name_, sizeof(name_), "%s", nm);
         bool made = false;
         int fd = -1;
         if (create) {
