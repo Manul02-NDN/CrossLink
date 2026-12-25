@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
 namespace crosslink {
 
@@ -29,10 +30,13 @@ bool AudioIo::open(const AudioIoConfig &c, std::string &err) {
     const uint32_t frames = pow2_at_least(c.sample_rate / 10u); /* 100 ms of slack */
     in_.init(c.channels, frames);
     out_.init(c.channels, frames);
+    playback_armed_.store(!c.output || !c.defer_output_dma, std::memory_order_release);
+
     if (c.loopback) {
 #if defined(_WIN32)
         impl_->loop = std::make_unique<WasapiLoopback>();
         if (!impl_->loop->start(in_, c.channels, c.sample_rate, err)) { impl_->loop.reset(); return false; }
+        std::snprintf(desc_cache_, sizeof(desc_cache_), "WASAPI loopback (default render endpoint)");
         open_ = true;
         return true;
 #else
@@ -45,34 +49,65 @@ bool AudioIo::open(const AudioIoConfig &c, std::string &err) {
     ulac::hal::HalConfig h{};
     h.sample_rate_hz = c.sample_rate;
     h.channels = c.channels;
+    h.input_channels = c.input ? c.channels : 0u;
+    h.output_channels = c.output ? c.channels : 0u;
     h.frames_per_callback = c.frames_per_callback;
     h.enable_input = c.input;
     h.enable_output = c.output;
     h.prefer_exclusive = c.backend == "wasapi-exclusive" || c.backend == "asio";
     h.silent_output = false;
+    /* Defer hardware DMA start when output-only so WASAPI Exclusive never spins dry during the 300 ms RX warm-up */
+    h.defer_dma_start = c.output && !c.input && c.defer_output_dma;
     h.backend = c.backend;
     h.device = c.device;
     const uint16_t ch = c.channels;
     LocalRing *in = &in_, *out = &out_;
+    std::atomic<bool> *armed = &playback_armed_;
     const bool want_in = c.input, want_out = c.output;
-    const bool ok = impl_->hal->open(h, [in, out, ch, want_in, want_out](const int32_t *ip, int32_t *op, uint32_t frames, int64_t) {
+    const bool ok = impl_->hal->open(h, [in, out, armed, ch, want_in, want_out](const int32_t *ip, int32_t *op, uint32_t cb_frames, int64_t) {
         if (want_in && ip != nullptr)
-            ring_write(in->base(), in->ring(), ch, frames, [ip, frames](uint32_t k) { return ip + static_cast<size_t>(k) * frames; });
-        if (want_out && op != nullptr)
-            (void)ring_read(out->base(), out->ring(), ch, frames, [op, frames](uint32_t k) { return op + static_cast<size_t>(k) * frames; });
+            ring_write(in->base(), in->ring(), ch, cb_frames, [ip, cb_frames](uint32_t k) { return ip + static_cast<size_t>(k) * cb_frames; });
+        if (want_out && op != nullptr) {
+            if (!armed->load(std::memory_order_acquire)) {
+                std::memset(op, 0, static_cast<size_t>(ch) * cb_frames * sizeof(int32_t));
+            } else {
+                (void)ring_read(out->base(), out->ring(), ch, cb_frames, [op, cb_frames](uint32_t k) { return op + static_cast<size_t>(k) * cb_frames; });
+            }
+        }
     });
     if (!ok) { err = "the audio device did not open (" + (c.device.empty() ? std::string("system default") : c.device) + ")"; impl_->hal.reset(); return false; }
     if (!impl_->hal->start()) { err = "the audio device did not start"; impl_->hal->close(); impl_->hal.reset(); return false; }
+    {
+        const auto t = impl_->hal->telemetry();
+        std::snprintf(desc_cache_, sizeof(desc_cache_), "%s %s %u Hz burst %u",
+                      t.backend_name.c_str(), t.sharing_mode.c_str(), t.actual_sample_rate, t.frames_per_burst);
+    }
     open_ = true;
     return true;
 }
 
+bool AudioIo::arm_playback() {
+    playback_armed_.store(true, std::memory_order_release);
+    if (impl_->hal) impl_->hal->trigger_armed_start();
+    return true;
+}
+
+uint32_t AudioIo::burst_frames() const {
+    if (impl_->hal) {
+        const uint32_t b = impl_->hal->telemetry().frames_per_burst;
+        if (b > 0u) return b;
+    }
+    return cfg_.frames_per_callback > 0u ? cfg_.frames_per_callback : 480u;
+}
+
 void AudioIo::close() {
+    playback_armed_.store(false, std::memory_order_release);
     if (impl_->hal) { impl_->hal->stop(); impl_->hal->close(); impl_->hal.reset(); }
 #if defined(_WIN32)
     if (impl_->loop) { impl_->loop->stop(); impl_->loop.reset(); }
 #endif
     open_ = false;
+    std::snprintf(desc_cache_, sizeof(desc_cache_), "closed");
 }
 
 double AudioIo::device_clock_ppm() const {

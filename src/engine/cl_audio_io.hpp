@@ -1,7 +1,7 @@
 /*
  * Audio I/O of CrossLinkEngine:
- *   - physical OS devices through the libulac256 platform HAL (macOS CoreAudio HALOutput; Windows WASAPI shared /
- *     exclusive or an ASIO driver through a self-written IASIO declaration), measured device clock (ppm);
+ *   - physical OS devices through the libulac256 v1.9.0-unified platform HAL (macOS CoreAudio HALOutput; Windows
+ *     WASAPI shared / exclusive with double-buffer pre-fill & deferred DMA start, or clean-room full-duplex ASIO);
  *   - Windows WASAPI loopback capture of the default render endpoint (cl_wasapi_loopback.cpp);
  *   - the CrossLink SHM Ring of the virtual driver.
  * Device callbacks exchange audio with the engine threads through lock-free planar rings (LocalRing).
@@ -50,8 +50,9 @@ struct AudioIoConfig {
     uint16_t    frames_per_callback = 48u;
     bool        input = false;
     bool        output = false;
-    bool        loopback = false; /* Windows: capture what the default render endpoint plays */
-    std::string backend;          /* Windows: "", "asio", "wasapi-shared", "wasapi-exclusive" */
+    bool        loopback = false;       /* Windows: capture what the default render endpoint plays */
+    bool        defer_output_dma = true;/* Gate render DMA / ring_read until arm_playback() pre-fills LocalRing (0 startup XRUNs) */
+    std::string backend;                /* Windows: "", "asio", "wasapi-shared", "wasapi-exclusive" */
     std::string device;
 };
 
@@ -63,6 +64,11 @@ public:
     void close();
     bool is_open() const { return open_; }
 
+    /* Arms output LocalRing consumption and triggers deferred WASAPI Exclusive / ASIO DMA start after pre-fill */
+    bool     arm_playback();
+    bool     is_playback_armed() const { return playback_armed_.load(std::memory_order_acquire); }
+    uint32_t burst_frames() const;
+
     LocalRing &capture() { return in_; }   /* device -> engine */
     LocalRing &playback() { return out_; } /* engine -> device */
     uint16_t   channels() const { return cfg_.channels; }
@@ -70,6 +76,7 @@ public:
     uint64_t   xruns() const;
     uint64_t   device_xruns() const; /* device-level glitches only (the rings are counted by their TX / RX users) */
     std::string describe() const;
+    const char *describe_cstr() const noexcept { return desc_cache_; }
 
     /* listing for the UI (best effort, no side effects) */
     static std::vector<std::string> list_devices();
@@ -79,6 +86,8 @@ private:
     std::unique_ptr<Impl> impl_;
     AudioIoConfig cfg_;
     LocalRing in_, out_;
+    std::atomic<bool> playback_armed_{false};
+    char desc_cache_[96]{ "closed" };
     bool open_ = false;
 };
 

@@ -1,31 +1,17 @@
 /*
- * CrossLink SHM Ring v2 — the shared-memory bus between a driver-side client (macOS AudioServerPlugIn, Windows ASIO
- * bridge, or a DAW that maps a named direct slot such as "CrossLink_DAW_Direct") and CrossLinkEngine. Plain C11 /
- * C++20, no allocation, no locks in the audio path.
+ * CrossLink SHM Bus v2.1 — Unified Three-Slot Lock-Free Shared-Memory Architecture:
  *
- * Slots: the installed drivers use the system slot (CL_SHM_NAME_POSIX / CL_SHM_NAME_WIN32). A DAW talks to its own
- * engine instance through a named slot (crosslink_node --shm-name CrossLink_DAW_Direct), so it never competes with
- * an installed driver for the SPSC positions of the system slot.
+ *   Slot 1: CrossLink_Virtual_System ("Local\CrossLinkShmV2" / "/crosslink_shm_v2")
+ *           SPSC 256x256 planar Int32LSB (24-bit sign-extended) for CrossLinkAsioV2.dll & CrossLinkAudio.driver.
+ *   Slot 2: CrossLink_DAW_Direct ("Local\CrossLink_DAW_Direct" / "/CrossLink_DAW_Direct")
+ *           SPSC 256x256 planar Int32LSB direct DAW slot (100% binary-compatible 896-byte ClShmHeader,
+ *           daw_active_tx_mask[4] Silent-Skip & 60-100 Hz SeqLock LinkTelemetry).
+ *   Slot 3: CrossLink_Broadcast_Tap ("Local\CrossLink_Broadcast_Tap" / "/CrossLink_Broadcast_Tap")
+ *           SPMC cursorless lock-free 256-ch Int32LSB broadcast tap for simultaneous zero-steal reading by
+ *           multiple OBS Studio sources (obs-lanvid.dll), LanVid Monitor, and analyzers, carrying monotonic
+ *           write_frame_seq, active_ch_mask[4], chrono_anchor_pts_ns, host_heartbeat_ns, and ch_names[256][16].
  *
- * Layout (one mapping, every block 64-byte aligned):
- *
- *   ClShmHeader                    control block: magic, version, sizes, heartbeats, clock anchors, counters
- *   ClShmRing rx                   network -> host     (engine writes, driver INPUT streams read)    up to 256 ch
- *   ClShmRing tx                   host -> network     (driver OUTPUT streams write, engine reads)   up to 256 ch
- *   ClShmRing sys_tx               "CrossLink System (2 ch)" output -> engine                          2 ch
- *
- * Every ring is planar int32 (24-bit audio in the low bits, sign-extended: the ULAC-256 sample format), one
- * power-of-two lane of `frames` samples per channel. Positions are absolute 64-bit frame counters:
- *   - the producer writes frames [write_pos, write_pos + n) at lane offset (pos & (frames - 1)), then publishes
- *     write_pos += n with a release store;
- *   - the consumer reads [read_pos, read_pos + n) after an acquire load of write_pos, then publishes read_pos.
- * A consumer that finds fewer than n frames plays silence for the rest and counts an underrun; a producer that
- * finds no room drops the oldest frames by advancing read_pos (counted as an overrun) - neither side ever waits.
- *
- * Clock: the driver publishes (driver_sample_time, driver_clock_ns) pairs through a sequence lock on every IO cycle,
- * so the engine knows the driver's sample clock against its own monotonic clock (feed-forward for the PI-PLL and the
- * ASRC). When CrossLinkEngine is not running (engine_heartbeat stale for more than 200 ms) the driver keeps
- * clocking from its own monotonic timer and renders silence: client applications never stall.
+ * Plain C11 / C++20, zero heap allocations, zero locks in the audio path.
  */
 #ifndef CROSSLINK_CL_VIRTUAL_SHM_H
 #define CROSSLINK_CL_VIRTUAL_SHM_H
@@ -62,8 +48,16 @@ extern "C" {
 #define CL_SHM_STALE_NS        200000000LL            /* 200 ms without a heartbeat = the other side is gone */
 #define CL_SHM_NAME_POSIX      "/crosslink_shm_v2"
 #define CL_SHM_NAME_WIN32      "Local\\CrossLinkShmV2"
-#define CL_SHM_DAW_DIRECT      "CrossLink_DAW_Direct" /* logical name of the DAW direct slot (POSIX "/..", Win32 "Local\\..") */
-#define CL_SHM_MAX_NAME        30u                    /* logical slot name length (macOS PSHMNAMLEN 31 incl. the '/') */
+#define CL_SHM_VIRTUAL_SYSTEM  "CrossLink_Virtual_System" /* logical alias of the system driver slot */
+#define CL_SHM_DAW_DIRECT      "CrossLink_DAW_Direct"     /* logical name of the DAW direct slot */
+#define CL_SHM_BROADCAST_TAP   "CrossLink_Broadcast_Tap"  /* logical name of the SPMC broadcast tap slot */
+#define CL_SHM_MAX_NAME        30u                        /* logical slot name length (macOS PSHMNAMLEN 31 incl. '/') */
+
+/* Slot 3 (SPMC Broadcast Tap) constants */
+#define CL_TAP_MAGIC           0x31504154534C4C43ULL /* "CLLSTAP1" little-endian */
+#define CL_TAP_VERSION         21u                   /* v2.1 unified tap */
+#define CL_TAP_MAX_CH          256u
+#define CL_TAP_RING_FRAMES     8192u
 
 /* engine_state values of the telemetry block (= crosslink::EngineState); CL_LINK_OFFLINE is derived by the reader
    when engine_heartbeat_ns is stale */
@@ -153,14 +147,50 @@ typedef struct CL_ALIGN64 ClShmHeader {
     ClShmRing sys_tx;                                  /* system stereo output -> engine */
 } ClShmHeader;
 
+/*
+ * Slot 3: SPMC Lock-Free Cursorless Broadcast Tap ("CrossLink_Broadcast_Tap")
+ * Single producer (CrossLinkEngine), arbitrary number of concurrent readers (obs-lanvid, LanVid Monitor, meters).
+ * Readers track their own local cursor against `write_frame_seq` and NEVER modify shared ring cursors.
+ */
+typedef struct CL_ALIGN64 ClBroadcastTapBlock {
+    /* Cache line 0: identity & geometry */
+    uint64_t magic;                             /* CL_TAP_MAGIC */
+    uint32_t version;                           /* CL_TAP_VERSION (21) */
+    uint32_t header_bytes;
+    uint64_t total_bytes;
+    uint32_t max_channels;                      /* CL_TAP_MAX_CH (256) */
+    uint32_t ring_frames;                       /* CL_TAP_RING_FRAMES (8192) */
+    CL_ATOMIC(uint32_t) sample_rate;            /* 48000 / 96000 */
+    CL_ATOMIC(uint32_t) active_channels;        /* 2..256 */
+    CL_ATOMIC(uint32_t) host_pid;               /* producer PID for crash/restart detection */
+    uint32_t reserved0[3];
+
+    /* Cache line 1: lock-free monotonic write cursor, ChronoAnchor PTS, heartbeat & live mask */
+    CL_ALIGN64 CL_ATOMIC(uint64_t) write_frame_seq;
+    CL_ATOMIC(int64_t)  chrono_anchor_pts_ns;   /* monotonic PTS of write_frame_seq for ULLC camera Lip-Sync */
+    CL_ATOMIC(uint64_t) host_heartbeat;
+    CL_ATOMIC(int64_t)  host_heartbeat_ns;
+    CL_ATOMIC(uint64_t) active_ch_mask[CL_TAP_MAX_CH / 64u];
+
+    /* Channel labels (UTF-8, NUL-terminated) */
+    CL_ALIGN64 char ch_names[CL_TAP_MAX_CH][16];
+
+    /* Planar 24-bit-in-Int32LSB audio lanes: pcm[channel][frame & (CL_TAP_RING_FRAMES - 1)] */
+    CL_ALIGN64 int32_t pcm[CL_TAP_MAX_CH][CL_TAP_RING_FRAMES];
+} ClBroadcastTapBlock;
+
 static inline uint64_t cl_shm_align64(uint64_t v) { return (v + 63u) & ~(uint64_t)63u; }
 
-/* Bytes of the whole mapping for the default geometry */
+/* Bytes of the whole mapping for the default SPSC geometry */
 static inline uint64_t cl_shm_total_bytes(void) {
     const uint64_t h   = cl_shm_align64(sizeof(ClShmHeader));
     const uint64_t big = cl_shm_align64((uint64_t)CL_SHM_MAX_CH * CL_SHM_RING_FRAMES * 4u);
     const uint64_t sys = cl_shm_align64((uint64_t)CL_SHM_SYS_CH * CL_SHM_RING_FRAMES * 4u);
     return h + 2u * big + sys;
+}
+
+static inline uint64_t cl_tap_total_bytes(void) {
+    return (uint64_t)sizeof(ClBroadcastTapBlock);
 }
 
 static inline int32_t *cl_shm_lane(void *base, const ClShmRing *r, uint32_t ch) {
@@ -295,9 +325,9 @@ inline bool engine_alive(const ClShmHeader &h, int64_t now_ns) {
     return t != 0 && now_ns - t < CL_SHM_STALE_NS;
 }
 
-/* Platform object name of a logical slot ("" / nullptr = the system slot). Returns false for an invalid name. */
+/* Platform object name of a logical slot ("" / nullptr / "CrossLink_Virtual_System" = the system slot). */
 inline bool shm_platform_name(const char *logical, char *out, size_t cap) {
-    if (logical == nullptr || logical[0] == '\0') {
+    if (logical == nullptr || logical[0] == '\0' || std::strcmp(logical, CL_SHM_VIRTUAL_SYSTEM) == 0) {
 #if defined(_WIN32)
         const char *d = CL_SHM_NAME_WIN32;
 #else
@@ -389,6 +419,213 @@ inline void daw_mask_clear(ClShmHeader &h) { h.daw_mask_valid.store(0u, std::mem
 inline bool driver_alive(const ClShmHeader &h, int64_t now_ns) {
     const int64_t t = h.driver_heartbeat_ns.load(std::memory_order_acquire);
     return t != 0 && now_ns - t < CL_SHM_STALE_NS;
+}
+
+/* ---- Slot 3: SPMC Lock-Free Broadcast Tap helpers (0 locks, 0 allocations, 0 sample stealing) ---- */
+
+inline void tap_format(void *base) {
+    auto *b = static_cast<ClBroadcastTapBlock *>(base);
+    std::memset(base, 0, sizeof(ClBroadcastTapBlock));
+    b->version      = CL_TAP_VERSION;
+    b->header_bytes = static_cast<uint32_t>(offsetof(ClBroadcastTapBlock, pcm));
+    b->total_bytes  = sizeof(ClBroadcastTapBlock);
+    b->max_channels = CL_TAP_MAX_CH;
+    b->ring_frames  = CL_TAP_RING_FRAMES;
+    b->sample_rate.store(48000u, std::memory_order_relaxed);
+    b->active_channels.store(0u, std::memory_order_relaxed);
+    for (uint32_t c = 0u; c < CL_TAP_MAX_CH; ++c) {
+        /* Simple zero-dependency ASCII label "CL Ch 1" .. "CL Ch 256" */
+        char *nm = b->ch_names[c];
+        nm[0] = 'C'; nm[1] = 'L'; nm[2] = ' '; nm[3] = 'C'; nm[4] = 'h'; nm[5] = ' ';
+        uint32_t idx = c + 1u, pos = 6u;
+        if (idx >= 100u) { nm[pos++] = static_cast<char>('0' + (idx / 100u)); idx %= 100u; nm[pos++] = static_cast<char>('0' + (idx / 10u)); nm[pos++] = static_cast<char>('0' + (idx % 10u)); }
+        else if (idx >= 10u) { nm[pos++] = static_cast<char>('0' + (idx / 10u)); nm[pos++] = static_cast<char>('0' + (idx % 10u)); }
+        else { nm[pos++] = static_cast<char>('0' + idx); }
+        nm[pos] = '\0';
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    b->magic = CL_TAP_MAGIC;
+}
+
+inline bool tap_valid(const void *base, uint64_t mapped_bytes) {
+    const auto *b = static_cast<const ClBroadcastTapBlock *>(base);
+    return base != nullptr && mapped_bytes >= sizeof(ClBroadcastTapBlock) &&
+           b->magic == CL_TAP_MAGIC && b->version == CL_TAP_VERSION &&
+           b->max_channels == CL_TAP_MAX_CH && b->ring_frames == CL_TAP_RING_FRAMES;
+}
+
+inline bool tap_host_alive(const ClBroadcastTapBlock &b, int64_t now_ns) {
+    const int64_t hb = b.host_heartbeat_ns.load(std::memory_order_acquire);
+    return hb != 0 && (now_ns - hb) < (CL_SHM_STALE_NS * 3LL); /* 600 ms tolerance for UI/OBS poll intervals */
+}
+
+/* Producer (CrossLinkEngine): publishes `frames` planar 24-bit Int32LSB samples for `channels` lanes */
+inline void tap_publish_planar(ClBroadcastTapBlock &b,
+                               const int32_t *planar_pcm,
+                               uint32_t channels,
+                               uint32_t frames,
+                               uint32_t planar_stride,
+                               uint32_t sample_rate,
+                               int64_t anchor_pts_ns,
+                               int64_t now_ns) {
+    if (frames == 0u || frames > CL_TAP_RING_FRAMES) return;
+    const uint32_t ch_n = channels < CL_TAP_MAX_CH ? channels : CL_TAP_MAX_CH;
+    const uint64_t w = b.write_frame_seq.load(std::memory_order_relaxed);
+    const uint32_t mask = CL_TAP_RING_FRAMES - 1u;
+    uint64_t live_mask[CL_TAP_MAX_CH / 64u] = {};
+
+    for (uint32_t c = 0u; c < ch_n; ++c) {
+        const int32_t *src = planar_pcm + static_cast<size_t>(c) * planar_stride;
+        int32_t *dst = b.pcm[c];
+        int32_t or_acc = 0;
+        for (uint32_t i = 0u; i < frames; ++i) {
+            const int32_t v = src[i];
+            or_acc |= v;
+            dst[(w + i) & mask] = v;
+        }
+        if (or_acc != 0) live_mask[c >> 6u] |= (1ULL << (c & 63u));
+    }
+
+    b.sample_rate.store(sample_rate, std::memory_order_relaxed);
+    b.active_channels.store(ch_n, std::memory_order_relaxed);
+    for (uint32_t g = 0u; g < CL_TAP_MAX_CH / 64u; ++g) {
+        b.active_ch_mask[g].store(live_mask[g], std::memory_order_relaxed);
+    }
+    b.chrono_anchor_pts_ns.store(anchor_pts_ns, std::memory_order_relaxed);
+    b.host_heartbeat.fetch_add(1u, std::memory_order_relaxed);
+    b.host_heartbeat_ns.store(now_ns, std::memory_order_release);
+    b.write_frame_seq.store(w + frames, std::memory_order_release);
+}
+
+/* Local per-reader state for cursorless SPMC reading (never touches shared memory!) */
+struct TapReaderCursor {
+    uint64_t read_seq       = 0u;
+    uint32_t seen_host_pid  = 0u;
+    uint64_t overrun_resets = 0u;
+    bool     initialized    = false;
+
+    void reset() {
+        read_seq = 0u;
+        seen_host_pid = 0u;
+        initialized = false;
+    }
+};
+
+/*
+ * Lock-free SPMC reader: reads up to `max_frames` starting from `first_ch` (`num_ch` channels) into planar `out_int32`
+ * (stride `out_stride`). Multiple concurrent callers with separate `TapReaderCursor` instances each receive 100% of
+ * every published sample with 0 sample stealing.
+ */
+inline uint32_t tap_read_planar_int32(const ClBroadcastTapBlock &b,
+                                      TapReaderCursor &cur,
+                                      uint32_t first_ch,
+                                      uint32_t num_ch,
+                                      int32_t *out_planar,
+                                      uint32_t max_frames,
+                                      uint32_t out_stride,
+                                      int64_t now_ns) {
+    if (out_planar == nullptr || max_frames == 0u || num_ch == 0u) return 0u;
+    if (!tap_host_alive(b, now_ns)) {
+        cur.initialized = false;
+        return 0u;
+    }
+    const uint32_t pid = b.host_pid.load(std::memory_order_acquire);
+    const uint64_t w   = b.write_frame_seq.load(std::memory_order_acquire);
+    if (!cur.initialized || pid != cur.seen_host_pid || w < cur.read_seq) {
+        cur.seen_host_pid = pid;
+        cur.read_seq      = (w > max_frames) ? (w - max_frames) : 0u;
+        cur.initialized   = true;
+    }
+    /* If reader fell behind by more than 75% of the ring, jump cleanly to safe margin */
+    if (w - cur.read_seq > (CL_TAP_RING_FRAMES - 512u)) {
+        cur.read_seq = w - max_frames;
+        ++cur.overrun_resets;
+    }
+    const uint64_t avail = w - cur.read_seq;
+    if (avail == 0u) return 0u;
+    const uint32_t got = avail > max_frames ? max_frames : static_cast<uint32_t>(avail);
+    const uint32_t mask = CL_TAP_RING_FRAMES - 1u;
+    const uint32_t act_ch = b.active_channels.load(std::memory_order_relaxed);
+
+    for (uint32_t k = 0u; k < num_ch; ++k) {
+        int32_t *dst = out_planar + static_cast<size_t>(k) * out_stride;
+        const uint32_t src_ch = first_ch + k;
+        if (src_ch >= CL_TAP_MAX_CH || src_ch >= act_ch) {
+            std::memset(dst, 0, static_cast<size_t>(got) * sizeof(int32_t));
+        } else {
+            const int32_t *lane = b.pcm[src_ch];
+            for (uint32_t i = 0u; i < got; ++i) {
+                dst[i] = lane[(cur.read_seq + i) & mask];
+            }
+        }
+    }
+
+    /* Post-read overrun validation (optimistic SPMC read fence) */
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t w_after = b.write_frame_seq.load(std::memory_order_acquire);
+    if (w_after - cur.read_seq > CL_TAP_RING_FRAMES) {
+        cur.read_seq = w_after;
+        ++cur.overrun_resets;
+        return 0u;
+    }
+    cur.read_seq += got;
+    return got;
+}
+
+/* Convenience SPMC reader converting 24-bit Int32LSB directly to planar float32 [-1.0, +1.0] for OBS Studio */
+inline uint32_t tap_read_planar_f32(const ClBroadcastTapBlock &b,
+                                    TapReaderCursor &cur,
+                                    uint32_t first_ch,
+                                    uint32_t num_ch,
+                                    float * const *out_planes,
+                                    uint32_t max_frames,
+                                    int64_t now_ns) {
+    if (out_planes == nullptr || max_frames == 0u || num_ch == 0u) return 0u;
+    if (!tap_host_alive(b, now_ns)) {
+        cur.initialized = false;
+        return 0u;
+    }
+    const uint32_t pid = b.host_pid.load(std::memory_order_acquire);
+    const uint64_t w   = b.write_frame_seq.load(std::memory_order_acquire);
+    if (!cur.initialized || pid != cur.seen_host_pid || w < cur.read_seq) {
+        cur.seen_host_pid = pid;
+        cur.read_seq      = (w > max_frames) ? (w - max_frames) : 0u;
+        cur.initialized   = true;
+    }
+    if (w - cur.read_seq > (CL_TAP_RING_FRAMES - 512u)) {
+        cur.read_seq = w - max_frames;
+        ++cur.overrun_resets;
+    }
+    const uint64_t avail = w - cur.read_seq;
+    if (avail == 0u) return 0u;
+    const uint32_t got = avail > max_frames ? max_frames : static_cast<uint32_t>(avail);
+    const uint32_t mask = CL_TAP_RING_FRAMES - 1u;
+    const uint32_t act_ch = b.active_channels.load(std::memory_order_relaxed);
+    constexpr float kScale24 = 1.0f / 8388608.0f;
+
+    for (uint32_t k = 0u; k < num_ch; ++k) {
+        float *dst = out_planes[k];
+        if (dst == nullptr) continue;
+        const uint32_t src_ch = first_ch + k;
+        if (src_ch >= CL_TAP_MAX_CH || src_ch >= act_ch) {
+            std::memset(dst, 0, static_cast<size_t>(got) * sizeof(float));
+        } else {
+            const int32_t *lane = b.pcm[src_ch];
+            for (uint32_t i = 0u; i < got; ++i) {
+                dst[i] = static_cast<float>(lane[(cur.read_seq + i) & mask]) * kScale24;
+            }
+        }
+    }
+
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t w_after = b.write_frame_seq.load(std::memory_order_acquire);
+    if (w_after - cur.read_seq > CL_TAP_RING_FRAMES) {
+        cur.read_seq = w_after;
+        ++cur.overrun_resets;
+        return 0u;
+    }
+    cur.read_seq += got;
+    return got;
 }
 
 } /* namespace crosslink */

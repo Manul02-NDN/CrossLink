@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(CrossLink VERSION 4.0.0 LANGUAGES C CXX)
+project(CrossLink VERSION 1.1.0 LANGUAGES C CXX)
 
 # CrossLink — ULAC-256 Edition. Own code on native OS APIs only; no third-party libraries (see THIRD_PARTY_NOTICES.md).
 
@@ -16,7 +16,7 @@ set(_ulac256_default "${CMAKE_CURRENT_SOURCE_DIR}/../ulac256")
 if(NOT EXISTS "${_ulac256_default}/include/ulac/ulac.h" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../LanVid/ulac256/include/ulac/ulac.h")
     set(_ulac256_default "${CMAKE_CURRENT_SOURCE_DIR}/../LanVid/ulac256")
 endif()
-set(ULAC256_DIR "${_ulac256_default}" CACHE PATH "ULAC-256 v1.8.1-eth source tree (certified, used unmodified)")
+set(ULAC256_DIR "${_ulac256_default}" CACHE PATH "ULAC-256 v1.9.0-unified source tree")
 if(NOT EXISTS "${ULAC256_DIR}/include/ulac/ulac.h" AND EXISTS "${_ulac256_default}/include/ulac/ulac.h")
     set(ULAC256_DIR "${_ulac256_default}" CACHE PATH "ULAC-256 v1.8.1-eth source tree (certified, used unmodified)" FORCE)
 endif()

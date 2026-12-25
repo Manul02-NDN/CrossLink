@@ -44,6 +44,7 @@ int main(int argc, char **argv) {
     bool calib = false;
     double discover_s = 0.0;
     int log_ms = 1000;
+    uint32_t midi_test_n = 0u;
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
         auto next = [&]() -> const char * { return i + 1 < argc ? argv[++i] : ""; };
@@ -54,7 +55,13 @@ int main(int argc, char **argv) {
             if (colon != std::string::npos) { c.peer_port = static_cast<uint16_t>(std::atoi(v.c_str() + colon + 1)); v.resize(colon); }
             c.peer_ip = v;
         }
-        else if (eq(a, "--port")) c.listen_port = static_cast<uint16_t>(std::atoi(next()));
+        else if (eq(a, "--port") || eq(a, "--rx-port")) c.listen_port = static_cast<uint16_t>(std::atoi(next()));
+        else if (eq(a, "--tx-port")) c.peer_port = static_cast<uint16_t>(std::atoi(next()));
+        else if (eq(a, "--direct-stagebox")) c.direct_stagebox = std::atoi(next()) != 0;
+        else if (eq(a, "--broadcast-tap")) c.enable_broadcast_tap = std::atoi(next()) != 0;
+        else if (eq(a, "--legacy-mirror")) c.enable_legacy_mirror = std::atoi(next()) != 0;
+        else if (eq(a, "--daw-direct-slot")) c.enable_daw_direct_slot = std::atoi(next()) != 0;
+        else if (eq(a, "--midi-test")) midi_test_n = static_cast<uint32_t>(std::max(0, std::atoi(next())));
         else if (eq(a, "--ch")) c.channels = static_cast<uint16_t>(std::atoi(next()));
         else if (eq(a, "--rate")) c.sample_rate = static_cast<uint32_t>(std::atoi(next()));
         else if (eq(a, "--bits")) c.bit_depth = static_cast<uint8_t>(std::atoi(next()));
@@ -145,6 +152,38 @@ int main(int argc, char **argv) {
     int cpu_n = 0;
     EngineStatus s{};
     bool device_printed = false;
+    uint32_t midi_sent = 0u, midi_rcvd = 0u, midi_order_err = 0u;
+    ulac::midi::UlacMidiEvent midi_ev[64]{};
+    std::thread midi_worker;
+    std::atomic<bool> midi_stop{false};
+    if (midi_test_n > 0u) {
+        midi_worker = std::thread([&]() {
+            /* Wait 1.5 s for both peers to be up before injecting deterministic MIDI2 burst */
+            for (int w = 0; w < 150 && !g_stop.load() && !midi_stop.load(); ++w) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            while (!g_stop.load() && !midi_stop.load()) {
+                if (c.tx_active() && midi_sent < midi_test_n) {
+                    const uint8_t note = static_cast<uint8_t>(24u + (midi_sent % 84u));
+                    const uint8_t vel  = static_cast<uint8_t>(1u + (midi_sent % 127u));
+                    const uint8_t port = static_cast<uint8_t>(midi_sent & 3u);
+                    if (e.send_midi(0x90u, note, vel, port, 0u)) ++midi_sent;
+                }
+                const size_t got = e.poll_midi(midi_ev, 64u);
+                for (size_t k = 0u; k < got; ++k) {
+                    const uint8_t exp_note = static_cast<uint8_t>(24u + (midi_rcvd % 84u));
+                    const uint8_t exp_vel  = static_cast<uint8_t>(1u + (midi_rcvd % 127u));
+                    const uint8_t exp_port = static_cast<uint8_t>(midi_rcvd & 3u);
+                    if (midi_ev[k].status != 0x90u || midi_ev[k].data1 != exp_note ||
+                        midi_ev[k].data2 != exp_vel || midi_ev[k].port_index != exp_port) {
+                        ++midi_order_err;
+                    }
+                    ++midi_rcvd;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+    }
     while (!g_stop.load() && std::chrono::steady_clock::now() < t_end) {
         std::this_thread::sleep_until(next);
         next += std::chrono::milliseconds(log_ms);
@@ -164,8 +203,31 @@ int main(int argc, char **argv) {
                     static_cast<unsigned long long>(s.tx_src_trimmed), static_cast<unsigned long long>(s.rx_sink_align_skips), static_cast<unsigned long long>(s.rx_tl_relocks), static_cast<unsigned long long>(s.rx_tl_fallbacks), static_cast<long long>(s.rx_tl_last_delta), static_cast<unsigned long long>(s.tx_late_sends), s.rtt_us, s.driver_ready ? 1 : 0, s.bus_name[0] != '\0' ? s.bus_name : "none", s.device_clock_ppm, static_cast<unsigned long long>(s.xruns), s.cpu_pct, s.ram_mb, s.message);
         std::fflush(stdout);
     }
+    midi_stop.store(true);
+    if (midi_worker.joinable()) midi_worker.join();
+    /* Final MIDI drain */
+    if (midi_test_n > 0u) {
+        while (const size_t got = e.poll_midi(midi_ev, 64u)) {
+            for (size_t k = 0u; k < got; ++k) {
+                const uint8_t exp_note = static_cast<uint8_t>(24u + (midi_rcvd % 84u));
+                const uint8_t exp_vel  = static_cast<uint8_t>(1u + (midi_rcvd % 127u));
+                const uint8_t exp_port = static_cast<uint8_t>(midi_rcvd & 3u);
+                if (midi_ev[k].status != 0x90u || midi_ev[k].data1 != exp_note ||
+                    midi_ev[k].data2 != exp_vel || midi_ev[k].port_index != exp_port) {
+                    ++midi_order_err;
+                }
+                ++midi_rcvd;
+            }
+        }
+    }
     s = e.status();
     e.stop();
+    if (midi_test_n > 0u) {
+        std::printf("CL_MIDI2 target=%u sent=%u rcvd=%u order_err=%u dedup=%llu auth_fail=%llu\n",
+                    midi_test_n, midi_sent, midi_rcvd, midi_order_err,
+                    static_cast<unsigned long long>(s.midi_rx_dedup),
+                    static_cast<unsigned long long>(s.midi_auth_failures));
+    }
     std::printf("CL_SUMMARY state=\"%s\" tx_frames=%llu rx_frames=%llu complete=%llu exact=%llu mismatch=%llu max_err=%d healed=%llu plc=%llu underruns=%llu link_gaps=%llu cpu_avg=%.2f%% ram_max=%.1f MB\n",
                 state_name(s.state), static_cast<unsigned long long>(s.tx_frames), static_cast<unsigned long long>(s.rx_frames), static_cast<unsigned long long>(s.rx_complete),
                 static_cast<unsigned long long>(s.rx_exact), static_cast<unsigned long long>(s.rx_mismatch), s.rx_max_err, static_cast<unsigned long long>(s.rx_healed),

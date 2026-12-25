@@ -101,9 +101,15 @@ int current_pid() {
 bool windows_driver_registered() {
 #if defined(_WIN32)
     HKEY k = nullptr;
-    bool ok = false;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO\\CrossLink Virtual ASIO", 0, KEY_READ, &k) == ERROR_SUCCESS) { ok = true; RegCloseKey(k); }
-    return ok;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO\\CrossLink ASIO (ULAC-256)", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        RegCloseKey(k);
+        return true;
+    }
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO\\CrossLink Virtual ASIO", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        RegCloseKey(k);
+        return true;
+    }
+    return false;
 #else
     return false;
 #endif

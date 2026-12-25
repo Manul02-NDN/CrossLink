@@ -1,17 +1,15 @@
 /*
- * CrossLinkEngine — the ULAC-256 v1.8.1-eth network audio engine of CrossLink.
+ * CrossLinkEngine v1.1.0-ulac — the ULAC-256 v1.9.0-unified network audio & MIDI2 engine of CrossLink.
  *
- *   sources (TX):  CrossLink Virtual Driver (SHM direct) | physical OS device (CoreAudio / WASAPI / ASIO) |
+ *   sources (TX):  CrossLink Virtual Driver (SHM Slot 1 + Slot 2 DAW Direct) | physical OS device (CoreAudio / WASAPI / ASIO) |
  *                  WASAPI loopback (Windows) | test signal generator
- *   sinks (RX):    CrossLink Virtual Driver (SHM direct) | physical OS device | none (meters only)
+ *   sinks (RX):    CrossLink Virtual Driver (SHM Slot 1 + Slot 2 DAW Direct + Slot 3 SPMC Broadcast Tap + Dormant Legacy 64-ch Mirror) |
+ *                  physical OS device (0 startup XRUNs via deferred WASAPI Exclusive DMA arming) | none (meters + Tap)
  *   network:       ULAC-256 v3 superframes (1472 B Ethernet / 1200 B Wi-Fi + anti-PSM keep-alive / 8900 B jumbo),
  *                  FEC off / RAID-6 4-lane / K-lane Cauchy 12..33 % / Ghost (v2 container), dual-path NIC,
- *                  LOCKED (+ Auto-Calibrate 3 s) or ADAPTIVE playout with the PI-PLL + ASRC of libulac256,
- *                  persistent LINK_GAP wait (v1.8.1), CLNK discovery beacons, RTT pings, ChronoFeedback for ADAPTIVE AIMD.
- *
- * Threads: one TX thread (frame clock), one RX thread (socket + playout pulls), one discovery thread, the audio
- * device callback (physical I/O), and libulac256 worker pools (TX / RX threads 1..4). The audio paths are lock-free:
- * SPSC rings between the device callback and the engine threads, SeqLock snapshots for status and meters.
+ *                  LOCKED (+ Auto-Calibrate 3 s) or ADAPTIVE playout with PI-PLL + Q24 SIMD ASRC (0 RT heap allocations!),
+ *                  Direct Stagebox Peer mode (accepts ChronoOS ULAC-256 v3 without blocking on legacy CLNK SESSION),
+ *                  and canonical Network MIDI2 (ulac/ulac_midi.h: 'L','V' 0x8 + 'C','L' 0x5, 16-event redundancy, HMAC-64).
  */
 #ifndef CROSSLINK_ENGINE_HPP
 #define CROSSLINK_ENGINE_HPP
@@ -19,6 +17,7 @@
 #include "cl_meter.hpp"
 #include "cl_patchbay.hpp"
 #include "cl_seqlock.hpp"
+#include "ulac/ulac_midi.h"
 
 #include <atomic>
 #include <cstdint>
@@ -26,6 +25,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+#define CROSSLINK_VERSION_STRING "1.1.0-ulac"
 
 namespace crosslink {
 
@@ -67,9 +68,9 @@ struct EngineConfig {
     uint8_t     tx_threads = 1u;          /* 1..4 */
     uint8_t     rx_threads = 1u;          /* 1..4 */
     uint32_t    av_delay_ms = 0u;         /* ChronoAnchor A/V delay 0..500 ms (added to the RX playout) */
-    std::string peer_ip = "";             /* TX destination */
-    uint16_t    peer_port = 50210u;
-    uint16_t    listen_port = 50210u;     /* RX */
+    std::string peer_ip = "";             /* TX destination (and Direct Stagebox Peer filter) */
+    uint16_t    peer_port = 50210u;       /* TX destination UDP port (--tx-port) */
+    uint16_t    listen_port = 50210u;     /* RX listen UDP port (--rx-port / --port) */
     std::string primary_nic = "";         /* local IPv4 of path A ("" = any) */
     std::string secondary_nic = "";       /* local IPv4 of path B ("" = no dual path) */
     std::string peer_ip_b = "";           /* path B destination ("" = same as peer_ip) */
@@ -84,20 +85,22 @@ struct EngineConfig {
     uint32_t    duration_s = 0u;          /* headless runs: 0 = until stop() */
     uint32_t    rx_eof_timeout_ms = 0u;   /* v1.8.1: 0 = never leave on silence */
     uint32_t    tx_blackout_start_ms = 0u, tx_blackout_ms = 0u; /* test hook: suppress TX sends for a while */
-    /* v1.0.2: after a LINK_GAP the playout resumes on the pre-gap timeline, to the sample (sample_seq_64), instead of
-       at the media-phase estimate (which lands a few samples off, by the jitter of the first packet back) */
-    bool        timeline_lock = true;
-    uint16_t    frame_samples = 0u;       /* ULAC-256 frame N: 32 / 48 / 96 / 192 samples; 0 = 1 ms (48 or 96) */
-    std::string shm_name = "";            /* virtual-driver bus slot: "" = system slot of the installed drivers,
-                                             "CrossLink_DAW_Direct" = the DAW's direct slot (letters, digits, _ -) */
-    uint32_t    prewarm_ms = 0u;          /* TX SESSION / PTP pre-warm before the first media: 0 = by transport
-                                             (Ethernet / Jumbo 20 ms, Wi-Fi 1200 200 ms), else 1..1000 ms */
+    bool        timeline_lock = true;     /* v1.0.2: 0-sample phase lock across LINK_GAP */
+    uint16_t    frame_samples = 0u;       /* ULAC-256 frame N: 24 / 32 / 48 / 96 / 192 samples; 0 = 1 ms (48 or 96) */
+    std::string shm_name = "";            /* primary SPSC bus slot: "" = system slot, or "CrossLink_DAW_Direct" */
+    uint32_t    prewarm_ms = 0u;          /* TX SESSION / PTP pre-warm before first media: 0 = 20 ms Eth / 200 ms Wi-Fi */
+
+    /* v1.1.0-ulac unified ecosystem options */
+    bool        direct_stagebox = false;       /* auto-accept ULAC-256 Container v3 without waiting for CLNK SESSION */
+    bool        enable_daw_direct_slot = true; /* when shm_name=="", also serve Slot 2 CrossLink_DAW_Direct in parallel */
+    bool        enable_broadcast_tap = true;   /* publish Slot 3 CrossLink_Broadcast_Tap (256-ch SPMC for OBS/Monitor) */
+    bool        enable_legacy_mirror = true;   /* dormant CrossLinkAudioBus_v1 64-ch float32 AVX2 mirror (0% CPU idle) */
 
     uint16_t frame_size() const {
-        if (frame_samples == 32u || frame_samples == 48u || frame_samples == 96u || frame_samples == 192u) return frame_samples;
+        if (frame_samples == 24u || frame_samples == 32u || frame_samples == 48u || frame_samples == 96u || frame_samples == 192u)
+            return frame_samples;
         return static_cast<uint16_t>(sample_rate >= 96000u ? 96u : 48u); /* 1 ms */
     }
-    /* duration of one frame (N / rate) */
     int64_t  frame_ns() const { return static_cast<int64_t>(frame_size()) * 1000000000LL / static_cast<int64_t>(sample_rate); }
     uint32_t prewarm_effective_ms() const { return prewarm_ms != 0u ? prewarm_ms : (transport == Transport::WiFi1200 ? 200u : 20u); }
     size_t   mtu_payload() const { return transport == Transport::Jumbo8900 ? 8900u : (transport == Transport::WiFi1200 ? 1200u : 1472u); }
@@ -105,7 +108,6 @@ struct EngineConfig {
     bool     rx_active() const { return mode == Mode::RX || mode == Mode::Duplex; }
 };
 
-/* Clamps every field into its legal range; returns the number of fields changed */
 int sanitize(EngineConfig &c);
 
 struct PeerInfo {
@@ -117,47 +119,49 @@ struct PeerInfo {
     int64_t     last_seen_ns = 0;
 };
 
-/* A status snapshot (published by the engine threads, read by the UI at 60 FPS) */
 struct EngineStatus {
     EngineState state = EngineState::Idle;
     bool        running = false;
-    bool        driver_ready = false;      /* the virtual driver's heartbeat is live */
-    bool        driver_installed = false;  /* the driver bundle / ASIO registration exists */
+    bool        driver_ready = false;      /* Slot 1 virtual driver heartbeat is live */
+    bool        daw_direct_ready = false;  /* Slot 2 CrossLink_DAW_Direct client heartbeat is live */
+    bool        broadcast_tap_active = false; /* Slot 3 CrossLink_Broadcast_Tap mapped */
+    bool        legacy_mirror_active = false; /* Legacy CrossLinkAudioBus_v1 reader currently awake */
+    bool        driver_installed = false;
     uint32_t    driver_io_clients = 0u;
-    char        bus_name[40] = {};         /* mapped SHM slot ("" = none) */
-    double      driver_clock_ppm = 0.0;    /* driver sample clock vs host monotonic */
-    double      device_clock_ppm = 0.0;    /* physical device clock vs host monotonic */
-    char        device_info[96] = {};      /* physical device: backend, sharing mode, rate, burst */
-    uint64_t    xruns = 0u;                /* device + SHM ring under/overruns */
+    char        bus_name[40] = {};
+    double      driver_clock_ppm = 0.0;
+    double      device_clock_ppm = 0.0;
+    char        device_info[96] = {};
+    uint64_t    xruns = 0u;
     /* TX */
     uint64_t tx_frames = 0u, tx_packets = 0u, tx_repairs = 0u, tx_send_fail = 0u;
     double   tx_wire_mbps = 0.0, tx_pkt_s = 0.0;
-    uint8_t  tx_profile = 0u;               /* current profile (ADAPTIVE moves it) */
+    uint8_t  tx_profile = 0u;
     uint8_t  tx_fec_pct = 0u;
     bool     tx_link_down = false;
     /* RX */
     uint64_t rx_frames = 0u, rx_complete = 0u, rx_exact = 0u, rx_mismatch = 0u, rx_healed = 0u, rx_plc_frames = 0u;
     uint64_t rx_raw_lost = 0u, rx_underruns = 0u, rx_overruns = 0u, rx_link_gaps = 0u;
-    uint64_t rx_sink_primes = 0u;          /* silence frames written to top up the sink ring (playout start + after a consumer underrun) */
+    uint64_t rx_sink_primes = 0u;
     int32_t  rx_max_err = 0;
     double   rx_wire_mbps = 0.0, rx_pkt_s = 0.0;
     double   fill_min_ms = 0.0, fill_cur_ms = 0.0, fill_target_ms = 0.0;
     double   pll_ppm = 0.0;
-    bool     pll_active = false;           /* RX with ASRC Auto PI-PLL (Bypass: no PLL, pll_ppm = 0) */
-    /* ring servos: rate vs the host clock and the lowest ring fill of the last stat period (source ring for TX,
-       sink ring for RX; ms) */
+    bool     pll_active = false;
     double   tx_servo_ppm = 0.0, tx_src_fill_min_ms = 0.0;
     double   rx_sink_servo_ppm = 0.0, rx_sink_fill_min_ms = 0.0;
-    uint64_t tx_late_sends = 0u;           /* frames whose read + encode took longer than half a frame (sent late) */
-    uint64_t tx_src_trimmed = 0u;          /* source samples dropped when the TX gate first opened (backlog above the start level) */
-    uint64_t rx_sink_align_skips = 0u;     /* playout frames not written while waiting for the sink consumer's phase */
-    uint64_t rx_tl_relocks = 0u;           /* LINK_GAP returns placed on the pre-gap timeline (timeline lock) */
-    int64_t  rx_tl_last_delta = 0;         /* samples between the media-phase recentre and the timeline-lock recentre (last gap) */
-    uint64_t rx_tl_fallbacks = 0u;         /* gaps where the lock could not hold (level outside the playout ring) */
+    uint64_t tx_late_sends = 0u;
+    uint64_t tx_src_trimmed = 0u;
+    uint64_t rx_sink_align_skips = 0u;
+    uint64_t rx_tl_relocks = 0u;
+    int64_t  rx_tl_last_delta = 0;
+    uint64_t rx_tl_fallbacks = 0u;
     double   rtt_us = 0.0;
     double   calibrated_ms = 0.0;
     uint16_t rx_channels = 0u;
     uint8_t  rx_profile = 0u;
+    /* Network MIDI2 (ulac/ulac_midi.h) */
+    uint64_t midi_tx_events = 0u, midi_rx_events = 0u, midi_rx_dedup = 0u, midi_auth_failures = 0u;
     /* process */
     double   cpu_pct = 0.0;
     double   ram_mb = 0.0;
@@ -176,27 +180,28 @@ public:
     void stop();
     bool running() const { return running_.load(std::memory_order_acquire); }
 
-    /* Configuration: fields that can change live are applied at once, the rest restart the session if running */
     EngineConfig config() const;
     void         set_config(const EngineConfig &cfg);
 
-    /* Auto-Calibrate 3 s (RX, LOCKED): measures the arrival jitter, then sets buffer_ms */
     bool request_auto_calibrate();
 
     EngineStatus status() const;
     void         meters(MeterSnapshot &out, bool tx_side) const;
     void         reset_peaks();
 
+    /* Canonical Network MIDI2 (ulac/ulac_midi.h): lock-free, 0 RT heap allocations */
+    bool   send_midi(uint8_t status, uint8_t data1, uint8_t data2, uint8_t port_index = 0u, uint64_t media_ts_us = 0u) noexcept;
+    size_t poll_midi(ulac::midi::UlacMidiEvent *out_events, size_t max_events) noexcept;
+    void   set_midi_auth_key(const uint8_t *key32, bool require_rx_auth = false) noexcept;
+
     Patchbay &tx_patch() { return tx_patch_; }
     Patchbay &rx_patch() { return rx_patch_; }
 
     std::vector<PeerInfo> peers() const;
-    bool connect_peer(size_t index); /* copies the peer's address into the config (one click) */
+    bool connect_peer(size_t index);
 
-    /* Driver state probes (no side effects) */
     static bool virtual_driver_installed();
 
-    /* counters for the UI test: how many control actions reached the engine */
     uint64_t control_epoch() const { return control_epoch_.load(std::memory_order_relaxed); }
 
     struct Impl;
