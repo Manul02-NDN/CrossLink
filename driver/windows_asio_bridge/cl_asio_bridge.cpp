@@ -429,7 +429,7 @@ bool register_com_clsid(const char *clsid_str, const char *desc, const char *dll
     if (set_str(HKEY_CLASSES_ROOT, key, nullptr, desc) != ERROR_SUCCESS) return false;
     std::snprintf(key, sizeof(key), "CLSID\\%s\\InprocServer32", clsid_str);
     if (set_str(HKEY_CLASSES_ROOT, key, nullptr, dll_path) != ERROR_SUCCESS) return false;
-    if (set_str(HKEY_CLASSES_ROOT, key, "ThreadingModel", "Apartment") != ERROR_SUCCESS) return false;
+    if (set_str(HKEY_CLASSES_ROOT, key, "ThreadingModel", "Both") != ERROR_SUCCESS) return false;
     return true;
 }
 
