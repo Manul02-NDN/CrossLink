@@ -131,3 +131,11 @@ target_include_directories(test_ulac_smf_sequencer_and_chase PRIVATE ${CMAKE_SOU
 target_compile_options(test_ulac_smf_sequencer_and_chase PRIVATE ${CL_WARN})
 add_test(NAME test_ulac_smf_sequencer_and_chase COMMAND test_ulac_smf_sequencer_and_chase)
 set_tests_properties(test_ulac_smf_sequencer_and_chase PROPERTIES TIMEOUT 60)
+
+if(CROSSLINK_BUILD_UI)
+    add_executable(test_cl_channel_matrix_pro_ui test_cl_channel_matrix_pro_ui.cpp)
+    target_link_libraries(test_cl_channel_matrix_pro_ui PRIVATE crosslink_ui_core)
+    target_compile_options(test_cl_channel_matrix_pro_ui PRIVATE ${CL_WARN})
+    add_test(NAME test_cl_channel_matrix_pro_ui COMMAND test_cl_channel_matrix_pro_ui)
+    set_tests_properties(test_cl_channel_matrix_pro_ui PROPERTIES TIMEOUT 60)
+endif()

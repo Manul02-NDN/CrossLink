@@ -1,4 +1,4 @@
-add_library(crosslink_ui_core STATIC cl_ui.cpp)
+add_library(crosslink_ui_core STATIC cl_ui.cpp cl_matrix_canvas.cpp)
 target_include_directories(crosslink_ui_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(crosslink_ui_core PUBLIC crosslink_engine)
 target_compile_options(crosslink_ui_core PRIVATE ${CL_WARN})

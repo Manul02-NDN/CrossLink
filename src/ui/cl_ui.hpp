@@ -87,6 +87,9 @@ public:
     virtual void fill_many(const Rect *rs, size_t n, Color c) {
         for (size_t i = 0; i < n; ++i) fill(rs[i], c);
     }
+    virtual void text_angled(float x, float y, float /*angle_deg*/, const std::string &s, Font f, Color c) {
+        text({ x, y - 14.0f, 120.0f, 16.0f }, s, f, c, Align::Left);
+    }
 };
 
 enum class Kind : uint8_t { Button, Toggle, Segment, Field, Cell, ListItem, Dropdown, Cta };

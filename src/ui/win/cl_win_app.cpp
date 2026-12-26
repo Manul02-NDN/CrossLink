@@ -120,6 +120,18 @@ public:
         rt->DrawText(w.c_str(), static_cast<UINT32>(w.size()), tf, D2D1::RectF(snap(r.x) + 3.0f, snap(r.y), snap(r.x + r.w) - 3.0f, snap(r.y + r.h)), brush,
                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
+    void text_angled(float x, float y, float angle_deg, const std::string &s, Font f, Color c) override {
+        if (s.empty() || rt == nullptr) return;
+        D2D1_MATRIX_3X2_F prev{};
+        rt->GetTransform(&prev);
+        rt->SetTransform(D2D1::Matrix3x2F::Rotation(angle_deg, D2D1::Point2F(x, y)) * prev);
+        IDWriteTextFormat *tf = fmt[static_cast<int>(f)];
+        tf->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        const std::wstring w = widen(s);
+        color(c);
+        rt->DrawText(w.c_str(), static_cast<UINT32>(w.size()), tf, D2D1::RectF(x, y - 14.0f, x + 130.0f, y + 4.0f), brush);
+        rt->SetTransform(prev);
+    }
 };
 
 struct App {
