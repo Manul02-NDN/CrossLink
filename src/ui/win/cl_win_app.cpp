@@ -18,6 +18,7 @@
 #include <shellscalingapi.h>
 
 #include "cl_ui.hpp"
+#include "cl_fabric_agent.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -427,6 +428,8 @@ int main(int argc, char **argv) {
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown **>(&app.dw)))) return 1;
     if (!app.canvas.init_text(app.dw)) return 1;
     app.engine = std::make_unique<Engine>();
+    FabricDiscoveryAgent fabric_agent;
+    fabric_agent.start();
     app.ui = std::make_unique<StudioUi>(*app.engine);
     app.ui->set_system_light(detect_windows_light_theme());
 
@@ -476,6 +479,7 @@ int main(int argc, char **argv) {
     }
     app.quit.store(true);
     app.ticker.join();
+    fabric_agent.stop();
     app.engine->stop();
     app.drop_target();
     app.canvas.release_text();

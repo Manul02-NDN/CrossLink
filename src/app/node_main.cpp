@@ -13,6 +13,7 @@
  * Prints one CL_STAT line per --log-ms (default 1000) and a CL_SUMMARY line at the end.
  */
 #include "cl_engine.hpp"
+#include "cl_fabric_agent.hpp"
 #include "cl_preset.hpp"
 
 #include <atomic>
@@ -42,6 +43,8 @@ int main(int argc, char **argv) {
     EngineConfig c{};
     c.sink = AudioSink::None;
     bool calib = false;
+    bool fabric_agent_only = false;
+    std::string fabric_server_ip;
     double discover_s = 0.0;
     int log_ms = 1000;
     uint32_t midi_test_n = 0u;
@@ -115,6 +118,8 @@ int main(int argc, char **argv) {
         else if (eq(a, "--shm-name")) c.shm_name = next();
         else if (eq(a, "--duration")) c.duration_s = static_cast<uint32_t>(std::atoi(next()));
         else if (eq(a, "--auto-calibrate")) calib = true;
+        else if (eq(a, "--fabric-agent")) fabric_agent_only = true;
+        else if (eq(a, "--fabric-server")) fabric_server_ip = next();
         else if (eq(a, "--discover")) discover_s = std::atof(next());
         else if (eq(a, "--log-ms")) log_ms = std::max(100, std::atoi(next()));
         else if (eq(a, "--timeline-lock")) c.timeline_lock = std::atoi(next()) != 0;
@@ -134,6 +139,30 @@ int main(int argc, char **argv) {
     std::signal(SIGINT, on_sig);
     std::signal(SIGTERM, on_sig);
     sanitize(c);
+
+    if (fabric_agent_only) {
+        FabricDiscoveryAgent agent;
+        agent.start(c.node_name, fabric_server_ip);
+        const auto t_start = std::chrono::steady_clock::now();
+        const auto t_lim = c.duration_s > 0u
+            ? t_start + std::chrono::seconds(c.duration_s)
+            : std::chrono::steady_clock::time_point::max();
+        std::printf("CL_FABRIC_AGENT_START node=%s server_hint=%s\n",
+                    agent.status().node_id.c_str(),
+                    fabric_server_ip.empty() ? "auto-mcast" : fabric_server_ip.c_str());
+        std::fflush(stdout);
+        while (!g_stop.load() && std::chrono::steady_clock::now() < t_lim) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        const auto st = agent.status();
+        std::printf("CL_FABRIC_AGENT_STOP node=%s ip=%s server=%s devs=%u beacons_rx=%llu inv_tx=%llu hotplug=%llu\n",
+                    st.node_id.c_str(), st.local_ip.c_str(), st.server_ip.c_str(), st.device_count,
+                    static_cast<unsigned long long>(st.beacons_rx),
+                    static_cast<unsigned long long>(st.inventories_tx),
+                    static_cast<unsigned long long>(st.hotplug_events));
+        agent.stop();
+        return 0;
+    }
 
     Engine e;
     if (discover_s > 0.0) {

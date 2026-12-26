@@ -5,6 +5,15 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#endif
+
 namespace crosslink {
 
 namespace {
@@ -371,33 +380,117 @@ std::vector<LocalDeviceDesc> MultiDeviceRack::enumerate_audio_devices() {
     out.push_back({ 1u, static_cast<uint8_t>(chrono::fabric::DeviceKind::VirtualDawDirect),    256u, 256u, true, true,  false, false, 0.0, -120.0f, "CrossLink_DAW_Direct (BroadcastDAW)", "shm-v2.1" });
     out.push_back({ 2u, static_cast<uint8_t>(chrono::fabric::DeviceKind::VirtualBroadcastTap),   0u, 256u, true, true,  false, false, 0.0, -120.0f, "CrossLink_Broadcast_Tap (OBS Studio)", "shm-spmc" });
 
-    const auto phys = AudioIo::list_devices();
     uint8_t id = 3u;
+#if defined(_WIN32)
+    /* Safe non-RT Windows audio inventory: IMMDeviceEnumerator (Render + Capture + real channel counts)
+       + read-only HKLM\SOFTWARE\ASIO scan (never opens exclusive ASIO drivers held by Reaper/Fireface!) */
+    static constexpr PROPERTYKEY kPkeyFriendlyName = {
+        { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14
+    };
+    const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator *en = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                   __uuidof(IMMDeviceEnumerator), reinterpret_cast<void **>(&en))) && en) {
+        auto add_flow = [&](EDataFlow flow) {
+            IMMDeviceCollection *coll = nullptr;
+            if (FAILED(en->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &coll)) || !coll) return;
+            UINT cnt = 0u;
+            (void)coll->GetCount(&cnt);
+            for (UINT i = 0u; i < cnt && id < CHRONO_FABRIC_MAX_DEVS_PER_NODE; ++i) {
+                IMMDevice *dev = nullptr;
+                if (FAILED(coll->Item(i, &dev)) || !dev) continue;
+                std::string name;
+                IPropertyStore *ps = nullptr;
+                if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps) {
+                    PROPVARIANT pv{};
+                    PropVariantInit(&pv);
+                    if (SUCCEEDED(ps->GetValue(kPkeyFriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+                        const int need = WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, nullptr, 0, nullptr, nullptr);
+                        if (need > 1) {
+                            name.resize(static_cast<size_t>(need - 1));
+                            WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, name.data(), need, nullptr, nullptr);
+                        }
+                    }
+                    PropVariantClear(&pv);
+                    ps->Release();
+                }
+                uint16_t ch = 2u;
+                IAudioClient *ac = nullptr;
+                if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&ac))) && ac) {
+                    WAVEFORMATEX *wfx = nullptr;
+                    if (SUCCEEDED(ac->GetMixFormat(&wfx)) && wfx) {
+                        if (wfx->nChannels > 0u && wfx->nChannels <= 64u) ch = wfx->nChannels;
+                        CoTaskMemFree(wfx);
+                    }
+                    ac->Release();
+                }
+                dev->Release();
+                if (name.empty()) continue;
+
+                LocalDeviceDesc d{};
+                d.dev_id = id++;
+                d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalWasapi);
+                d.in_channels = (flow == eCapture) ? ch : 0u;
+                d.out_channels = (flow == eRender) ? ch : 0u;
+                d.is_virtual = false;
+                d.is_attached = true;
+                d.is_primary_out = (flow == eRender && i == 0u);
+                d.name = name;
+                d.backend = (flow == eCapture) ? "wasapi-in" : "wasapi-out";
+                out.push_back(std::move(d));
+            }
+            coll->Release();
+        };
+        add_flow(eRender);
+        add_flow(eCapture);
+        en->Release();
+    }
+    if (SUCCEEDED(hr_co)) CoUninitialize();
+
+    /* Add WASAPI Loopback capture endpoint */
+    if (id < CHRONO_FABRIC_MAX_DEVS_PER_NODE) {
+        out.push_back({ id++, static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalLoopback),
+                        2u, 0u, false, true, false, false, 0.0, -120.0f, "Windows System Loopback", "wasapi-loopback" });
+    }
+
+    /* Read-only HKLM\SOFTWARE\ASIO scan (lists hardware ASIO interfaces without acquiring exclusive lock) */
+    HKEY hAsio = nullptr;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO", 0, KEY_READ, &hAsio) == ERROR_SUCCESS && hAsio) {
+        char sub[128];
+        DWORD idx = 0u;
+        for (;;) {
+            if (id >= CHRONO_FABRIC_MAX_DEVS_PER_NODE) break;
+            DWORD sub_len = static_cast<DWORD>(sizeof(sub));
+            if (RegEnumKeyExA(hAsio, idx++, sub, &sub_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            std::string aname(sub, sub_len);
+            if (aname.find("CrossLink") != std::string::npos) continue;
+            LocalDeviceDesc d{};
+            d.dev_id = id++;
+            d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAsio);
+            d.in_channels = 16u;
+            d.out_channels = 16u;
+            d.is_virtual = false;
+            d.is_attached = true;
+            d.is_primary_out = false;
+            d.name = aname + " (ASIO)";
+            d.backend = "asio";
+            out.push_back(std::move(d));
+        }
+        RegCloseKey(hAsio);
+    }
+#else
+    const auto phys = AudioIo::list_devices();
     for (const auto &line : phys) {
         if (id >= CHRONO_FABRIC_MAX_DEVS_PER_NODE) break;
         LocalDeviceDesc d{};
         d.dev_id = id++;
         d.is_virtual = false;
-        d.is_attached = false;
+        d.is_attached = true;
         d.is_primary_out = (d.dev_id == 3u);
         d.name = line;
         d.in_channels = 2u;
         d.out_channels = 2u;
-#if defined(_WIN32)
-        if (line.find("ASIO") != std::string::npos || line.find("asio") != std::string::npos) {
-            d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAsio);
-            d.backend = "asio";
-            d.in_channels = 16u;
-            d.out_channels = 16u;
-        } else if (line.find("Loopback") != std::string::npos) {
-            d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalLoopback);
-            d.backend = "wasapi-loopback";
-            d.out_channels = 0u;
-        } else {
-            d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalWasapi);
-            d.backend = "wasapi-shared";
-        }
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
         d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalCoreAudio);
         d.backend = "coreaudio";
 #else
@@ -406,6 +499,7 @@ std::vector<LocalDeviceDesc> MultiDeviceRack::enumerate_audio_devices() {
 #endif
         out.push_back(std::move(d));
     }
+#endif
     return out;
 }
 
