@@ -121,6 +121,16 @@ public:
     bool save_fabric_scene(const std::string &name, std::string &err);
     bool load_fabric_scene(const std::string &name, std::string &err);
 
+    /* v1.4.0 LAN MIDI Matrix, CTRP1 Transport/Setlist & USB Ingest */
+    bool set_fabric_midi_route(const std::string &src_node, uint8_t src_port,
+                               const std::string &dst_node, uint8_t dst_port,
+                               uint8_t ch_filter, int32_t offset_samples,
+                               const std::string &label, bool remove_route, uint32_t route_id, std::string &err);
+    bool trigger_midi_panic(std::string &err);
+    bool set_multitrack_mode(const std::string &mode, std::string &err);
+    bool send_ctrp_cmd(const std::string &cmd, uint16_t marker_idx, uint32_t bpm_x100, uint64_t seek_sample, std::string &err);
+    bool trigger_usb_import(const std::string &source_dir, std::string &err);
+
     /* Direct Server Controls */
     bool poll_telemetry(std::string &err);
     bool set_on_air(bool lock, std::string &err);

@@ -741,6 +741,64 @@ bool ChronoServerController::load_fabric_scene(const std::string &name, std::str
     return true;
 }
 
+bool ChronoServerController::set_fabric_midi_route(const std::string &src_node, uint8_t src_port,
+                                                   const std::string &dst_node, uint8_t dst_port,
+                                                   uint8_t ch_filter, int32_t offset_samples,
+                                                   const std::string &label, bool remove_route, uint32_t route_id, std::string &err) {
+    std::string url, tok;
+    { std::lock_guard<std::mutex> lk(m_); url = st_.server_url; tok = st_.token; }
+    std::ostringstream b;
+    b << "{\"action\":\"" << (remove_route ? "remove" : "add")
+      << "\",\"route_id\":" << route_id
+      << ",\"src_node\":\"" << json_escape(src_node)
+      << "\",\"src_port_id\":" << static_cast<unsigned>(src_port)
+      << ",\"dst_node\":\"" << json_escape(dst_node)
+      << "\",\"dst_port_id\":" << static_cast<unsigned>(dst_port)
+      << ",\"ch_filter\":" << static_cast<unsigned>(ch_filter)
+      << ",\"offset_samples\":" << offset_samples
+      << ",\"label\":\"" << json_escape(label) << "\"}";
+    int sc = 0; std::string resp;
+    if (!http_request(url, "POST", "/api/v1/fabric/midi/route", b.str(), tok, sc, resp, err)) return false;
+    if (sc != 200) { err = "HTTP " + std::to_string(sc); return false; }
+    return true;
+}
+
+bool ChronoServerController::trigger_midi_panic(std::string &err) {
+    std::string url, tok;
+    { std::lock_guard<std::mutex> lk(m_); url = st_.server_url; tok = st_.token; }
+    int sc = 0; std::string resp;
+    if (!http_request(url, "POST", "/api/v1/fabric/midi/panic", "{}", tok, sc, resp, err)) return false;
+    return sc == 200;
+}
+
+bool ChronoServerController::set_multitrack_mode(const std::string &mode, std::string &err) {
+    std::string url, tok;
+    { std::lock_guard<std::mutex> lk(m_); url = st_.server_url; tok = st_.token; }
+    int sc = 0; std::string resp;
+    if (!http_request(url, "POST", "/api/v1/multitrack/mode", "{\"mode\":\"" + json_escape(mode) + "\"}", tok, sc, resp, err)) return false;
+    if (sc != 200) { err = "HTTP " + std::to_string(sc); return false; }
+    return true;
+}
+
+bool ChronoServerController::send_ctrp_cmd(const std::string &cmd, uint16_t marker_idx, uint32_t bpm_x100, uint64_t seek_sample, std::string &err) {
+    std::string url, tok;
+    { std::lock_guard<std::mutex> lk(m_); url = st_.server_url; tok = st_.token; }
+    std::ostringstream b;
+    b << "{\"cmd\":\"" << json_escape(cmd) << "\",\"marker_idx\":" << marker_idx
+      << ",\"bpm_x100\":" << bpm_x100 << ",\"seek_sample\":" << seek_sample << "}";
+    int sc = 0; std::string resp;
+    if (!http_request(url, "POST", "/api/v1/transport/ctrp", b.str(), tok, sc, resp, err)) return false;
+    return sc == 200;
+}
+
+bool ChronoServerController::trigger_usb_import(const std::string &source_dir, std::string &err) {
+    std::string url, tok;
+    { std::lock_guard<std::mutex> lk(m_); url = st_.server_url; tok = st_.token; }
+    int sc = 0; std::string resp;
+    if (!http_request(url, "POST", "/api/v1/system/usb-import", "{\"source_dir\":\"" + json_escape(source_dir) + "\"}", tok, sc, resp, err)) return false;
+    return sc == 200;
+}
+
 bool ChronoServerController::poll_telemetry(std::string &err) {
     std::string url, tok;
     {

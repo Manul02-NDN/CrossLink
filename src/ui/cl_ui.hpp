@@ -243,6 +243,10 @@ private:
     std::vector<FabricRouteView>    fabric_routes_;
     std::vector<PendingRoleRequest> pending_reqs_;
     uint32_t    ui_op_epoch_ = 0u;
+    bool        fabric_midi_layer_ = false;
+    bool        mt_backing_mode_ = false;
+    uint16_t    setlist_marker_idx_ = 0u;
+    uint8_t     midi_ch_filter_ = 0u;
     lanvid::updater::SuiteAutoUpdater suite_upd_{"CrossLinkStudio.exe", "3.8.1"};
 
     std::string toast_;

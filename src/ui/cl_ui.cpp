@@ -791,6 +791,49 @@ void StudioUi::build_tab_server() {
     add("srv.reboot", tr("Перезавантажити", "Safe Reboot"), Kind::Button, 2, { rx + 146.f, ry, 140.f, bh }, [this]() {
         std::string err; if (e_.server().can_manage_users()) (void)e_.server().request_server_power("reboot", err); ++ui_op_epoch_;
     });
+    ry += 38.f;
+    /* v1.7.0 Global LAN MIDI Matrix & Audio+MIDI Setlist Deck (CTRP1) */
+    add("fabric.layer.AUDIO", tr("Аудіо-матриця", "Audio Matrix"), Kind::Segment, 2, { rx, ry, 110.f, bh }, [this]() {
+        fabric_midi_layer_ = false; ++ui_op_epoch_; say(tr("Шар: Аудіо-матриця LAN", "Layer: LAN Audio Matrix"));
+    }, [this]() { return !fabric_midi_layer_; });
+    add("fabric.layer.MIDI", tr("MIDI-матриця", "MIDI Matrix"), Kind::Segment, 2, { rx + 114.f, ry, 110.f, bh }, [this]() {
+        fabric_midi_layer_ = true; ++ui_op_epoch_; say(tr("Шар: Глобальна LAN MIDI-матриця", "Layer: Global LAN MIDI Matrix"));
+    }, [this]() { return fabric_midi_layer_; });
+    add("fabric.midi.route", tr("Патч MIDI", "Patch MIDI"), Kind::Button, 2, { rx + 230.f, ry, 86.f, bh }, [this]() {
+        std::string err;
+        (void)e_.server().set_fabric_midi_route(host_name(), 0u, "chrono-xeon", 1u, midi_ch_filter_, 0, "PC->XeonSynth", false, 0u, err);
+        ++ui_op_epoch_;
+        say(tr("MIDI-маршрут прокладено", "LAN MIDI route patched"));
+    });
+    add("fabric.midi.ch", "Ch Omni", Kind::Button, 2, { rx + 320.f, ry, 62.f, bh }, [this]() {
+        midi_ch_filter_ = static_cast<uint8_t>((midi_ch_filter_ + 1u) % 17u);
+        ++ui_op_epoch_;
+        say("MIDI Ch: " + (midi_ch_filter_ == 0u ? std::string("Omni") : std::to_string(midi_ch_filter_)));
+    });
+    add("fabric.midi.panic", "PANIC", Kind::Button, 2, { rx + 386.f, ry, 68.f, bh }, [this]() {
+        std::string err; (void)e_.server().trigger_midi_panic(err); ++ui_op_epoch_;
+        say(tr("MIDI PANIC (All Notes Off)", "Global LAN MIDI PANIC sent"));
+    });
+    ry += 38.f;
+    add("srv.setlist.prev", tr("< Маркер", "< Marker"), Kind::Button, 2, { rx, ry, 88.f, bh }, [this]() {
+        if (setlist_marker_idx_ > 0u) --setlist_marker_idx_;
+        std::string err; (void)e_.server().send_ctrp_cmd("jump_marker", setlist_marker_idx_, 12000u, 0u, err);
+        ++ui_op_epoch_; say("CTRP1 Marker #" + std::to_string(setlist_marker_idx_ + 1u));
+    });
+    add("srv.setlist.next", tr("Маркер >", "Marker >"), Kind::Button, 2, { rx + 92.f, ry, 88.f, bh }, [this]() {
+        ++setlist_marker_idx_;
+        std::string err; (void)e_.server().send_ctrp_cmd("jump_marker", setlist_marker_idx_, 12000u, 0u, err);
+        ++ui_op_epoch_; say("CTRP1 Marker #" + std::to_string(setlist_marker_idx_ + 1u));
+    });
+    add("srv.mt.mode", tr("Плейбек сцени", "Backing Mode"), Kind::Toggle, 2, { rx + 186.f, ry, 134.f, bh }, [this]() {
+        mt_backing_mode_ = !mt_backing_mode_;
+        std::string err; (void)e_.server().set_multitrack_mode(mt_backing_mode_ ? "STAGE_BACKING_PLAYBACK" : "VIRTUAL_SOUNDCHECK", err);
+        ++ui_op_epoch_; say(mt_backing_mode_ ? "Stage Backing Playback" : "Virtual Soundcheck");
+    }, [this]() { return mt_backing_mode_; });
+    add("srv.usb_import", tr("USB Сетліст", "USB Setlist"), Kind::Button, 2, { rx + 324.f, ry, 130.f, bh }, [this]() {
+        std::string err; (void)e_.server().trigger_usb_import("/mnt/usb/ChronoImport", err);
+        ++ui_op_epoch_; say(tr("Імпорт сетліста з USB", "USB Setlist import triggered"));
+    });
 }
 
 /* ============================ TAB 4: TRANSPORT & METERS ============================ */
