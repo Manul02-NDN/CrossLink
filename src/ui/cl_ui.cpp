@@ -61,19 +61,6 @@ std::vector<std::string> list_presets() {
     return v;
 }
 
-Color state_color(EngineState s, const ThemePalette &p) {
-    switch (s) {
-    case EngineState::LiveL0BitExact:
-    case EngineState::Live:       return p.green;
-    case EngineState::FecHealing:
-    case EngineState::Concealing: return p.amber;
-    case EngineState::Calibrating:return p.accent_blue;
-    case EngineState::LinkGap:
-    case EngineState::Error:      return p.red;
-    default:                      return p.text_muted;
-    }
-}
-
 Color meter_color(int16_t db10, const ThemePalette &p) {
     if (db10 >= -10) return p.red;
     if (db10 >= -120) return p.amber;

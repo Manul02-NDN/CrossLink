@@ -238,8 +238,6 @@ private:
     std::string label_edit_text_;
     std::string hover_id_;
     std::string pressed_id_;
-    uint8_t sel_src_dev_ = kDevIdLanTrunk;
-    uint8_t sel_dst_dev_ = 3u;
 
     /* Text fields */
     std::string focus_;
