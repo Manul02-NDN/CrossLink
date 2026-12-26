@@ -86,6 +86,7 @@ private:
     std::unique_ptr<Impl> impl_;
     AudioIoConfig cfg_;
     LocalRing in_, out_;
+    std::atomic<uint16_t> actual_in_ch_{0u};
     std::atomic<bool> playback_armed_{false};
     char desc_cache_[96]{ "closed" };
     bool open_ = false;

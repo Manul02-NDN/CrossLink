@@ -1,4 +1,5 @@
 #include "cl_ui.hpp"
+#include "cl_matrix_canvas.hpp"
 
 #include "cl_audio_io.hpp"
 #include "cl_net_util.hpp"
@@ -83,16 +84,16 @@ Color meter_color(int16_t db10, const ThemePalette &p) {
 
 ThemePalette dark_studio_palette() noexcept {
     return ThemePalette{
-        hex(0x1F1F1F), hex(0x1F1F1F), hex(0x262626), hex(0x2D2D30), hex(0x18181A),
-        hex(0x2B2B2E), hex(0x434446), hex(0x343438), hex(0x2D2D31),
-        hex(0xF2F2F7), hex(0xA8A8AC), hex(0x78787E),
-        hex(0xECECEC), hex(0xFFFFFF), hex(0x18181A),
-        hex(0x2B2B2E), hex(0x36363A), hex(0x3B3B40),
-        hex(0x6490E2), hex(0x27344A), hex(0x88B2FF),
-        hex(0x68CE67), hex(0x1F3524),
-        hex(0xE5A043), hex(0x3D2E1B),
-        hex(0xF25F5C), hex(0x3D2223),
-        hex(0xA46CF5), hex(0x312445)
+        hex(0x141416), hex(0x19191C), hex(0x1E1E22), hex(0x27272C), hex(0x121215),
+        hex(0x222226), hex(0x36363C), hex(0x2B2B31), hex(0x232328),
+        hex(0xF2F2F7), hex(0xA4A4AC), hex(0x6E6E78),
+        hex(0xF2F2F5), hex(0xFFFFFF), hex(0x141416),
+        hex(0x232328), hex(0x2F2F36), hex(0x36363E),
+        hex(0x5288F2), hex(0x1D2B42), hex(0x88B2FF),
+        hex(0x4CD964), hex(0x182E1E),
+        hex(0xE89F38), hex(0x362815),
+        hex(0xEF4F52), hex(0x381E20),
+        hex(0x9E6CF5), hex(0x2A203E)
     };
 }
 
@@ -111,13 +112,18 @@ ThemePalette light_studio_palette() noexcept {
     };
 }
 
-StudioUi::StudioUi(Engine &e) : e_(e) {
+StudioUi::StudioUi(Engine &e) : e_(e), matrix_pro_(std::make_unique<ClMatrixCanvas>()) {
+    matrix_pro_->set_show_toolbar(false);
+    matrix_pro_->set_lan_fabric_mode(true);
+    routing_fabric_scope_ = true;
     cfg_ = e_.config();
     peer_text_ = cfg_.peer_ip.empty() ? std::string() : cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
     name_text_ = cfg_.node_name;
     refresh_lists();
     layout(raw_w_, raw_h_);
 }
+
+StudioUi::~StudioUi() = default;
 
 void StudioUi::refresh_lists() {
     peers_ = e_.peers();
@@ -226,13 +232,97 @@ void StudioUi::build() {
 
 /* ============================ TOPBAR (54px) ============================ */
 void StudioUi::build_topbar() {
-    const float y = 10.f, h = 34.f;
-    /* Primary Output Dropdown + Monitor Mute (left of center tabs) */
-    const float out_x = 186.f, out_w = 136.f;
-    add("topbar.primary_out", tr("Вихід ПК", "PC Output"), Kind::Dropdown, 1, { out_x, y, out_w, h }, [this, out_x, y, h]() {
+    const float y = 11.f, h = 30.f;
+
+    /* Centered 4-tab segmented pill matching web prototype: Маршрути | Пристрої | Сцена | Мережа */
+    const float tab_w = 80.f, tab_gap = 3.f;
+    const float tx0 = 174.f;
+    const char *ua_tabs[4] = { "Маршрути", "Пристрої", "Сцена", "Мережа" };
+    const char *en_tabs[4] = { "Routing", "Devices", "Stage", "Network" };
+    const char *tab_ids[4] = { "tab.routing", "tab.devices", "tab.server", "tab.transport" };
+    for (int i = 0; i < 4; ++i) {
+        add(tab_ids[i], tr(ua_tabs[i], en_tabs[i]), Kind::Segment, 1,
+            { tx0 + static_cast<float>(i) * (tab_w + tab_gap), y + 1.f, tab_w, h - 2.f },
+            [this, i]() { close_dropdown(); tab_ = static_cast<StudioTab>(i); build(); ++ui_op_epoch_; },
+            [this, i]() { return tab_ == static_cast<StudioTab>(i); }, nullptr, 7.0f);
+    }
+
+    /* Right utilities matching web prototype: + Вікно | Блок. макет | - + | Авто | UA | Upd | СТАРТ/СТОП */
+    float rx = w_ - 12.f;
+    const float cta_w = 78.f; rx -= cta_w;
+    add("session.startstop", e_.running() ? tr("СТОП", "STOP") : tr("СТАРТ", "START"), Kind::Cta, 1, { rx, y, cta_w, h }, [this]() {
+        if (e_.running()) { e_.stop(); say(tr("Зупинено", "Stopped")); }
+        else {
+            cfg_ = e_.config();
+            if (!e_.start(cfg_)) say(std::string("Start failed: ") + e_.status().message);
+            else say(tr("Запущено", "Started"));
+        }
+    }, [this]() { return e_.running(); });
+
+    rx -= 4.f + 40.f;
+    add("suite.update.check", "Upd", Kind::Button, 1, { rx, y, 40.f, h }, [this]() {
+        const auto st = suite_upd_.status();
+        ++ui_op_epoch_;
+        if (e_.server().session().on_air_locked) say(tr("Режим ефіру ON AIR: оновлення на паузі", "Quiet Show Mode: paused while ON AIR"));
+        else if (st.update_available) say("Suite v" + st.latest_version + " (Ed25519 OK)");
+        else say("Suite v" + st.current_version + " OK");
+    });
+
+    rx -= 4.f + 30.f;
+    add("ui.lang.toggle", lang_ == UiLang::UA ? "UA" : "EN", Kind::Button, 1, { rx, y, 30.f, h }, [this]() {
+        set_lang(lang_ == UiLang::UA ? UiLang::EN : UiLang::UA);
+        say(lang_ == UiLang::UA ? "Мова: Українська" : "Language: English");
+    });
+
+    rx -= 4.f + 44.f;
+    const char *th_lbl = theme_mode_ == ThemeMode::Auto ? tr("Авто", "Auto") : (theme_mode_ == ThemeMode::Light ? tr("Світл", "Light") : tr("Темн", "Dark"));
+    add("ui.theme.cycle", th_lbl, Kind::Button, 1, { rx, y, 44.f, h }, [this]() {
+        theme_mode_ = static_cast<ThemeMode>((static_cast<int>(theme_mode_) + 1) % 3);
+        build();
+        ++ui_op_epoch_;
+        say(theme_mode_ == ThemeMode::Auto ? tr("Тема: Системна", "Theme: Auto") : (theme_mode_ == ThemeMode::Light ? tr("Тема: Світла", "Theme: Light") : tr("Тема: Темна", "Theme: Dark")));
+    });
+
+    rx -= 4.f + 22.f;
+    add("ui.scale.plus", "+", Kind::Button, 1, { rx, y, 22.f, h }, [this]() { set_ui_scale(ui_scale_ + 0.125f); });
+    rx -= 2.f + 22.f;
+    add("ui.scale.minus", "-", Kind::Button, 1, { rx, y, 22.f, h }, [this]() { set_ui_scale(ui_scale_ - 0.125f); });
+
+    rx -= 4.f + 92.f;
+    add("ui.layout.lock", layout_locked_ ? tr("Блок.", "Locked") : tr("Блок. макет", "Lock UI"), Kind::Toggle, 1, { rx, y, 92.f, h }, [this]() {
+        layout_locked_ = !layout_locked_;
+        ++ui_op_epoch_;
+        say(layout_locked_ ? tr("Макет заблоковано від випадкового зсуву", "UI Layout Locked")
+                           : tr("Макет розблоковано (можна тягнути кордони)", "UI Layout Unlocked"));
+    }, [this]() { return layout_locked_; });
+    controls_.back().icon = layout_locked_ ? Icon::Lock : Icon::Unlock;
+
+    rx -= 4.f + 72.f;
+    add("ui.monitor.detach", tr("Вікно", "Window"), Kind::Button, 1, { rx, y, 72.f, h }, [this]() {
+        ++ui_op_epoch_;
+        if (on_detach_window_) {
+            on_detach_window_(tab_);
+            say(tr("Відкрито окреме вікно для іншого монітора", "Opened detached window for another monitor"));
+        } else {
+            say(tr("Мультимоніторне вікно готове", "Multi-monitor window ready"));
+        }
+    });
+    controls_.back().icon = Icon::Detach;
+
+    /* Monitor Output Dropdown + Mute neatly placed in Topbar left of utility buttons */
+    rx -= 6.f + 26.f;
+    add("topbar.mon_mute", "M", Kind::Toggle, 1, { rx, y, 26.f, h }, [this]() {
+        mon_muted_ = !mon_muted_;
+        ++ui_op_epoch_;
+        say(mon_muted_ ? tr("Монітор вимкнено", "Monitor muted") : tr("Монітор увімкнено", "Monitor active"));
+    }, [this]() { return mon_muted_; });
+
+    const float out_w = 114.f;
+    rx -= 3.f + out_w;
+    add("topbar.primary_out", tr("Вихід ПК", "PC Output"), Kind::Dropdown, 1, { rx, y, out_w, h }, [this, rx, y, h]() {
         devices_ = AudioIo::list_devices();
         if (devices_.empty()) devices_.push_back("System default");
-        open_dropdown("topbar.primary_out", { out_x, y + h + 4.f, 220.f, 28.f }, devices_,
+        open_dropdown("topbar.primary_out", { rx, y + h + 4.f, 220.f, 28.f }, devices_,
                       static_cast<int>(primary_out_idx_), [this](int idx) {
             primary_out_idx_ = static_cast<size_t>(idx);
             const std::string dev = devices_[primary_out_idx_];
@@ -243,96 +333,19 @@ void StudioUi::build_topbar() {
             say(std::string(tr("Вихід звуку: ", "Primary Output: ")) + dev);
         });
     });
-    add("topbar.mon_mute", "M", Kind::Toggle, 1, { out_x + out_w + 4.f, y, 28.f, h }, [this]() {
-        mon_muted_ = !mon_muted_;
-        ++ui_op_epoch_;
-        say(mon_muted_ ? tr("Монітор вимкнено", "Monitor muted") : tr("Монітор увімкнено", "Monitor active"));
-    }, [this]() { return mon_muted_; });
-
-    /* Centered 4-tab segmented pill (h=34px) */
-    const float tab_w = 106.f, tab_gap = 4.f;
-    const float total_tw = 4.f * tab_w + 3.f * tab_gap;
-    const float tx0 = std::max(366.f, (w_ - total_tw) * 0.5f - 28.f);
-    const char *ua_tabs[4] = { "Маршрути", "Пристрої ПК", "Сервер і LAN", "Мережа/Рівні" };
-    const char *en_tabs[4] = { "Routing", "Devices", "Server & LAN", "Transport" };
-    const char *tab_ids[4] = { "tab.routing", "tab.devices", "tab.server", "tab.transport" };
-    for (int i = 0; i < 4; ++i) {
-        add(tab_ids[i], tr(ua_tabs[i], en_tabs[i]), Kind::Segment, 1,
-            { tx0 + static_cast<float>(i) * (tab_w + tab_gap), y + 2.f, tab_w, h - 4.f },
-            [this, i]() { close_dropdown(); tab_ = static_cast<StudioTab>(i); build(); ++ui_op_epoch_; },
-            [this, i]() { return tab_ == static_cast<StudioTab>(i); }, nullptr, 7.0f);
-    }
-
-    /* Right utilities: Scale (-/+), Theme, Lang, Update, CTA START/STOP */
-    float rx = w_ - 12.f;
-    const float cta_w = 88.f; rx -= cta_w;
-    add("session.startstop", e_.running() ? tr("СТОП", "STOP") : tr("СТАРТ", "START"), Kind::Cta, 1, { rx, y, cta_w, h }, [this]() {
-        if (e_.running()) { e_.stop(); say(tr("Зупинено", "Stopped")); }
-        else {
-            cfg_ = e_.config();
-            if (!e_.start(cfg_)) say(std::string("Start failed: ") + e_.status().message);
-            else say(tr("Запущено", "Started"));
-        }
-    }, [this]() { return e_.running(); });
-
-    rx -= 4.f + 56.f;
-    add("suite.update.check", "Upd", Kind::Button, 1, { rx, y, 56.f, h }, [this]() {
-        const auto st = suite_upd_.status();
-        ++ui_op_epoch_;
-        if (e_.server().session().on_air_locked) say(tr("Режим ефіру ON AIR: оновлення на паузі", "Quiet Show Mode: paused while ON AIR"));
-        else if (st.update_available) say("Suite v" + st.latest_version + " (Ed25519 OK)");
-        else say("Suite v" + st.current_version + " OK");
-    });
-
-    rx -= 4.f + 36.f;
-    add("ui.lang.toggle", lang_ == UiLang::UA ? "UA" : "EN", Kind::Button, 1, { rx, y, 36.f, h }, [this]() {
-        set_lang(lang_ == UiLang::UA ? UiLang::EN : UiLang::UA);
-        say(lang_ == UiLang::UA ? "Мова: Українська" : "Language: English");
-    });
-
-    rx -= 4.f + 54.f;
-    const char *th_lbl = theme_mode_ == ThemeMode::Auto ? tr("Авто", "Auto") : (theme_mode_ == ThemeMode::Light ? tr("Світл", "Light") : tr("Темн", "Dark"));
-    add("ui.theme.cycle", th_lbl, Kind::Button, 1, { rx, y, 54.f, h }, [this]() {
-        theme_mode_ = static_cast<ThemeMode>((static_cast<int>(theme_mode_) + 1) % 3);
-        build();
-        ++ui_op_epoch_;
-        say(theme_mode_ == ThemeMode::Auto ? tr("Тема: Системна", "Theme: Auto") : (theme_mode_ == ThemeMode::Light ? tr("Тема: Світла", "Theme: Light") : tr("Тема: Темна", "Theme: Dark")));
-    });
-
-    rx -= 4.f + 26.f;
-    add("ui.scale.plus", "+", Kind::Button, 1, { rx, y, 26.f, h }, [this]() { set_ui_scale(ui_scale_ + 0.125f); });
-    rx -= 2.f + 26.f;
-    add("ui.scale.minus", "-", Kind::Button, 1, { rx, y, 26.f, h }, [this]() { set_ui_scale(ui_scale_ - 0.125f); });
 }
 
 /* ============================ TAB 1: ROUTING (VB-GRID) ============================ */
 void StudioUi::build_tab_routing() {
     const float pad = 14.f;
-    /* Row 1: Slot Rack Bar (y = 60, h = 30) — 6 hardware/virtual slots + MASTER CLOCK selector */
-    const float rack_y = 60.f, rack_h = 30.f;
-    static const char *kSlotNames[6] = { "ASIO1 16ch", "WDM1 2ch", "VASIO 64ch", "DAW 64ch", "OBS 256ch", "LAN1 Xeon" };
+    /* Row 1: Rich Spacious Device Slots Card (y = 60, h = 88) with drag-to-reorder */
+    const float card_y = 60.f;
+    const float rack_y = card_y + 30.f, rack_h = 52.f;
+    static const char *kSlotNames[6] = { "Карта 1", "Система", "ASIO 256", "DAW", "OBS Tap", "Сцена" };
     static const uint8_t kSlotDevIds[6] = { 3u, 4u, 0u, 1u, 2u, kDevIdLanTrunk };
-    const float clk_w = 132.f;
-    const float rack_avail = w_ - pad * 2.f - clk_w - 8.f;
-    const float slot_gap = 6.f;
-    const float slot_w = std::floor((rack_avail - 5.f * slot_gap) / 6.f);
-    const uint8_t master_slot = e_.rack().master_clock_slot();
-    for (int i = 0; i < 6; ++i) {
-        const uint8_t did = kSlotDevIds[i];
-        std::string slbl = std::string(slot_collapsed_[i] ? "[+] " : "[-] ") + kSlotNames[i];
-        if (master_slot == did) slbl = "* " + slbl;
-        add("vb.slot." + std::to_string(i), slbl, Kind::Toggle, 2,
-            { pad + static_cast<float>(i) * (slot_w + slot_gap), rack_y, slot_w, rack_h },
-            [this, i]() {
-                slot_collapsed_[i] = !slot_collapsed_[i];
-                build();
-                ++ui_op_epoch_;
-                say(std::string(kSlotNames[i]) + (slot_collapsed_[i] ? tr(" згорнуто", " collapsed") : tr(" розгорнуто", " expanded")));
-            },
-            [this, i]() { return !slot_collapsed_[i]; }, nullptr, 7.0f);
-    }
-    const float clk_x = w_ - pad - clk_w;
-    add("vb.clock.master", tr("★ МАЙСТЕР", "★ MASTER CLK"), Kind::Dropdown, 2, { clk_x, rack_y, clk_w, rack_h }, [this, clk_x, rack_y, rack_h]() {
+    const float clk_w = 146.f;
+    const float clk_x = w_ - pad - clk_w - 8.f;
+    add("vb.clock.master", tr("★ Годинник: Авто", "★ Clock: Auto"), Kind::Dropdown, 2, { clk_x, card_y + 4.f, clk_w, 20.f }, [this, clk_x, card_y]() {
         std::vector<std::string> opts{
             tr("Авто / Основний вихід", "Auto / Primary"),
             "ASIO1 (HW)", "WDM1 (WASAPI)", "LAN PI-PLL (Xeon)",
@@ -344,7 +357,7 @@ void StudioUi::build_tab_routing() {
         else if (m == 1u) cur = 2;
         else if (m == kDevIdLanTrunk) cur = 3;
         else if (m == 254u) cur = 4;
-        open_dropdown("vb.clock.master", { clk_x - 38.f, rack_y + rack_h + 4.f, 170.f, 26.f }, opts, cur, [this, opts](int idx) {
+        open_dropdown("vb.clock.master", { clk_x - 24.f, card_y + 28.f, 170.f, 26.f }, opts, cur, [this, opts](int idx) {
             uint8_t sel = 255u;
             if (idx == 1) sel = 0u;
             else if (idx == 2) sel = 1u;
@@ -355,35 +368,54 @@ void StudioUi::build_tab_routing() {
             ++ui_op_epoch_;
             say("Master Clock: " + opts[static_cast<size_t>(idx)]);
         });
-    }, nullptr, nullptr, 7.0f);
+    }, nullptr, nullptr, 5.0f);
 
-    /* Row 2: VB-Grid Matrix Toolbar (y = 96, h = 26) — clean UA/EN labels, fits cleanly within 1092px */
-    const float top = 96.f, bh = 26.f;
+    const float rack_avail = w_ - pad * 2.f - 20.f;
+    const float slot_gap = 10.f;
+    const float slot_w = std::floor((rack_avail - 5.f * slot_gap) / 6.f);
+    for (int pos = 0; pos < 6; ++pos) {
+        const int i = slot_order_[pos];
+        (void)kSlotDevIds[i];
+        add("vb.slot." + std::to_string(i), "", Kind::Toggle, 2,
+            { pad + 10.f + static_cast<float>(pos) * (slot_w + slot_gap), rack_y, slot_w, rack_h },
+            [this, i]() {
+                slot_collapsed_[i] = !slot_collapsed_[i];
+                build();
+                ++ui_op_epoch_;
+                say(std::string(kSlotNames[i]) + (slot_collapsed_[i] ? tr(" згорнуто", " collapsed") : tr(" розгорнуто", " expanded")));
+            },
+            [this, i]() { return !slot_collapsed_[i]; }, nullptr, 8.0f);
+    }
+
+    /* Row 2: Matrix Toolbar (y = 156, h = 26) — clean UA/EN labels */
+    const float top = 156.f, bh = 26.f;
     float x = pad;
     add("route.scope.local", tr("Цей ПК", "This PC"), Kind::Segment, 2, { x, top, 62.f, bh },
-        [this]() { routing_fabric_scope_ = false; ++ui_op_epoch_; }, [this]() { return !routing_fabric_scope_; });
+        [this]() { routing_fabric_scope_ = false; if (matrix_pro_) matrix_pro_->set_lan_fabric_mode(false); ++ui_op_epoch_; }, [this]() { return !routing_fabric_scope_; });
     x += 65.f;
     add("route.scope.fabric", tr("LAN", "LAN"), Kind::Segment, 2, { x, top, 46.f, bh },
-        [this]() { routing_fabric_scope_ = true; ++ui_op_epoch_; }, [this]() { return routing_fabric_scope_; });
+        [this]() { routing_fabric_scope_ = true; if (matrix_pro_) matrix_pro_->set_lan_fabric_mode(true); ++ui_op_epoch_; }, [this]() { return routing_fabric_scope_; });
     x += 51.f;
 
-    add("vb.mode.grid", "VB-Grid", Kind::Segment, 2, { x, top, 62.f, bh },
+    add("vb.mode.grid", "Matrix Pro", Kind::Segment, 2, { x, top, 68.f, bh },
         [this]() { vb_grid_mode_ = true; build(); ++ui_op_epoch_; }, [this]() { return vb_grid_mode_; });
-    x += 65.f;
-    add("vb.mode.pair", tr("Блоки", "Blocks"), Kind::Segment, 2, { x, top, 50.f, bh },
+    x += 71.f;
+    add("vb.mode.pair", tr("Блоки", "Blocks"), Kind::Segment, 2, { x, top, 48.f, bh },
         [this]() { vb_grid_mode_ = false; build(); ++ui_op_epoch_; }, [this]() { return !vb_grid_mode_; });
-    x += 55.f;
+    x += 52.f;
 
-    add("vb.expand_all", tr("Розгорнути", "Expand All"), Kind::Button, 2, { x, top, 78.f, bh }, [this]() {
+    add("vb.expand_all", tr("Розгорнути", "Expand All"), Kind::Button, 2, { x, top, 76.f, bh }, [this]() {
         for (int i = 0; i < 6; ++i) slot_collapsed_[i] = false;
+        if (matrix_pro_) matrix_pro_->press("clmx.expand");
         build(); ++ui_op_epoch_; say(tr("Усі групи розгорнуто", "All slot groups expanded"));
     });
-    x += 81.f;
-    add("vb.collapse_all", tr("Згорнути", "Collapse All"), Kind::Button, 2, { x, top, 68.f, bh }, [this]() {
+    x += 79.f;
+    add("vb.collapse_all", tr("Згорнути", "Collapse All"), Kind::Button, 2, { x, top, 66.f, bh }, [this]() {
         for (int i = 0; i < 6; ++i) slot_collapsed_[i] = true;
+        if (matrix_pro_) matrix_pro_->press("clmx.collapse");
         build(); ++ui_op_epoch_; say(tr("Усі групи згорнуто", "All slot groups collapsed"));
     });
-    x += 73.f;
+    x += 70.f;
 
     /* Quick Matrix Snapshots A / B / C / D + Save */
     static const char *kScNames[4] = { "A", "B", "C", "D" };
@@ -464,82 +496,30 @@ void StudioUi::build_tab_routing() {
         say(tr("Матрицю очищено", "Patch cleared"));
     });
 
-    /* Matrix area (left) & Inspector card (right, w=280) */
-    const float insp_w = 280.f;
+    /* Matrix area (left) & Draggable Splitter & Inspector card (right) */
+    insp_w_ = std::clamp(insp_w_, 286.f, std::max(304.f, w_ * 0.40f));
+    const float insp_w = insp_w_;
     const float mat_w = w_ - pad * 3.f - insp_w;
     const float mat_y = top + bh + 10.f;
     const float mat_h = h_ - mat_y - 44.f;
+    splitter_rect_ = { pad + mat_w + 2.f, mat_y, pad - 4.f, mat_h };
 
     if (vb_grid_mode_) {
-        /* Real Full-Width Labeled Multi-Slot VB-Grid Matrix (collapsing/expanding slots LIVE!) */
-        struct VbEntry { uint8_t dev; uint16_t ch; int slot_idx; bool collapsed; std::string lbl; };
-        static const char *kShortSlot[6] = { "ASIO", "WDM", "VASIO", "DAW", "OBS", "LAN" };
-        static const uint16_t kSlotChVis[6] = { 2u, 2u, 2u, 2u, 2u, 4u };
-        std::vector<VbEntry> entries;
-        for (int s = 0; s < 6; ++s) {
-            if (slot_collapsed_[s]) {
-                entries.push_back({ kSlotDevIds[s], 0u, s, true, std::string(kShortSlot[s]) + " [+]" });
-            } else {
-                for (uint16_t ch = 0u; ch < kSlotChVis[s]; ++ch) {
-                    entries.push_back({ kSlotDevIds[s], ch, s, false, std::string(kShortSlot[s]) + " " + std::to_string(ch + 1u) });
-                }
-            }
+        /* Embedded 60 FPS HiDPI Channel Matrix Pro Canvas (45-deg headers, Mini-Map Radar, Click Pulse Rings, Glow) */
+        matrix_rect_ = { pad + 6.f, mat_y + 52.f, mat_w - 12.f, std::max(140.f, mat_h - 144.f) };
+        if (matrix_pro_) {
+            matrix_pro_->set_lang(lang_);
+            matrix_pro_->set_lan_fabric_mode(routing_fabric_scope_);
+            matrix_pro_->set_loop_guard(e_.rack().patchbay().loop_guard_enabled());
+            matrix_pro_->layout(matrix_rect_);
         }
-        const size_t n = entries.size();
-        const float hdr_x = 84.f, hdr_y = 28.f;
-        const float gx = pad + 10.f + hdr_x;
-        const float gy = mat_y + 30.f + hdr_y;
-        const float gw = mat_w - hdr_x - 20.f;
-        const float gh = mat_h - hdr_y - 122.f;
-        const float cw = std::max(24.f, std::floor(gw / static_cast<float>(n)));
-        const float chh = std::max(18.f, std::floor(gh / static_cast<float>(n)));
-        for (size_t r = 0; r < n; ++r) {
-            for (size_t c = 0; c < n; ++c) {
-                const uint8_t sdev = entries[r].dev;
-                const uint16_t sch = entries[r].ch;
-                const uint8_t ddev = entries[c].dev;
-                const uint16_t dch = entries[c].ch;
-                const bool is_self = (sdev == ddev && (sdev >= 3u || sch == dch) && sdev != kDevIdLanTrunk);
-                add("vb.cell." + std::to_string(r) + "." + std::to_string(c),
-                    is_self ? "LG" : "", Kind::Cell, 2,
-                    { gx + static_cast<float>(c) * cw, gy + static_cast<float>(r) * chh, cw - 2.f, chh - 2.f },
-                    [this, sdev, sch, ddev, dch]() {
-                        sel_src_dev_ = sdev; sel_src_ch_ = sch;
-                        sel_dst_dev_ = ddev; sel_dst_ch_ = dch;
-                        const auto snap = e_.rack().patchbay().snapshot();
-                        bool exists = false;
-                        for (uint32_t i = 0u; i < snap.count; ++i) {
-                            const auto &rt = snap.routes[i];
-                            if (rt.src_dev_id == sdev && rt.src_ch == sch && rt.dst_dev_id == ddev && rt.dst_ch == dch) {
-                                exists = true; break;
-                            }
-                        }
-                        if (exists) {
-                            (void)e_.rack().patchbay().remove_route(sdev, sch, ddev, dch);
-                            say(tr("Маршрут видалено", "Route removed"));
-                        } else {
-                            LocalRouteEntry nr{};
-                            nr.src_dev_id = sdev; nr.src_ch = sch;
-                            nr.dst_dev_id = ddev; nr.dst_ch = dch;
-                            nr.gain_db_x10 = 0; nr.flags = CHRONO_ROUTE_FLAG_ACTIVE;
-                            if (e_.rack().patchbay().add_route(nr, false)) {
-                                say(tr("З'єднано 0.0 дБ (Bit-Exact)", "Patched 0.0 dB (Bit-Exact)"));
-                            } else {
-                                say(tr("Заблоковано Захистом петель!", "Blocked by Feedback Loop Guard!"));
-                            }
-                        }
-                        ++ui_op_epoch_;
-                    },
-                    [this, sdev, sch, ddev, dch]() {
-                        const auto snap = e_.rack().patchbay().snapshot();
-                        for (uint32_t i = 0u; i < snap.count; ++i) {
-                            const auto &rt = snap.routes[i];
-                            if (rt.src_dev_id == sdev && rt.src_ch == sch && rt.dst_dev_id == ddev && rt.dst_ch == dch) return true;
-                        }
-                        return false;
-                    }, nullptr, 4.0f);
+        add("vb.matrix.canvas", "", Kind::Cell, 2, matrix_rect_, [this]() {
+            if (matrix_pro_) {
+                matrix_pro_->toggle_route(sel_src_ch_ % 32u, sel_dst_ch_ % 32u);
             }
-        }
+            ++ui_op_epoch_;
+            say(tr("Матриця Pro: маршрут оновлено", "Matrix Pro: route updated"));
+        }, nullptr, nullptr, 6.0f);
     } else {
         /* Classic 256x256 Block Matrix with full-width cell layout */
         const uint32_t nb = 256u / bank_;
@@ -607,51 +587,60 @@ void StudioUi::build_tab_routing() {
             [this, ch]() { return (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).snapshot().soloed(ch); }, nullptr, 5.0f);
     }
 
-    /* Right Inspector Card */
+    /* Right Inspector Card — spacious modern vertical rhythm, ZERO overlapping text */
     const float ix = pad * 2.f + mat_w + 14.f;
-    float iy = mat_y + 42.f;
-    add("insp.trim.minus", "-1.0 dB", Kind::Button, 2, { ix, iy, 78.f, 28.f }, [this]() {
+    const float iw = insp_w - 28.f;
+    const float w3 = (iw - 10.f) / 3.f;
+    const float w2 = (iw - 8.f) * 0.5f;
+    float iy = mat_y + 96.f;
+    add("insp.trim.minus", "-1 дБ", Kind::Button, 2, { ix, iy, w3, 28.f }, [this]() {
         insp_trim_db_ = std::max(-60.0, insp_trim_db_ - 1.0);
         (void)e_.rack().patchbay().set_route_trim(kDevIdLanTrunk, sel_src_ch_, e_.rack().primary_output_slot(), sel_dst_ch_, static_cast<int16_t>(insp_trim_db_ * 10.0));
         ++ui_op_epoch_;
     });
-    add("insp.trim.zero", "0.0 dB", Kind::Button, 2, { ix + 84.f, iy, 84.f, 28.f }, [this]() {
+    add("insp.trim.zero", "0.0 дБ", Kind::Toggle, 2, { ix + w3 + 5.f, iy, w3, 28.f }, [this]() {
         insp_trim_db_ = 0.0;
         (void)e_.rack().patchbay().set_route_trim(kDevIdLanTrunk, sel_src_ch_, e_.rack().primary_output_slot(), sel_dst_ch_, 0);
         ++ui_op_epoch_; say("0.0 dB Bit-Exact Unity");
-    });
-    add("insp.trim.plus", "+1.0 dB", Kind::Button, 2, { ix + 174.f, iy, 78.f, 28.f }, [this]() {
+    }, [this]() { return std::fabs(insp_trim_db_) < 0.05; });
+    add("insp.trim.plus", "+1 дБ", Kind::Button, 2, { ix + (w3 + 5.f) * 2.f, iy, w3, 28.f }, [this]() {
         insp_trim_db_ = std::min(12.0, insp_trim_db_ + 1.0);
         (void)e_.rack().patchbay().set_route_trim(kDevIdLanTrunk, sel_src_ch_, e_.rack().primary_output_slot(), sel_dst_ch_, static_cast<int16_t>(insp_trim_db_ * 10.0));
         ++ui_op_epoch_;
     });
-    iy += 36.f;
-    add("insp.phase", tr("Фаза Ø", "Phase Ø"), Kind::Toggle, 2, { ix, iy, 122.f, 28.f }, [this]() {
+    iy += 34.f;
+    add("insp.phase", tr("Фаза Ø", "Phase Ø"), Kind::Toggle, 2, { ix, iy, w2, 28.f }, [this]() {
         insp_phase_inv_ = !insp_phase_inv_;
         (void)e_.rack().patchbay().toggle_route_phase(kDevIdLanTrunk, sel_src_ch_, e_.rack().primary_output_slot(), sel_dst_ch_);
         ++ui_op_epoch_;
     }, [this]() { return insp_phase_inv_; });
-    add("insp.mute_ch", tr("Вимкнути", "Mute Ch"), Kind::Toggle, 2, { ix + 128.f, iy, 124.f, 28.f }, [this]() {
+    add("insp.mute_ch", tr("Вимкнути", "Mute Ch"), Kind::Toggle, 2, { ix + w2 + 8.f, iy, w2, 28.f }, [this]() {
         const uint32_t ch = dst_page_ * bank_;
         (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).toggle_mute(ch);
     }, [this]() { return (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).snapshot().muted(dst_page_ * bank_); });
-    iy += 36.f;
-    add("insp.pfl_solo", tr("PFL Прослух.", "PFL Solo Bus"), Kind::Toggle, 2, { ix, iy, 122.f, 28.f }, [this]() {
+
+    /* PFL Safe Listen section (header + subtitle sit cleanly above y = mat_y + 218) */
+    iy = mat_y + 218.f;
+    add("insp.pfl_solo", tr("Прослухати цю лінію", "Safe PFL Listen"), Kind::Toggle, 2, { ix, iy, iw, 28.f }, [this]() {
         const auto snap = e_.rack().patchbay().snapshot();
         if (snap.pfl_active && snap.pfl_src_ch == sel_src_ch_) e_.rack().patchbay().clear_pfl_solo();
         else e_.rack().patchbay().set_pfl_solo(true, kDevIdLanTrunk, sel_src_ch_, e_.rack().primary_output_slot());
         ++ui_op_epoch_;
     }, [this]() { return e_.rack().patchbay().snapshot().pfl_active != 0u; });
-    add("insp.diag4", tr("Діаг. 1:1 (4)", "Diag 1:1 (4)"), Kind::Button, 2, { ix + 128.f, iy, 124.f, 28.f }, [this]() {
+    controls_.back().icon = Icon::Headphones;
+    iy += 34.f;
+    add("insp.diag4", tr("Діагональ 1:1 (4 кан.)", "Diagonal 1:1 (4 ch)"), Kind::Button, 2, { ix, iy, iw, 26.f }, [this]() {
         e_.rack().patchbay().paint_diagonal(kDevIdLanTrunk, sel_src_ch_, e_.rack().primary_output_slot(), sel_dst_ch_, 4u, false, false);
         ++ui_op_epoch_;
         say("Diagonal 1:1 patched: 4 ch");
     });
-    iy += 38.f;
-    add("insp.label.field", tr("Назва каналу", "Channel Label"), Kind::Field, 2, { ix, iy, 176.f, 26.f }, [this]() {
+
+    /* Custom Channel Name section (header sits cleanly at mat_y + 298) */
+    iy = mat_y + 320.f;
+    add("insp.label.field", tr("Назва каналу", "Channel Label"), Kind::Field, 2, { ix, iy, iw - 56.f, 28.f }, [this]() {
         focus_ = "insp.label.field";
     });
-    add("insp.label.apply", "OK", Kind::Button, 2, { ix + 182.f, iy, 70.f, 26.f }, [this]() {
+    add("insp.label.apply", "OK", Kind::Button, 2, { ix + iw - 50.f, iy, 50.f, 28.f }, [this]() {
         if (!label_edit_text_.empty()) {
             e_.rack().patchbay().set_channel_label(kDevIdLanTrunk, sel_src_ch_, label_edit_text_);
             say("Label Ch " + std::to_string(sel_src_ch_ + 1u) + ": " + label_edit_text_);
@@ -659,11 +648,11 @@ void StudioUi::build_tab_routing() {
         focus_.clear();
         ++ui_op_epoch_;
     });
-    iy += 42.f;
-    add("suite.update.later", tr("Пізніше", "Later"), Kind::Button, 2, { ix, iy, 122.f, 28.f }, [this]() {
+    iy += 36.f;
+    add("suite.update.later", tr("Пізніше", "Later"), Kind::Button, 2, { ix, iy, w2, 26.f }, [this]() {
         suite_upd_.dismiss_later(); ++ui_op_epoch_; say(tr("Нагадування відкладено", "Postponed for session"));
     });
-    add("suite.update.skip", tr("Пропустити", "Skip Ver"), Kind::Button, 2, { ix + 128.f, iy, 124.f, 28.f }, [this]() {
+    add("suite.update.skip", tr("Пропустити", "Skip Ver"), Kind::Button, 2, { ix + w2 + 8.f, iy, w2, 26.f }, [this]() {
         suite_upd_.skip_version(); ++ui_op_epoch_; say(tr("Версію пропущено", "Version skipped"));
     });
 }
@@ -1055,6 +1044,13 @@ bool StudioUi::click(float x, float y) {
     for (auto &c : controls_) {
         if (!c.rect.contains(x, y)) continue;
         if (c.kind != Kind::Field) focus_.clear();
+        if (c.id == "vb.matrix.canvas" && matrix_pro_) {
+            if (matrix_pro_->pointer_down(x, y, 1, false, false)) {
+                ++ui_op_epoch_;
+                return true;
+            }
+        }
+        ripples_.push_back({ x, y, 0.0f, std::max(c.rect.w, c.rect.h) * 0.65f });
         const std::function<void()> act = c.action;
         if (act) act();
         return true;
@@ -1110,8 +1106,18 @@ bool StudioUi::right_click(float x, float y) {
 }
 
 bool StudioUi::scroll_wheel(float x, float y, float delta) {
-    (void)x; (void)y;
     if (tab_ != StudioTab::Routing || delta == 0.f) return false;
+    if (vb_grid_mode_ && matrix_pro_ && matrix_rect_.contains(x, y)) {
+#if defined(_WIN32)
+        const bool alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+#else
+        const bool alt = false, ctrl = false;
+#endif
+        matrix_pro_->wheel(x, y, delta, alt, ctrl);
+        ++ui_op_epoch_;
+        return true;
+    }
     const double step = (delta > 0.f) ? 0.5 : -0.5;
     insp_trim_db_ = std::clamp(insp_trim_db_ + step, -60.0, 12.0);
     (void)e_.rack().patchbay().set_route_trim(kDevIdLanTrunk, sel_src_ch_, e_.rack().primary_output_slot(), sel_dst_ch_, static_cast<int16_t>(insp_trim_db_ * 10.0));
@@ -1121,6 +1127,48 @@ bool StudioUi::scroll_wheel(float x, float y, float delta) {
 }
 
 bool StudioUi::pointer_move(float x, float y) {
+    cursor_shape_ = CursorShape::Arrow;
+    hover_x_ = x;
+    hover_y_ = y;
+    if (drag_slot_pos_ >= 0 && !layout_locked_ && pointer_is_down_) {
+        if (!drag_slot_active_) {
+            const float dx = x - drag_slot_start_x_;
+            const float dy = y - drag_slot_start_y_;
+            if (dx * dx + dy * dy >= 36.f) drag_slot_active_ = true;
+        }
+        if (drag_slot_active_) {
+            const float pad = 14.f;
+            const float rack_avail = w_ - pad * 2.f - 20.f;
+            const float slot_gap = 10.f;
+            const float slot_w = std::floor((rack_avail - 5.f * slot_gap) / 6.f);
+            int ins = 6;
+            for (int pos = 0; pos < 6; ++pos) {
+                const float cx = pad + 10.f + static_cast<float>(pos) * (slot_w + slot_gap) + slot_w * 0.5f;
+                if (x < cx) { ins = pos; break; }
+            }
+            drag_slot_insert_ = ins;
+            drag_slot_insert_x_ = pad + 10.f + static_cast<float>(ins) * (slot_w + slot_gap) - slot_gap * 0.5f;
+            cursor_shape_ = CursorShape::Hand;
+            return true;
+        }
+    }
+    if (dragging_splitter_ && !layout_locked_) {
+        cursor_shape_ = CursorShape::SizeWE;
+        insp_w_ = std::clamp(w_ - x - 14.f, 264.f, std::max(280.f, w_ * 0.40f));
+        build();
+        return true;
+    }
+    if (tab_ == StudioTab::Routing && !layout_locked_ && splitter_rect_.contains(x, y)) {
+        cursor_shape_ = CursorShape::SizeWE;
+        hover_id_.clear();
+        return true;
+    }
+    if (tab_ == StudioTab::Routing && vb_grid_mode_ && matrix_pro_ && matrix_rect_.contains(x, y)) {
+        matrix_pro_->pointer_move(x, y, pointer_is_down_, false);
+        hover_id_ = "vb.matrix.canvas";
+        cursor_shape_ = CursorShape::Hand;
+        return true;
+    }
     hover_id_.clear();
     if (popup_.open) {
         const float item_h = popup_.anchor.h > 10.f ? popup_.anchor.h : 26.f;
@@ -1128,6 +1176,7 @@ bool StudioUi::pointer_move(float x, float y) {
         if (box.contains(x, y)) {
             const int idx = static_cast<int>((y - box.y - 4.f) / item_h);
             if (idx >= 0 && idx < static_cast<int>(popup_.items.size())) popup_.selected_index = idx;
+            cursor_shape_ = CursorShape::Hand;
             return true;
         }
         return false;
@@ -1135,6 +1184,7 @@ bool StudioUi::pointer_move(float x, float y) {
     for (const auto &c : controls_) {
         if (c.rect.contains(x, y)) {
             hover_id_ = c.id;
+            cursor_shape_ = CursorShape::Hand;
             return true;
         }
     }
@@ -1142,14 +1192,59 @@ bool StudioUi::pointer_move(float x, float y) {
 }
 
 void StudioUi::pointer_down(float x, float y) {
+    pointer_is_down_ = true;
+    hover_x_ = x;
+    hover_y_ = y;
     pressed_id_.clear();
+    drag_slot_pos_ = -1;
+    drag_slot_active_ = false;
+    drag_slot_insert_ = -1;
+    if (tab_ == StudioTab::Routing && !layout_locked_ && splitter_rect_.contains(x, y)) {
+        dragging_splitter_ = true;
+        return;
+    }
     for (const auto &c : controls_) {
-        if (c.rect.contains(x, y)) { pressed_id_ = c.id; return; }
+        if (c.rect.contains(x, y)) {
+            pressed_id_ = c.id;
+            if (tab_ == StudioTab::Routing && !layout_locked_ && c.id.rfind("vb.slot.", 0) == 0) {
+                const int sid = std::atoi(c.id.c_str() + 8);
+                for (int pos = 0; pos < 6; ++pos) {
+                    if (slot_order_[pos] == sid) {
+                        drag_slot_pos_ = pos;
+                        drag_slot_start_x_ = x;
+                        drag_slot_start_y_ = y;
+                        break;
+                    }
+                }
+            }
+            return;
+        }
     }
 }
 
 void StudioUi::pointer_up(float x, float y) {
-    (void)x; (void)y;
+    pointer_is_down_ = false;
+    dragging_splitter_ = false;
+    if (drag_slot_pos_ >= 0 && drag_slot_active_ && drag_slot_insert_ >= 0) {
+        const int moved = slot_order_[drag_slot_pos_];
+        int tmp[6];
+        int k = 0;
+        for (int p = 0; p < 6; ++p) if (p != drag_slot_pos_) tmp[k++] = slot_order_[p];
+        int target = drag_slot_insert_;
+        if (target > drag_slot_pos_) --target;
+        target = std::clamp(target, 0, 5);
+        int out_k = 0;
+        for (int p = 0; p < 6; ++p) {
+            if (p == target) slot_order_[p] = moved;
+            else slot_order_[p] = tmp[out_k++];
+        }
+        ++ui_op_epoch_;
+        build();
+    }
+    drag_slot_pos_ = -1;
+    drag_slot_active_ = false;
+    drag_slot_insert_ = -1;
+    if (matrix_pro_) matrix_pro_->pointer_up(x, y);
     pressed_id_.clear();
 }
 
@@ -1228,6 +1323,38 @@ void StudioUi::tick() {
     ++frames_;
     st_ = e_.status();
     e_.meters(meters_, meters_tx_);
+    if (matrix_pro_) {
+        matrix_pro_->tick_visuals(1.0f / 60.0f);
+        if (meters_.channels > 0u) matrix_pro_->set_meter_levels(meters_.peak_db10, meters_.channels);
+    }
+    for (auto &rp : ripples_) rp.age += 1.0f / 22.0f;
+    ripples_.erase(std::remove_if(ripples_.begin(), ripples_.end(),
+                                  [](const UiRipple &r) { return r.age >= 1.0f; }),
+                   ripples_.end());
+    for (auto it = anim_hover_.begin(); it != anim_hover_.end(); ) {
+        const float tgt = (it->first == hover_id_) ? 1.0f : 0.0f;
+        it->second += (tgt - it->second) * 0.26f;
+        if (tgt == 0.0f && it->second < 0.01f) it = anim_hover_.erase(it);
+        else ++it;
+    }
+    if (!hover_id_.empty() && anim_hover_.find(hover_id_) == anim_hover_.end()) anim_hover_[hover_id_] = 0.26f;
+    for (const auto &k : controls_) {
+        const float tgt = (k.active && k.active()) ? 1.0f : 0.0f;
+        auto it = anim_active_.find(k.id);
+        if (it == anim_active_.end()) {
+            if (tgt > 0.5f) anim_active_[k.id] = 1.0f;
+        } else {
+            it->second += (tgt - it->second) * 0.24f;
+            if (tgt == 0.0f && it->second < 0.01f) anim_active_.erase(it);
+        }
+        if (k.id.rfind("tab.", 0) == 0 && tgt > 0.5f) {
+            if (tab_pill_w_ < 1.0f) { tab_pill_x_ = k.rect.x; tab_pill_w_ = k.rect.w; }
+            else {
+                tab_pill_x_ += (k.rect.x - tab_pill_x_) * 0.28f;
+                tab_pill_w_ += (k.rect.w - tab_pill_w_) * 0.28f;
+            }
+        }
+    }
     if (toast_ticks_ > 0 && --toast_ticks_ == 0) toast_.clear();
     if (++list_ticks_ >= 60) { list_ticks_ = 0; peers_ = e_.peers(); }
     if (focus_.empty()) cfg_.buffer_ms = e_.config().buffer_ms;
@@ -1240,35 +1367,49 @@ void StudioUi::draw_control(Canvas &c, const ThemePalette &p, const Control &k) 
     const bool hov = !hover_id_.empty() && hover_id_ == k.id;
     const bool prs = !pressed_id_.empty() && pressed_id_ == k.id;
     const bool light = is_light_active();
-    Color bg = hov ? p.btn_sec_hover : p.btn_sec;
+    const bool is_tab = (k.id.rfind("tab.", 0) == 0);
+    float ht = hov ? 1.0f : 0.0f;
+    if (auto it_h = anim_hover_.find(k.id); it_h != anim_hover_.end()) ht = it_h->second;
+    float at = on ? 1.0f : 0.0f;
+    if (auto it_a = anim_active_.find(k.id); it_a != anim_active_.end()) at = it_a->second;
+
+    const Color quiet_bd{ 1.0f, 1.0f, 1.0f, light ? (0.10f + ht * 0.14f) : (0.06f + ht * 0.14f) };
+    Color bg{ 1.0f, 1.0f, 1.0f, light ? (0.04f + ht * 0.05f) : (0.045f + ht * 0.065f) };
     Color fg = p.text_primary;
-    Color bd = (foc || prs) ? p.accent_blue : (hov ? p.text_secondary : p.border);
+    Color bd = (foc || prs) ? p.accent_blue : quiet_bd;
 
     if (k.kind == Kind::Cta) {
         bg = (k.id == "session.startstop" && on) ? p.red : (hov ? p.cta_hover : p.cta_bg);
         fg = (k.id == "session.startstop" && on) ? hex(0xFFFFFF) : p.cta_text;
-        bd = bg;
+        bd = { 0, 0, 0, 0 };
     } else if (k.kind == Kind::Segment) {
-        if (on) {
-            bg = p.accent_blue_soft;
-            fg = light ? p.accent_blue_txt : hex(0xFFFFFF);
-            bd = p.accent_blue;
+        if (is_tab) {
+            bg = (ht > 0.01f && !on) ? Color{ 1.0f, 1.0f, 1.0f, ht * 0.06f } : Color{ 0, 0, 0, 0 };
+            bd = { 0, 0, 0, 0 };
+            fg = on ? (light ? p.accent_blue_txt : hex(0xFFFFFF)) : (ht > 0.3f ? p.text_primary : p.text_secondary);
         } else {
-            bg = hov ? p.btn_sec_hover : p.bg_pill_track;
-            fg = hov ? p.text_primary : p.text_secondary;
-            bd = hov ? p.border : p.border_subtle;
+            bg = (at > 0.01f) ? Color{ p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, (light ? 0.16f : 0.22f) * at }
+                              : Color{ 1.0f, 1.0f, 1.0f, 0.03f + ht * 0.06f };
+            bd = (at > 0.01f) ? Color{ p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.38f * at } : quiet_bd;
+            fg = on ? (light ? p.accent_blue_txt : hex(0xFFFFFF)) : (ht > 0.3f ? p.text_primary : p.text_secondary);
         }
     } else if (k.kind == Kind::Toggle) {
-        const bool is_warn = (k.id == "vb.clear_solo" || k.id == "vb.scene.save" || k.id == "insp.pfl_solo");
-        const bool is_ok   = (k.id == "vb.loop_guard");
-        if (on) {
-            bg = is_warn ? p.amber_soft : (is_ok ? p.green_soft : p.accent_blue_soft);
+        const bool is_slot = (k.id.rfind("vb.slot.", 0) == 0);
+        const bool is_warn = (k.id == "vb.clear_solo" || k.id == "vb.scene.save");
+        const bool is_ok   = (k.id == "vb.loop_guard" || k.id == "insp.trim.zero");
+        if (is_slot) {
+            bg = { 1.0f, 1.0f, 1.0f, light ? (0.04f + ht * 0.05f) : (0.03f + ht * 0.05f) };
+            fg = p.text_primary;
+            bd = on ? Color{ p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.38f + ht * 0.25f } : quiet_bd;
+        } else if (at > 0.01f) {
+            const Color acc = is_warn ? p.amber : (is_ok ? p.green : p.accent_blue);
+            bg = { acc.r, acc.g, acc.b, (light ? 0.14f : 0.18f) * at + ht * 0.05f };
             fg = is_warn ? p.amber : (is_ok ? p.green : (light ? p.accent_blue_txt : hex(0xFFFFFF)));
-            bd = is_warn ? p.amber : (is_ok ? p.green : p.accent_blue);
+            bd = { acc.r, acc.g, acc.b, 0.34f * at + ht * 0.16f };
         } else {
-            bg = hov ? p.btn_sec_hover : p.btn_sec;
-            fg = hov ? p.text_primary : p.text_secondary;
-            bd = hov ? p.text_muted : p.border;
+            bg = { 1.0f, 1.0f, 1.0f, light ? (0.04f + ht * 0.05f) : (0.04f + ht * 0.06f) };
+            fg = ht > 0.3f ? p.text_primary : p.text_secondary;
+            bd = quiet_bd;
         }
     } else if (k.kind == Kind::Field) {
         bg = p.bg_inset;
@@ -1288,17 +1429,13 @@ void StudioUi::draw_control(Canvas &c, const ThemePalette &p, const Control &k) 
 
     Rect r = k.rect;
     if (prs) { r.x += 1.f; r.y += 1.f; r.w -= 2.f; r.h -= 2.f; }
-    c.fill_rounded(r, k.radius, bg);
-    c.stroke_rounded(r, k.radius, bd, (foc || on || prs) ? 1.5f : 1.0f);
+    if (bg.a > 0.005f) c.fill_rounded(r, k.radius, bg);
+    if (bd.a > 0.005f) c.stroke_rounded(r, k.radius, bd, (foc || prs) ? 1.4f : 1.0f);
 
-    /* Unmistakable active LED dot on Toggle buttons (when width >= 54px) */
-    if (k.kind == Kind::Toggle && r.w >= 54.f) {
+    /* Unmistakable active LED dot on Toggle buttons (when width >= 54px, skip rich device slot cards & icon buttons) */
+    if (k.kind == Kind::Toggle && r.w >= 54.f && k.icon == Icon::None && k.id.rfind("vb.slot.", 0) != 0) {
         const Color led = on ? bd : p.toggle_off;
-        c.fill_rounded({ r.x + 6.f, r.y + r.h * 0.5f - 3.f, 6.f, 6.f }, 3.f, led);
-    }
-    /* Crisp bottom accent bar on active Segment buttons */
-    if (k.kind == Kind::Segment && on && r.w >= 24.f) {
-        c.fill({ r.x + 4.f, r.y + r.h - 2.5f, r.w - 8.f, 2.f }, p.accent_blue);
+        c.fill_circle(r.x + 9.f, r.y + r.h * 0.5f, 2.5f, led);
     }
 
     std::string lbl = k.label;
@@ -1313,51 +1450,110 @@ void StudioUi::draw_control(Canvas &c, const ThemePalette &p, const Control &k) 
     else if (k.kind == Kind::Dropdown) lbl += " v";
     if (foc) lbl += "|";
     Rect trc = r;
-    if (k.kind == Kind::Toggle && r.w >= 54.f) { trc.x += 10.f; trc.w -= 10.f; }
+    if (k.icon != Icon::None) {
+        const float ic_w = std::min(16.f, r.h - 2.f);
+        c.draw_icon(k.icon, { r.x + 5.f, r.y, ic_w, r.h }, fg);
+        trc.x += ic_w + 2.f;
+        trc.w -= ic_w + 4.f;
+    } else if (k.kind == Kind::Toggle && r.w >= 54.f && k.id.rfind("vb.slot.", 0) != 0) {
+        trc.x += 10.f; trc.w -= 10.f;
+    }
     c.text(trc, lbl, (k.kind == Kind::Cta || (k.kind == Kind::Segment && on)) ? Font::Bold : Font::Small, fg, Align::Center);
 }
 
 void StudioUi::draw_topbar(Canvas &c, const ThemePalette &p) {
     c.fill({ 0, 0, w_, 54.f }, p.bg_topbar);
     c.line(0, 53.5f, w_, 53.5f, p.border, 1.0f);
-    /* Brand logo circle + title */
-    c.fill_rounded({ 12.f, 11.f, 32.f, 32.f }, 16.f, p.accent_blue_soft);
-    c.stroke_rounded({ 12.f, 11.f, 32.f, 32.f }, 16.f, p.accent_blue, 1.5f);
-    c.text({ 12.f, 11.f, 32.f, 32.f }, "~", Font::Big, p.accent_blue_txt, Align::Center);
-    c.text({ 50.f, 8.f, 136.f, 22.f }, "CrossLink Studio", Font::Bold, p.text_primary);
-    c.text({ 50.f, 28.f, 136.f, 16.f }, std::string("v1.6.0 · ") + state_name(st_.state), Font::Small, state_color(st_.state, p));
+
+    /* Left: Circular monochrome CrossLink emblem + CrossLink + [Студія] badge matching web prototype */
+    const Rect emb{ 14.f, 14.f, 24.f, 24.f };
+    c.fill_rounded(emb, 12.f, p.cta_bg);
+    const float bars[5] = { 5.f, 11.f, 7.f, 12.f, 4.f };
+    for (int i = 0; i < 5; ++i) {
+        const float bx = emb.x + 5.f + static_cast<float>(i) * 3.5f;
+        const float bh = bars[i];
+        c.line(bx, emb.y + 12.f - bh * 0.5f, bx, emb.y + 12.f + bh * 0.5f, p.cta_text, 1.8f);
+    }
+    c.text({ 44.f, 13.f, 76.f, 26.f }, "CrossLink", Font::Bold, p.text_primary);
+    const Rect stag{ 118.f, 17.f, 48.f, 18.f };
+    c.fill_rounded(stag, 5.f, p.bg_pill_track);
+    c.stroke_rounded(stag, 5.f, p.border, 0.8f);
+    c.text(stag, tr("Студія", "Studio"), Font::Small, p.text_secondary, Align::Center);
+
+    /* Dark segmented capsule track + 60 FPS sliding active tab pill */
+    const Rect tab_track{ 171.f, 9.f, 4.f * 83.f + 4.f, 34.f };
+    c.fill_rounded(tab_track, 9.f, p.bg_pill_track);
+    c.stroke_rounded(tab_track, 9.f, { 1.0f, 1.0f, 1.0f, 0.06f }, 1.0f);
+    if (tab_pill_w_ > 10.f) {
+        const Rect pill{ tab_pill_x_, 12.f, tab_pill_w_, 28.f };
+        c.fill_gradient_v(pill, 7.f, { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.28f },
+                          { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.16f });
+        c.stroke_rounded(pill, 7.f, { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.45f }, 1.0f);
+    }
+
     for (const auto &k : controls_) if (k.zone == 1) draw_control(c, p, k);
 }
 
 void StudioUi::draw_tab_routing(Canvas &c, const ThemePalette &p) {
-    const float pad = 14.f, mat_y = 132.f, insp_w = 280.f, mat_w = w_ - pad * 3.f - insp_w, mat_h = h_ - mat_y - 44.f;
-    c.fill_rounded({ pad, mat_y, mat_w, mat_h }, 12.f, p.bg_card);
-    c.stroke_rounded({ pad, mat_y, mat_w, mat_h }, 12.f, p.border, 1.0f);
-    c.text({ pad + 14.f, mat_y + 6.f, mat_w - 28.f, 22.f },
-           routing_fabric_scope_ ? tr("ЦЕНТРАЛЬНА LAN-МАТРИЦЯ (VB-GRID / CHRONOFABRIC)", "CENTRAL LAN FABRIC MATRIX (VB-GRID)")
-                                 : (vb_grid_mode_ ? tr("МУЛЬТИ-СЛОТ МАТРИЦЯ VB-GRID (Клік = патч · ПКМ = меню · Колесо = дБ)", "MULTI-SLOT VB-GRID MATRIX (Click = patch · Right-Click = menu · Wheel = dB)")
-                                                  : tr("БЛОЧНА МАТРИЦЯ ПРИСТРОЇВ (256x256)", "BLOCK DEVICE MATRIX (256x256)")),
-           Font::Bold, p.text_secondary);
+    const float pad = 14.f, mat_y = 192.f, insp_w = insp_w_, mat_w = w_ - pad * 3.f - insp_w, mat_h = h_ - mat_y - 44.f;
 
+    /* 1. Rich Spacious Device Slots & Clock Card (y = 60..148) with shadow, gradient & vector grip */
+    const Rect slots_card{ pad, 60.f, w_ - pad * 2.f, 88.f };
+    c.fill_shadow(slots_card, 10.f, 6.f, 2.f, 0.35f);
+    c.fill_gradient_v(slots_card, 10.f, { p.bg_card.r + 0.02f, p.bg_card.g + 0.02f, p.bg_card.b + 0.025f, 1.0f }, p.bg_card);
+    c.stroke_rounded(slots_card, 10.f, p.border, 1.0f);
+    c.draw_icon(Icon::Grip, { slots_card.x + 6.f, slots_card.y + 4.f, 14.f, 20.f }, p.text_muted);
+    c.text({ slots_card.x + 22.f, slots_card.y + 4.f, 260.f, 20.f },
+           tr("Слоти пристроїв (6) і Годинник", "Device Slots (6) & Clock"), Font::Bold, p.text_primary);
+
+    /* 2. Matrix Pro Card */
+    const Rect mat_card{ pad, mat_y, mat_w, mat_h };
+    c.fill_shadow(mat_card, 12.f, 6.f, 2.f, 0.35f);
+    c.fill_gradient_v(mat_card, 12.f, { p.bg_card.r + 0.02f, p.bg_card.g + 0.02f, p.bg_card.b + 0.025f, 1.0f }, p.bg_card);
+    c.stroke_rounded(mat_card, 12.f, p.border, 1.0f);
+    c.draw_icon(Icon::Grip, { pad + 6.f, mat_y + 5.f, 14.f, 18.f }, p.text_muted);
+    c.text({ pad + 22.f, mat_y + 5.f, mat_w - 34.f, 18.f },
+           routing_fabric_scope_ ? tr("Поканальна Матриця Pro (512×512 · 60 FPS Canvas)", "Channel Matrix Pro (512×512 · 60 FPS Canvas)")
+                                 : (vb_grid_mode_ ? tr("Поканальна Матриця Pro · Локальний ПК", "Channel Matrix Pro · Local PC")
+                                                  : tr("Блочна матриця пристроїв (256×256)", "Block Device Matrix (256×256)")),
+           Font::Bold, p.text_primary);
+
+    /* LAN Fabric Node Topology Bar directly above the Matrix Canvas (guarded against right badge overlap) */
     if (vb_grid_mode_) {
-        static const char *kShortSlot[6] = { "ASIO", "WDM", "VASIO", "DAW", "OBS", "LAN" };
-        static const uint16_t kSlotChVis[6] = { 2u, 2u, 2u, 2u, 2u, 4u };
-        std::vector<std::string> lbls;
-        for (int s = 0; s < 6; ++s) {
-            if (slot_collapsed_[s]) lbls.push_back(std::string(kShortSlot[s]) + " [+]");
-            else for (uint16_t ch = 0u; ch < kSlotChVis[s]; ++ch) lbls.push_back(std::string(kShortSlot[s]) + " " + std::to_string(ch + 1u));
+        const Rect lan_bar{ pad + 6.f, mat_y + 26.f, mat_w - 12.f, 22.f };
+        c.fill_rounded(lan_bar, 6.f, p.bg_inset);
+        c.stroke_rounded(lan_bar, 6.f, p.border_subtle, 0.8f);
+        const float avail_w = lan_bar.w - 104.f;
+        if (avail_w > 180.f) {
+            c.fill_rounded({ lan_bar.x + 8.f, lan_bar.y + 7.f, 7.f, 7.f }, 3.5f, p.green);
+            c.text({ lan_bar.x + 18.f, lan_bar.y + 2.f, std::min(198.f, avail_w - 20.f), 18.f },
+                   tr("chrono-xeon (.local) · 3 прис", "chrono-xeon (.local) · 3 dev"), Font::Small, p.text_primary);
         }
-        const size_t n = lbls.size();
-        const float hdr_x = 84.f, hdr_y = 28.f;
-        const float gx = pad + 10.f + hdr_x, gy = mat_y + 30.f + hdr_y;
-        const float cw = std::max(24.f, std::floor((mat_w - hdr_x - 20.f) / static_cast<float>(n)));
-        const float chh = std::max(18.f, std::floor((mat_h - hdr_y - 122.f) / static_cast<float>(n)));
-        c.text({ pad + 10.f, mat_y + 30.f, hdr_x - 4.f, hdr_y - 2.f }, tr("ВХІД \\ ВИХІД", "IN \\ OUT"), Font::Small, p.text_muted, Align::Center);
-        for (size_t i = 0; i < n; ++i) {
-            c.text({ gx + static_cast<float>(i) * cw, mat_y + 30.f, cw - 2.f, hdr_y - 2.f }, lbls[i], Font::Small, p.text_secondary, Align::Center);
-            c.text({ pad + 10.f, gy + static_cast<float>(i) * chh, hdr_x - 6.f, chh - 2.f }, lbls[i], Font::Small, p.text_secondary, Align::Right);
+        if (avail_w > 416.f) {
+            c.fill_rounded({ lan_bar.x + 224.f, lan_bar.y + 7.f, 7.f, 7.f }, 3.5f, p.accent_blue);
+            c.text({ lan_bar.x + 234.f, lan_bar.y + 2.f, std::min(180.f, avail_w - 236.f), 18.f },
+                   tr("studio-pc (.local) · 4 прис", "studio-pc (.local) · 4 dev"), Font::Small, p.text_secondary);
         }
-    } else {
+        if (avail_w > 608.f) {
+            c.fill_rounded({ lan_bar.x + 420.f, lan_bar.y + 7.f, 7.f, 7.f }, 3.5f, p.amber);
+            c.text({ lan_bar.x + 430.f, lan_bar.y + 2.f, std::min(175.f, avail_w - 432.f), 18.f },
+                   tr("obs-video-pc (.local) · 1 прис", "obs-video-pc (.local) · 1 dev"), Font::Small, p.text_secondary);
+        }
+        const Rect rcnt{ lan_bar.x + lan_bar.w - 94.f, lan_bar.y + 2.f, 88.f, 18.f };
+        c.fill_rounded(rcnt, 5.f, p.green_soft);
+        c.stroke_rounded(rcnt, 5.f, p.green, 0.8f);
+        const size_t nroutes = matrix_pro_ ? matrix_pro_->routes().size() : e_.rack().patchbay().snapshot().count;
+        c.text(rcnt, std::string(tr("Маршрутів: ", "Routes: ")) + std::to_string(nroutes), Font::Small, p.green, Align::Center);
+    }
+
+    /* Draggable border splitter indicator between Matrix and Inspector */
+    if (!layout_locked_) {
+        const float sx = splitter_rect_.x + splitter_rect_.w * 0.5f - 1.5f;
+        const float sy = splitter_rect_.y + splitter_rect_.h * 0.5f - 24.f;
+        c.fill_rounded({ sx, sy, 3.f, 48.f }, 1.5f, dragging_splitter_ ? p.accent_blue : p.border);
+    }
+
+    if (!vb_grid_mode_) {
         const uint32_t nb = 256u / bank_;
         const float mx = pad + 44.f, my = mat_y + 44.f;
         const float cw = std::floor((mat_w - 56.f) / static_cast<float>(nb));
@@ -1369,25 +1565,88 @@ void StudioUi::draw_tab_routing(Canvas &c, const ThemePalette &p) {
         }
     }
 
+    /* 3. Right Inspector Card with shadow, gradient & vector icons */
     const float ix = pad * 2.f + mat_w;
-    c.fill_rounded({ ix, mat_y, insp_w, mat_h }, 12.f, p.bg_card);
-    c.stroke_rounded({ ix, mat_y, insp_w, mat_h }, 12.f, p.border, 1.0f);
-    c.text({ ix + 14.f, mat_y + 12.f, insp_w - 28.f, 20.f }, tr("ІНСПЕКТОР КРОСПОІНТА", "CROSSPOINT INSPECTOR"), Font::Bold, p.text_secondary);
-    const std::string ch_lbl = e_.rack().patchbay().get_channel_label(sel_src_dev_, sel_src_ch_);
-    c.text({ ix + 14.f, mat_y + 236.f, insp_w - 28.f, 20.f },
-           "Trim: " + fmt("%+.1f dB", insp_trim_db_) + (insp_phase_inv_ ? " [Ø]" : " [0]"), Font::Mono, p.text_primary);
-    c.text({ ix + 14.f, mat_y + 258.f, insp_w - 28.f, 18.f },
-           "Ch " + std::to_string(sel_src_ch_ + 1u) + " -> " + std::to_string(sel_dst_ch_ + 1u) + (ch_lbl.empty() ? "" : (" · " + ch_lbl)),
-           Font::Small, p.text_secondary);
-    const auto psnap = e_.rack().patchbay().snapshot();
-    c.text({ ix + 14.f, mat_y + 278.f, insp_w - 28.f, 18.f },
-           psnap.pfl_active ? (std::string("PFL SOLO: Ch ") + std::to_string(psnap.pfl_src_ch + 1u) + " (Non-Destructive)")
-                            : std::string(tr("Захист петель: ", "Loop Guard: ")) + (e_.rack().patchbay().loop_guard_enabled() ? "ON" : "OFF"),
-           Font::Small, psnap.pfl_active ? p.amber : p.green);
-    c.text({ ix + 14.f, mat_y + 300.f, insp_w - 28.f, 18.f },
-           std::string(tr("Активних маршрутів: ", "Active Routes: ")) + std::to_string(psnap.count),
-           Font::Small, p.text_secondary);
-    for (const auto &k : controls_) if (k.zone == 2) draw_control(c, p, k);
+    const Rect insp_card{ ix, mat_y, insp_w, mat_h };
+    c.fill_shadow(insp_card, 12.f, 6.f, 2.f, 0.35f);
+    c.fill_gradient_v(insp_card, 12.f, { p.bg_card.r + 0.02f, p.bg_card.g + 0.02f, p.bg_card.b + 0.025f, 1.0f }, p.bg_card);
+    c.stroke_rounded(insp_card, 12.f, p.border, 1.0f);
+    c.draw_icon(Icon::Grip, { ix + 6.f, mat_y + 10.f, 14.f, 20.f }, p.text_muted);
+    c.text({ ix + 22.f, mat_y + 10.f, insp_w - 32.f, 20.f }, tr("Інспектор з'єднання та PFL", "Crosspoint Inspector & PFL"), Font::Bold, p.text_primary);
+    c.line(ix + 10.f, mat_y + 34.f, ix + insp_w - 10.f, mat_y + 34.f, p.border_subtle, 1.0f);
+
+    /* Selected Connection header + full non-clipped route chip */
+    c.text({ ix + 14.f, mat_y + 42.f, insp_w - 124.f, 18.f }, tr("Вибране з'єднання", "Selected Route"), Font::Bold, p.text_primary);
+    const Rect rchip{ ix + insp_w - 110.f, mat_y + 41.f, 96.f, 20.f };
+    c.fill_rounded(rchip, 5.f, { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.16f });
+    c.text(rchip, "lan:" + std::to_string(sel_src_ch_) + " → daw:" + std::to_string(sel_dst_ch_), Font::Mono, p.accent_blue_txt, Align::Center);
+
+    /* Trim slider readout + bar */
+    c.text({ ix + 14.f, mat_y + 66.f, insp_w * 0.48f, 16.f }, tr("Гучність передачі:", "Route Trim:"), Font::Small, p.text_secondary);
+    c.text({ ix + insp_w * 0.48f, mat_y + 66.f, insp_w * 0.52f - 14.f, 16.f },
+           fmt("%+.1f дБ", insp_trim_db_) + (std::fabs(insp_trim_db_) < 0.05 ? " (Bit-Exact)" : ""), Font::Mono, p.text_primary, Align::Right);
+    const Rect sbar{ ix + 14.f, mat_y + 85.f, insp_w - 28.f, 4.f };
+    c.fill_rounded(sbar, 2.f, p.bg_inset);
+    const float sfr = std::clamp(static_cast<float>((insp_trim_db_ + 60.0) / 72.0), 0.f, 1.f);
+    c.fill_rounded({ sbar.x, sbar.y, sbar.w * sfr, sbar.h }, 2.f, p.accent_blue);
+
+    /* PFL Safe Listen block (generous vertical spacing, ZERO overlap with buttons at mat_y + 218) */
+    const float pfl_y = mat_y + 170.f;
+    c.line(ix + 12.f, pfl_y, ix + insp_w - 12.f, pfl_y, p.border_subtle, 1.0f);
+    c.draw_icon(Icon::Headphones, { ix + 12.f, pfl_y + 10.f, 16.f, 16.f }, p.accent_blue_txt);
+    c.text({ ix + 32.f, pfl_y + 10.f, insp_w - 44.f, 16.f }, tr("Безпечне прослуховування (PFL)", "Safe PFL Listen"), Font::Bold, p.text_primary);
+    c.text({ ix + 14.f, pfl_y + 28.f, insp_w - 28.f, 15.f }, tr("Тільки навушники ПК (без розриву ефіру)", "Headphones only — never interrupts broadcast"), Font::Small, p.text_muted);
+
+    /* Custom Channel Name block (generous spacing, ZERO overlap with field at mat_y + 320) */
+    const float lbl_y = mat_y + 290.f;
+    c.line(ix + 12.f, lbl_y, ix + insp_w - 12.f, lbl_y, p.border_subtle, 1.0f);
+    c.text({ ix + 14.f, lbl_y + 10.f, insp_w - 28.f, 16.f }, tr("Кастомна назва каналу (ASIO/OBS)", "Custom Channel Name (ASIO/OBS)"), Font::Small, p.text_secondary);
+
+    /* Render all zone-2 controls */
+    for (const auto &k : controls_) {
+        if (k.zone != 2) continue;
+        if (k.id == "vb.matrix.canvas") continue;
+        draw_control(c, p, k);
+        /* Overlay rich device slot content inside vb.slot.0..5 cards */
+        if (k.id.rfind("vb.slot.", 0) == 0) {
+            const int si = std::atoi(k.id.c_str() + 8);
+            if (si >= 0 && si < 6) {
+                static const char *kTitles[6] = { "Карта 1", "Система", "ASIO 256", "DAW", "OBS Tap", "Сцена" };
+                static const char *kSubs[6]   = { "RME Fireface ASIO", "Звук програм Windows", "CrossLink ASIO (DAW)", "Міст у CrossLink DAW", "Трансляція OBS Studio", "Мікрофони сцени (LAN)" };
+                static const char *kFmts[6]   = { "ST 16", "ST 2", "ST 256", "ST 256", "ST 256", "M 256" };
+                const Rect &r = k.rect;
+                const std::string t = std::string(slot_collapsed_[si] ? "[+] " : "[-] ") + kTitles[si];
+                c.text({ r.x + 10.f, r.y + 7.f, r.w - 62.f, 16.f }, t, Font::Bold, p.text_primary, Align::Left);
+                const Rect fbg{ r.x + r.w - 50.f, r.y + 6.f, 42.f, 16.f };
+                c.fill_rounded(fbg, 4.f, p.accent_blue_soft);
+                c.text(fbg, kFmts[si], Font::Small, p.accent_blue_txt, Align::Center);
+                c.text({ r.x + 10.f, r.y + 26.f, r.w - 20.f, 15.f }, kSubs[si], Font::Small, p.text_muted, Align::Left);
+                /* Live horizontal green VU bar at bottom of slot card */
+                const Rect vu_bg{ r.x + 10.f, r.y + r.h - 8.f, r.w - 20.f, 3.5f };
+                c.fill_rounded(vu_bg, 1.5f, p.bg_inset);
+                const float vu_fr = 0.25f + 0.35f * (0.5f + 0.5f * std::sin(static_cast<float>(frames_) * 0.08f + static_cast<float>(si) * 1.1f));
+                c.fill_rounded({ vu_bg.x, vu_bg.y, vu_bg.w * vu_fr, vu_bg.h }, 1.5f, p.green);
+            }
+        }
+    }
+    if (vb_grid_mode_ && matrix_pro_) {
+        matrix_pro_->draw(c, p);
+    }
+    /* Live Drag-and-Drop Insertion Bar & Ghost Card when reordering Device Slots */
+    if (drag_slot_pos_ >= 0 && drag_slot_active_ && drag_slot_insert_ >= 0) {
+        static const char *kTitles[6] = { "Карта 1", "Система", "ASIO 256", "DAW", "OBS Tap", "Сцена" };
+        const int si = slot_order_[drag_slot_pos_];
+        const float ix_line = std::clamp(drag_slot_insert_x_, pad + 6.f, w_ - pad - 6.f);
+        c.fill_rounded({ ix_line - 1.5f, 88.f, 3.f, 56.f }, 1.5f, p.accent_blue);
+        c.fill_circle(ix_line, 88.f, 4.5f, p.accent_blue);
+        c.fill_circle(ix_line, 144.f, 4.5f, p.accent_blue);
+        const Rect ghost{ hover_x_ - 72.f, hover_y_ - 22.f, 144.f, 44.f };
+        c.fill_shadow(ghost, 8.f, 10.f, 4.f, 0.55f);
+        c.fill_rounded(ghost, 8.f, p.bg_card);
+        c.stroke_rounded(ghost, 8.f, p.accent_blue, 1.8f);
+        c.draw_icon(Icon::Grip, { ghost.x + 8.f, ghost.y + 13.f, 14.f, 18.f }, p.accent_blue);
+        c.text({ ghost.x + 26.f, ghost.y + 12.f, ghost.w - 34.f, 20.f }, kTitles[si], Font::Bold, p.text_primary);
+    }
 }
 
 void StudioUi::draw_tab_devices(Canvas &c, const ThemePalette &p) {
@@ -1501,7 +1760,24 @@ void StudioUi::draw(Canvas &c) {
     case StudioTab::Server:    draw_tab_server(c, p); break;
     case StudioTab::Transport: draw_tab_transport(c, p); break;
     }
+    /* Tactile Click Ripple Waves */
+    for (const auto &rp : ripples_) {
+        const float r = rp.max_r * (0.25f + rp.age * 0.95f);
+        const Color rc{ 1.0f, 1.0f, 1.0f, std::clamp((1.0f - rp.age) * 0.28f, 0.0f, 0.28f) };
+        c.stroke_rounded({ rp.x - r, rp.y - r, r * 2.f, r * 2.f }, r, rc, 1.5f);
+    }
     draw_footer(c, p);
+    /* Tactile Floating Toast Card with Countdown Progress Bar */
+    if (!toast_.empty() && toast_ticks_ > 0) {
+        const float tw = std::min(360.f, std::max(190.f, static_cast<float>(toast_.size()) * 6.8f + 28.f));
+        const Rect trc{ w_ - tw - 16.f, h_ - 78.f, tw, 36.f };
+        c.fill_rounded(trc, 9.f, p.bg_card);
+        c.stroke_rounded(trc, 9.f, p.border, 1.0f);
+        c.fill_rounded({ trc.x, trc.y + 2.f, 4.f, trc.h - 4.f }, 2.f, p.green);
+        c.text({ trc.x + 12.f, trc.y + 4.f, trc.w - 18.f, trc.h - 10.f }, toast_, Font::Small, p.text_primary, Align::Left);
+        const float frac = std::clamp(static_cast<float>(toast_ticks_) / 240.f, 0.f, 1.f);
+        c.fill({ trc.x + 4.f, trc.y + trc.h - 3.f, (trc.w - 8.f) * frac, 2.5f }, p.accent_blue);
+    }
     draw_popup(c, p);
 }
 

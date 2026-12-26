@@ -63,10 +63,16 @@ bool AudioIo::open(const AudioIoConfig &c, std::string &err) {
     const uint16_t ch = c.channels;
     LocalRing *in = &in_, *out = &out_;
     std::atomic<bool> *armed = &playback_armed_;
+    std::atomic<uint16_t> *act_in_ptr = &actual_in_ch_;
+    actual_in_ch_.store(ch, std::memory_order_release);
     const bool want_in = c.input, want_out = c.output;
-    const bool ok = impl_->hal->open(h, [in, out, armed, ch, want_in, want_out](const int32_t *ip, int32_t *op, uint32_t cb_frames, int64_t) {
-        if (want_in && ip != nullptr)
-            ring_write(in->base(), in->ring(), ch, cb_frames, [ip, cb_frames](uint32_t k) { return ip + static_cast<size_t>(k) * cb_frames; });
+    const bool ok = impl_->hal->open(h, [in, out, armed, act_in_ptr, ch, want_in, want_out](const int32_t *ip, int32_t *op, uint32_t cb_frames, int64_t) {
+        if (want_in && ip != nullptr) {
+            const uint32_t valid_in = act_in_ptr->load(std::memory_order_acquire);
+            ring_write(in->base(), in->ring(), ch, cb_frames, [ip, cb_frames, valid_in](uint32_t k) -> const int32_t * {
+                return (k < valid_in) ? (ip + static_cast<size_t>(k) * cb_frames) : nullptr;
+            });
+        }
         if (want_out && op != nullptr) {
             if (!armed->load(std::memory_order_acquire)) {
                 std::memset(op, 0, static_cast<size_t>(ch) * cb_frames * sizeof(int32_t));
@@ -76,6 +82,12 @@ bool AudioIo::open(const AudioIoConfig &c, std::string &err) {
         }
     });
     if (!ok) { err = "the audio device did not open (" + (c.device.empty() ? std::string("system default") : c.device) + ")"; impl_->hal.reset(); return false; }
+    {
+        const auto t0 = impl_->hal->telemetry();
+        if (want_in && t0.actual_input_channels > 0u) {
+            actual_in_ch_.store(static_cast<uint16_t>(std::min<uint32_t>(t0.actual_input_channels, ch)), std::memory_order_release);
+        }
+    }
     if (!impl_->hal->start()) { err = "the audio device did not start"; impl_->hal->close(); impl_->hal.reset(); return false; }
     {
         const auto t = impl_->hal->telemetry();

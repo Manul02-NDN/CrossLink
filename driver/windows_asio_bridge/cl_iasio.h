@@ -71,6 +71,18 @@ enum {
     kAsioSelectorSupported = 1, kAsioEngineVersion, kAsioResetRequest, kAsioBufferSizeChange, kAsioResyncRequest,
     kAsioLatenciesChanged, kAsioSupportsTimeInfo, kAsioSupportsTimeCode
 };
+enum {
+    kAsioEnableTimeCodeRead = 1,
+    kAsioDisableTimeCodeRead = 2,
+    kAsioSetInputMonitor = 3,
+    kAsioTransport = 4,
+    kAsioCanInputMonitor = 5,
+    kAsioCanTimeInfo = 6,
+    kAsioCanTimeCode = 7,
+    kAsioCanTransport = 8,
+    kAsioCanInputGain = 9,
+    kAsioCanReportOverload = 12
+};
 
 /* vtable order is the ABI: IUnknown, then exactly these 21 methods */
 struct IASIO : public IUnknown {

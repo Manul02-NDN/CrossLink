@@ -143,8 +143,12 @@ struct WasapiLoopback::Impl {
                             int32_t v = 0;
                             if (is_float && bits == 32u) {
                                 const float s = reinterpret_cast<const float *>(data)[idx];
-                                const float sc = s * 8388608.0f;
-                                v = sc >= 8388607.0f ? kMax24 : (sc <= -8388608.0f ? kMin24 : static_cast<int32_t>(std::lrintf(sc)));
+                                if (!std::isfinite(s)) {
+                                    v = 0;
+                                } else {
+                                    const float sc = std::clamp(s, -1.0f, 1.0f) * 8388608.0f;
+                                    v = sc >= 8388607.0f ? kMax24 : (sc <= -8388608.0f ? kMin24 : static_cast<int32_t>(std::lrintf(sc)));
+                                }
                             } else if (bits == 16u) {
                                 v = static_cast<int32_t>(reinterpret_cast<const int16_t *>(data)[idx]) * 256;
                             } else if (bits == 24u) {

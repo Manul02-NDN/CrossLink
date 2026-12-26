@@ -981,10 +981,13 @@ void Engine::Impl::tx_main() {
         if (c.source == AudioSource::TestGenerator) {
             gen.frame(f, raw.data());
         } else {
+            /* Zero-Silence Guarantee: always clear raw before reading so unused channels never hold stale samples */
+            std::memset(raw.data(), 0, raw.size() * sizeof(int32_t));
             (void)src.read(raw.data());
         }
         const PatchMap pm = owner->tx_patch().snapshot();
         Patchbay::apply(pm, raw.data(), src.src_ch, pcm.data(), CH, N, N);
+        for (auto &v : pcm) v = std::clamp<int32_t>(v, -8388608, 8388607);
         if (c.bit_depth == 16u) for (auto &v : pcm) v >>= 8;
         if (peak_reset_tx.exchange(false)) meter.reset_peaks();
         if (c.bit_depth == 16u) {
@@ -2180,6 +2183,14 @@ bool Engine::start(const EngineConfig &cfg_in) {
             I.tap_ok = I.tap.open_slot(CL_SHM_BROADCAST_TAP, true);
             if (I.tap_ok) {
                 ClBroadcastTapBlock *tb = I.tap.block();
+                /* Zero-Silence Guarantee on Slot 3 Broadcast Tap: reset write_frame_seq before publishing
+                   host_pid/heartbeat so live readers (e.g. obs-lanvid) keeping the mapping open never replay
+                   stale frames from a previous Engine session. */
+                tb->host_heartbeat_ns.store(0, std::memory_order_release);
+                tb->write_frame_seq.store(0u, std::memory_order_release);
+                for (uint32_t g = 0u; g < CL_TAP_MAX_CH / 64u; ++g) {
+                    tb->active_ch_mask[g].store(0ULL, std::memory_order_relaxed);
+                }
                 tb->sample_rate.store(c.sample_rate, std::memory_order_relaxed);
                 tb->active_channels.store(c.rx_active() ? c.channels : 2u, std::memory_order_relaxed);
                 tb->host_pid.store(pid, std::memory_order_release);
@@ -2202,7 +2213,12 @@ bool Engine::start(const EngineConfig &cfg_in) {
         a.channels = iem_only_phys ? std::max<uint16_t>(2u, c.physical_channels) : c.physical_channels;
         a.frames_per_callback = iem_only_phys ? 24u : c.frame_size();
         a.input = c.tx_active() && c.source == AudioSource::Physical;
-        a.output = (c.rx_active() && c.sink == AudioSink::Physical) || iem_only_phys;
+        /* Feedback Loop Guard: in Duplex mode, capturing Windows default render Loopback while simultaneously
+           playing RX into the same default render device causes instant 0 dBFS digital feedback screech! */
+        const bool loopback_self_loop = (c.tx_active() && c.source == AudioSource::Loopback &&
+                                         c.rx_active() && c.sink == AudioSink::Physical && !iem_only_phys &&
+                                         c.physical_device.empty());
+        a.output = ((c.rx_active() && c.sink == AudioSink::Physical) || iem_only_phys) && !loopback_self_loop;
         a.loopback = c.tx_active() && c.source == AudioSource::Loopback;
         a.defer_output_dma = true;
         a.backend = c.physical_backend;

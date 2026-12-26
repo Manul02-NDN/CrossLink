@@ -54,15 +54,23 @@ std::string narrow(const wchar_t *w, int n) {
 
 class D2dCanvas final : public Canvas {
 public:
+    ID2D1Factory *factory = nullptr;
     ID2D1RenderTarget *rt = nullptr;
     ID2D1SolidColorBrush *brush = nullptr;
+    ID2D1StrokeStyle *round_stroke = nullptr;
     IDWriteTextFormat *fmt[5] = {};
 
-    bool init_text(IDWriteFactory *dw) {
+    bool init_text(IDWriteFactory *dw, ID2D1Factory *d2d_fac = nullptr) {
+        factory = d2d_fac;
+        if (factory != nullptr && round_stroke == nullptr) {
+            D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+                D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+            factory->CreateStrokeStyle(sp, nullptr, 0, &round_stroke);
+        }
         const struct { const wchar_t *face; float size; DWRITE_FONT_WEIGHT w; } spec[5] = {
-            { L"Segoe UI", 12.0f, DWRITE_FONT_WEIGHT_NORMAL },  { L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_NORMAL },
-            { L"Segoe UI", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD }, { L"Segoe UI", 18.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD },
-            { L"Consolas", 12.0f, DWRITE_FONT_WEIGHT_NORMAL } };
+            { L"Segoe UI", 11.2f, DWRITE_FONT_WEIGHT_MEDIUM },  { L"Segoe UI", 12.2f, DWRITE_FONT_WEIGHT_NORMAL },
+            { L"Segoe UI", 12.8f, DWRITE_FONT_WEIGHT_SEMI_BOLD }, { L"Segoe UI", 17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD },
+            { L"Consolas", 11.2f, DWRITE_FONT_WEIGHT_NORMAL } };
         for (int i = 0; i < 5; ++i) {
             if (FAILED(dw->CreateTextFormat(spec[i].face, nullptr, spec[i].w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, spec[i].size, L"en-us", &fmt[i])))
                 return false;
@@ -77,7 +85,10 @@ public:
         }
         return true;
     }
-    void release_text() { for (auto &f : fmt) safe_release(f); }
+    void release_text() {
+        for (auto &f : fmt) safe_release(f);
+        safe_release(round_stroke);
+    }
 
     static float snap(float v) noexcept { return std::floor(v + 0.5f); }
     void color(Color c) { brush->SetColor(D2D1::ColorF(c.r, c.g, c.b, c.a)); }
@@ -101,6 +112,107 @@ public:
     void stroke_rounded(const Rect &r, float radius, Color c, float w) override {
         color(c);
         rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(snap(r.x) + 0.5f, snap(r.y) + 0.5f, snap(r.x + r.w) - 0.5f, snap(r.y + r.h) - 0.5f), radius, radius), brush, w);
+    }
+    void fill_gradient_v(const Rect &r, float radius, Color top, Color bot) override {
+        if (r.w <= 0.0f || r.h <= 0.0f || rt == nullptr) return;
+        D2D1_GRADIENT_STOP stops[2] = {
+            { 0.0f, D2D1::ColorF(top.r, top.g, top.b, top.a) },
+            { 1.0f, D2D1::ColorF(bot.r, bot.g, bot.b, bot.a) }
+        };
+        ID2D1GradientStopCollection *gsc = nullptr;
+        ID2D1LinearGradientBrush *lgb = nullptr;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &gsc))) {
+            if (SUCCEEDED(rt->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(r.x, r.y), D2D1::Point2F(r.x, r.y + r.h)),
+                    gsc, &lgb))) {
+                const float rad = (radius < std::min(r.w, r.h) * 0.5f) ? radius : (std::min(r.w, r.h) * 0.5f);
+                rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(snap(r.x), snap(r.y), snap(r.x + r.w), snap(r.y + r.h)), rad, rad), lgb);
+                lgb->Release();
+            }
+            gsc->Release();
+        }
+    }
+    void fill_shadow(const Rect &r, float radius, float blur_px, float offset_y, float alpha) override {
+        if (r.w <= 0.0f || r.h <= 0.0f || alpha <= 0.0f || rt == nullptr) return;
+        const int layers = 4;
+        for (int i = layers; i >= 1; --i) {
+            const float exp = blur_px * (static_cast<float>(i) / static_cast<float>(layers));
+            const float a = alpha * (1.0f - static_cast<float>(i - 1) / static_cast<float>(layers + 1)) * 0.32f;
+            color({ 0.0f, 0.0f, 0.0f, a });
+            rt->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(r.x - exp, r.y - exp * 0.4f + offset_y, r.x + r.w + exp, r.y + r.h + exp + offset_y), radius + exp * 0.4f, radius + exp * 0.4f), brush);
+        }
+    }
+    void fill_circle(float cx, float cy, float rad, Color c) override {
+        if (rad <= 0.0f || c.a <= 0.0f || rt == nullptr) return;
+        color(c);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), brush);
+    }
+    void stroke_circle(float cx, float cy, float rad, Color c, float w) override {
+        if (rad <= 0.0f || c.a <= 0.0f || rt == nullptr) return;
+        color(c);
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rad, rad), brush, w, round_stroke);
+    }
+    void draw_icon(Icon ic, const Rect &r, Color c) override {
+        if (ic == Icon::None || rt == nullptr || c.a <= 0.0f) return;
+        color(c);
+        const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
+        const float s = std::min(r.w, r.h) * 0.36f;
+        switch (ic) {
+        case Icon::Headphones: {
+            const float ar = s * 0.92f;
+            if (factory) {
+                ID2D1PathGeometry *pg = nullptr;
+                if (SUCCEEDED(factory->CreatePathGeometry(&pg))) {
+                    ID2D1GeometrySink *sk = nullptr;
+                    if (SUCCEEDED(pg->Open(&sk))) {
+                        sk->BeginFigure(D2D1::Point2F(cx - ar, cy + s * 0.15f), D2D1_FIGURE_BEGIN_HOLLOW);
+                        sk->AddArc(D2D1::ArcSegment(D2D1::Point2F(cx + ar, cy + s * 0.15f), D2D1::SizeF(ar, ar * 0.95f),
+                                                    0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+                        sk->EndFigure(D2D1_FIGURE_END_OPEN);
+                        sk->Close();
+                        sk->Release();
+                    }
+                    rt->DrawGeometry(pg, brush, 1.5f, round_stroke);
+                    pg->Release();
+                }
+            }
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - ar - 1.2f, cy + s * 0.05f, cx - ar + 2.6f, cy + s * 0.95f), 1.4f, 1.4f), brush);
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx + ar - 2.6f, cy + s * 0.05f, cx + ar + 1.2f, cy + s * 0.95f), 1.4f, 1.4f), brush);
+            break;
+        }
+        case Icon::Lock:
+        case Icon::Unlock: {
+            const float bw = s * 1.3f, bh = s * 0.95f;
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - bw * 0.5f, cy - 0.5f, cx + bw * 0.5f, cy + bh), 1.6f, 1.6f), brush, 1.3f);
+            const float sh = s * 0.44f;
+            rt->DrawLine(D2D1::Point2F(cx - sh, cy - 0.5f), D2D1::Point2F(cx - sh, cy - s * 0.65f), brush, 1.3f, round_stroke);
+            rt->DrawLine(D2D1::Point2F(cx - sh, cy - s * 0.65f), D2D1::Point2F(cx + sh, cy - s * 0.65f), brush, 1.3f, round_stroke);
+            if (ic == Icon::Lock) rt->DrawLine(D2D1::Point2F(cx + sh, cy - s * 0.65f), D2D1::Point2F(cx + sh, cy - 0.5f), brush, 1.3f, round_stroke);
+            break;
+        }
+        case Icon::Grip:
+            for (int row = -1; row <= 1; ++row)
+                for (int col = 0; col < 2; ++col)
+                    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 2.0f + col * 4.0f, cy + row * 3.5f), 1.1f, 1.1f), brush);
+            break;
+        case Icon::Detach: {
+            const float d = s * 0.75f;
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - d, cy - d * 0.45f, cx + d * 0.45f, cy + d), 1.5f, 1.5f), brush, 1.25f);
+            rt->DrawLine(D2D1::Point2F(cx - 0.5f, cy + 0.5f), D2D1::Point2F(cx + d, cy - d), brush, 1.35f, round_stroke);
+            rt->DrawLine(D2D1::Point2F(cx + d * 0.25f, cy - d), D2D1::Point2F(cx + d, cy - d), brush, 1.35f, round_stroke);
+            rt->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx + d, cy - d * 0.25f), brush, 1.35f, round_stroke);
+            break;
+        }
+        case Icon::Mono:
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.72f, s * 0.72f), brush, 1.4f);
+            break;
+        case Icon::Stereo:
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx - s * 0.42f, cy), s * 0.62f, s * 0.62f), brush, 1.35f);
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx + s * 0.42f, cy), s * 0.62f, s * 0.62f), brush, 1.35f);
+            break;
+        default: break;
+        }
     }
     void push_clip(const Rect &r) override {
         rt->PushAxisAlignedClip(D2D1::RectF(snap(r.x), snap(r.y), snap(r.x + r.w), snap(r.y + r.h)), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -135,21 +247,20 @@ public:
     }
 };
 
-struct App {
+struct App;
+
+struct WindowState {
+    App *app = nullptr;
     HWND hwnd = nullptr;
-    ID2D1Factory *d2d = nullptr;
-    IDWriteFactory *dw = nullptr;
     ID2D1HwndRenderTarget *rt = nullptr;
     D2dCanvas canvas;
-    std::unique_ptr<Engine> engine;
     std::unique_ptr<StudioUi> ui;
     float dpi = 96.0f;
     bool hovering_ctl = false;
     bool tracking_leave = false;
-    std::atomic<bool> quit{ false };
-    std::thread ticker;
+    bool is_main = false;
 
-    bool make_target() {
+    bool make_target(ID2D1Factory *d2d, IDWriteFactory *dw) {
         if (rt != nullptr) return true;
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -177,19 +288,43 @@ struct App {
         safe_release(rt);
         canvas.rt = nullptr;
     }
-    void paint() {
-        if (!make_target()) return;
+    void paint(ID2D1Factory *d2d, IDWriteFactory *dw) {
+        if (!make_target(d2d, dw) || !ui) return;
         rt->BeginDraw();
-        const float s = ui ? ui->ui_scale() : 1.0f;
+        const float s = ui->ui_scale();
         rt->SetTransform(D2D1::Matrix3x2F::Scale(s, s));
         ui->draw(canvas);
         if (rt->EndDraw() == D2DERR_RECREATE_TARGET) drop_target();
     }
     void resize(UINT w, UINT h) {
         if (rt != nullptr) rt->Resize(D2D1::SizeU(w, h));
-        ui->layout(static_cast<float>(w) * 96.0f / dpi, static_cast<float>(h) * 96.0f / dpi);
+        if (ui) ui->layout(static_cast<float>(w) * 96.0f / dpi, static_cast<float>(h) * 96.0f / dpi);
     }
-    float dip(LPARAM v) const { return static_cast<float>(static_cast<short>(v)) * 96.0f / dpi; }
+    float dip(int v) const { return static_cast<float>(v) * 96.0f / dpi; }
+};
+
+struct App {
+    ID2D1Factory *d2d = nullptr;
+    IDWriteFactory *dw = nullptr;
+    std::unique_ptr<Engine> engine;
+    WindowState main_win;
+    std::vector<std::unique_ptr<WindowState>> detached;
+    std::atomic<bool> quit{ false };
+    std::thread ticker;
+    HINSTANCE hinst = nullptr;
+    const wchar_t *wnd_class = L"CrossLinkStudioV2";
+
+    void apply_dark_titlebar(HWND h) const {
+        if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
+            using SetAttr = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+            if (auto f = reinterpret_cast<SetAttr>(reinterpret_cast<void *>(GetProcAddress(dwm, "DwmSetWindowAttribute")))) {
+                const BOOL on = TRUE;
+                f(h, 20, &on, sizeof(on));
+            }
+        }
+    }
+
+    void spawn_detached_window(StudioTab tab);
 };
 App *g_app = nullptr;
 
@@ -204,117 +339,233 @@ bool detect_windows_light_theme() {
     return false;
 }
 
+struct MonitorPick {
+    HMONITOR primary = nullptr;
+    RECT target{};
+    bool found_secondary = false;
+};
+
+BOOL CALLBACK enum_monitors_proc(HMONITOR mon, HDC, LPRECT rc, LPARAM lp) {
+    auto *mp = reinterpret_cast<MonitorPick *>(lp);
+    if (mp && mon != mp->primary && !mp->found_secondary && rc) {
+        mp->target = *rc;
+        mp->found_secondary = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void App::spawn_detached_window(StudioTab tab) {
+    auto ws = std::make_unique<WindowState>();
+    ws->app = this;
+    ws->is_main = false;
+    if (!ws->canvas.init_text(dw, d2d)) return;
+    ws->ui = std::make_unique<StudioUi>(*engine);
+    ws->ui->set_system_light(detect_windows_light_theme());
+    ws->ui->set_tab(tab);
+    ws->ui->set_detach_handler([this](StudioTab t) { this->spawn_detached_window(t); });
+
+    const UINT sys_dpi = GetDpiForSystem();
+    ws->dpi = static_cast<float>(sys_dpi);
+    int w = MulDiv(1180, static_cast<int>(sys_dpi), 96);
+    int h = MulDiv(760, static_cast<int>(sys_dpi), 96);
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+
+    MonitorPick mp{};
+    mp.primary = MonitorFromWindow(main_win.hwnd, MONITOR_DEFAULTTOPRIMARY);
+    EnumDisplayMonitors(nullptr, nullptr, enum_monitors_proc, reinterpret_cast<LPARAM>(&mp));
+    if (mp.found_secondary) {
+        const int mw = mp.target.right - mp.target.left;
+        const int mh = mp.target.bottom - mp.target.top;
+        x = mp.target.left + (mw > w ? (mw - w) / 2 : 24);
+        y = mp.target.top + (mh > h ? (mh - h) / 2 : 24);
+    } else if (main_win.hwnd != nullptr) {
+        RECT mr{};
+        GetWindowRect(main_win.hwnd, &mr);
+        const int off = static_cast<int>(detached.size() + 1) * 36;
+        x = mr.left + off;
+        y = mr.top + off;
+    }
+
+    const wchar_t *tab_title = L"CrossLink Studio — Detached Window";
+    if (tab == StudioTab::Routing) tab_title = L"CrossLink Studio — Channel Matrix Pro (Detached)";
+    else if (tab == StudioTab::Devices) tab_title = L"CrossLink Studio — Audio Devices (Detached)";
+    else if (tab == StudioTab::Server) tab_title = L"CrossLink Studio — Server & Cluster (Detached)";
+    else if (tab == StudioTab::Transport) tab_title = L"CrossLink Studio — Link & Transport (Detached)";
+
+    ws->hwnd = CreateWindowExW(0, wnd_class, tab_title, WS_OVERLAPPEDWINDOW, x, y, w, h,
+                               nullptr, nullptr, hinst, ws.get());
+    if (ws->hwnd == nullptr) {
+        ws->canvas.release_text();
+        return;
+    }
+    ws->dpi = static_cast<float>(GetDpiForWindow(ws->hwnd));
+    apply_dark_titlebar(ws->hwnd);
+    ShowWindow(ws->hwnd, SW_SHOWDEFAULT);
+    RECT rc{};
+    GetClientRect(ws->hwnd, &rc);
+    ws->resize(static_cast<UINT>(rc.right), static_cast<UINT>(rc.bottom));
+    detached.push_back(std::move(ws));
+}
+
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    App *a = g_app;
+    if (m == WM_NCCREATE) {
+        const auto *cs = reinterpret_cast<const CREATESTRUCTW *>(lp);
+        SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return DefWindowProcW(h, m, wp, lp);
+    }
+    auto *ws = reinterpret_cast<WindowState *>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    App *a = ws ? ws->app : g_app;
     switch (m) {
     case WM_APP:
-        if (a != nullptr && a->ui) { a->ui->tick(); InvalidateRect(h, nullptr, FALSE); }
+        if (ws != nullptr && ws->ui) {
+            ws->ui->tick();
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        if (ws != nullptr && ws->is_main && a != nullptr) {
+            for (auto &dw_win : a->detached) {
+                if (dw_win && dw_win->hwnd && dw_win->ui) {
+                    dw_win->ui->tick();
+                    InvalidateRect(dw_win->hwnd, nullptr, FALSE);
+                }
+            }
+        }
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(h, &ps);
-        if (a != nullptr && a->ui) a->paint();
+        if (ws != nullptr && a != nullptr && ws->ui) ws->paint(a->d2d, a->dw);
         EndPaint(h, &ps);
         return 0;
     }
     case WM_ERASEBKGND: return 1;
     case WM_SIZE:
-        if (a != nullptr && a->ui) a->resize(LOWORD(lp), HIWORD(lp));
+        if (ws != nullptr && ws->ui) ws->resize(LOWORD(lp), HIWORD(lp));
         return 0;
     case WM_DPICHANGED: {
-        if (a != nullptr) {
-            a->dpi = static_cast<float>(HIWORD(wp));
-            a->drop_target();
+        if (ws != nullptr) {
+            ws->dpi = static_cast<float>(HIWORD(wp));
+            ws->drop_target();
             const RECT *r = reinterpret_cast<const RECT *>(lp);
             SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
         return 0;
     }
     case WM_SETTINGCHANGE:
-        if (a != nullptr && a->ui) {
-            a->ui->set_system_light(detect_windows_light_theme());
+        if (ws != nullptr && ws->ui) {
+            ws->ui->set_system_light(detect_windows_light_theme());
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     case WM_GETMINMAXINFO: {
         auto *mm = reinterpret_cast<MINMAXINFO *>(lp);
-        const float s = a != nullptr ? a->dpi / 96.0f : 1.0f;
-        mm->ptMinTrackSize.x = static_cast<LONG>(1120 * s);
-        mm->ptMinTrackSize.y = static_cast<LONG>(720 * s);
+        const float s = ws != nullptr ? ws->dpi / 96.0f : 1.0f;
+        mm->ptMinTrackSize.x = static_cast<LONG>((ws && !ws->is_main ? 860 : 1120) * s);
+        mm->ptMinTrackSize.y = static_cast<LONG>((ws && !ws->is_main ? 580 : 720) * s);
         return 0;
     }
     case WM_MOUSEMOVE:
-        if (a != nullptr && a->ui) {
-            if (!a->tracking_leave) {
+        if (ws != nullptr && ws->ui) {
+            if (!ws->tracking_leave) {
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
                 TrackMouseEvent(&tme);
-                a->tracking_leave = true;
+                ws->tracking_leave = true;
             }
-            const float sc = a->ui->ui_scale();
-            a->hovering_ctl = a->ui->pointer_move(a->dip(GET_X_LPARAM(lp)) / sc, a->dip(GET_Y_LPARAM(lp)) / sc);
+            const float sc = ws->ui->ui_scale();
+            ws->hovering_ctl = ws->ui->pointer_move(ws->dip(GET_X_LPARAM(lp)) / sc, ws->dip(GET_Y_LPARAM(lp)) / sc);
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     case WM_MOUSELEAVE:
-        if (a != nullptr && a->ui) {
-            a->tracking_leave = false;
-            a->hovering_ctl = false;
-            a->ui->pointer_leave();
+        if (ws != nullptr && ws->ui) {
+            ws->tracking_leave = false;
+            ws->hovering_ctl = false;
+            ws->ui->pointer_leave();
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     case WM_SETCURSOR:
-        if (a != nullptr && LOWORD(lp) == HTCLIENT) {
-            SetCursor(LoadCursorA(nullptr, a->hovering_ctl ? IDC_HAND : IDC_ARROW));
+        if (ws != nullptr && ws->ui && LOWORD(lp) == HTCLIENT) {
+            LPCSTR cid = IDC_ARROW;
+            if (ws->ui->cursor_shape() == CursorShape::SizeWE) cid = IDC_SIZEWE;
+            else if (ws->ui->cursor_shape() == CursorShape::Hand || ws->hovering_ctl) cid = IDC_HAND;
+            SetCursor(LoadCursorA(nullptr, cid));
             return TRUE;
         }
         break;
     case WM_LBUTTONDOWN:
-        if (a != nullptr && a->ui) {
-            const float sc = a->ui->ui_scale();
-            const float lx = a->dip(GET_X_LPARAM(lp)) / sc, ly = a->dip(GET_Y_LPARAM(lp)) / sc;
-            a->ui->pointer_down(lx, ly);
-            a->ui->click(lx, ly);
+        if (ws != nullptr && ws->ui) {
+            const float sc = ws->ui->ui_scale();
+            const float lx = ws->dip(GET_X_LPARAM(lp)) / sc, ly = ws->dip(GET_Y_LPARAM(lp)) / sc;
+            ws->ui->pointer_down(lx, ly);
+            ws->ui->click(lx, ly);
             InvalidateRect(h, nullptr, FALSE);
         }
         SetFocus(h);
         return 0;
     case WM_LBUTTONUP:
-        if (a != nullptr && a->ui) {
-            const float sc = a->ui->ui_scale();
-            a->ui->pointer_up(a->dip(GET_X_LPARAM(lp)) / sc, a->dip(GET_Y_LPARAM(lp)) / sc);
+        if (ws != nullptr && ws->ui) {
+            const float sc = ws->ui->ui_scale();
+            ws->ui->pointer_up(ws->dip(GET_X_LPARAM(lp)) / sc, ws->dip(GET_Y_LPARAM(lp)) / sc);
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     case WM_RBUTTONDOWN:
-        if (a != nullptr && a->ui) {
-            const float sc = a->ui->ui_scale();
-            a->ui->right_click(a->dip(LOWORD(lp)) / sc, a->dip(HIWORD(lp)) / sc);
+        if (ws != nullptr && ws->ui) {
+            const float sc = ws->ui->ui_scale();
+            ws->ui->right_click(ws->dip(GET_X_LPARAM(lp)) / sc, ws->dip(GET_Y_LPARAM(lp)) / sc);
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     case WM_MOUSEWHEEL:
-        if (a != nullptr && a->ui) {
-            POINT pt{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+        if (ws != nullptr && ws->ui) {
+            POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             ScreenToClient(h, &pt);
-            const float sc = a->ui->ui_scale();
+            const float sc = ws->ui->ui_scale();
             const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<float>(WHEEL_DELTA);
-            a->ui->scroll_wheel(a->dip(pt.x) / sc, a->dip(pt.y) / sc, delta);
+            ws->ui->scroll_wheel(ws->dip(pt.x) / sc, ws->dip(pt.y) / sc, delta);
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     case WM_CHAR:
-        if (a != nullptr && a->ui) {
+        if (ws != nullptr && ws->ui) {
             const wchar_t ch = static_cast<wchar_t>(wp);
-            if (ch == L'\b') a->ui->key_backspace();
-            else if (ch == L'\r') a->ui->key_enter();
-            else if (ch == 27) a->ui->key_escape();
-            else if (ch >= 32) a->ui->key_text(narrow(&ch, 1));
+            if (ch == L'\b') ws->ui->key_backspace();
+            else if (ch == L'\r') ws->ui->key_enter();
+            else if (ch == 27) ws->ui->key_escape();
+            else if (ch >= 32) ws->ui->key_text(narrow(&ch, 1));
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     case WM_DESTROY:
-        PostQuitMessage(0);
+        if (ws != nullptr && ws->is_main) {
+            if (a != nullptr) {
+                auto subs = std::move(a->detached);
+                a->detached.clear();
+                for (auto &dw_win : subs) {
+                    if (dw_win && dw_win->hwnd) {
+                        HWND sh = dw_win->hwnd;
+                        dw_win->hwnd = nullptr;
+                        DestroyWindow(sh);
+                    }
+                    if (dw_win) {
+                        dw_win->drop_target();
+                        dw_win->canvas.release_text();
+                    }
+                }
+            }
+            PostQuitMessage(0);
+        } else if (ws != nullptr && a != nullptr) {
+            ws->drop_target();
+            ws->canvas.release_text();
+            ws->hwnd = nullptr;
+            for (auto it = a->detached.begin(); it != a->detached.end(); ++it) {
+                if (it->get() == ws) {
+                    a->detached.erase(it);
+                    break;
+                }
+            }
+        }
         return 0;
     default: break;
     }
@@ -385,7 +636,7 @@ int snapshot(const char *path, double seconds, int argc, char **argv) {
         rt->BindDC(mem, &rc);
         rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &cv.brush);
         cv.rt = rt;
-        ok = cv.init_text(dw);
+        ok = cv.init_text(dw, d2d);
         rt->BeginDraw();
         ui.draw(cv);
         ok = ok && SUCCEEDED(rt->EndDraw());
@@ -424,43 +675,40 @@ int main(int argc, char **argv) {
 
     App app;
     g_app = &app;
+    app.hinst = GetModuleHandleW(nullptr);
+    app.main_win.app = &app;
+    app.main_win.is_main = true;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &app.d2d))) return 1;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown **>(&app.dw)))) return 1;
-    if (!app.canvas.init_text(app.dw)) return 1;
+    if (!app.main_win.canvas.init_text(app.dw, app.d2d)) return 1;
     app.engine = std::make_unique<Engine>();
     FabricDiscoveryAgent fabric_agent;
     fabric_agent.start();
-    app.ui = std::make_unique<StudioUi>(*app.engine);
-    app.ui->set_system_light(detect_windows_light_theme());
+    app.main_win.ui = std::make_unique<StudioUi>(*app.engine);
+    app.main_win.ui->set_system_light(detect_windows_light_theme());
+    app.main_win.ui->set_detach_handler([&app](StudioTab tab) { app.spawn_detached_window(tab); });
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = wndproc;
-    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hInstance = app.hinst;
     wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"CrossLinkStudioV2";
+    wc.lpszClassName = app.wnd_class;
     wc.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
     RegisterClassExW(&wc);
     const UINT sys_dpi = GetDpiForSystem();
-    app.dpi = static_cast<float>(sys_dpi);
+    app.main_win.dpi = static_cast<float>(sys_dpi);
     const int w = MulDiv(1440, static_cast<int>(sys_dpi), 96), h = MulDiv(900, static_cast<int>(sys_dpi), 96);
-    app.hwnd = CreateWindowExW(0, wc.lpszClassName, L"CrossLink Studio — ULAC-256 Edition", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, w, h,
-                               nullptr, nullptr, wc.hInstance, nullptr);
-    if (app.hwnd == nullptr) return 1;
-    app.dpi = static_cast<float>(GetDpiForWindow(app.hwnd));
-    /* dark title bar (DWMWA_USE_IMMERSIVE_DARK_MODE = 20), best effort without linking dwmapi */
-    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
-        using SetAttr = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
-        if (auto f = reinterpret_cast<SetAttr>(reinterpret_cast<void *>(GetProcAddress(dwm, "DwmSetWindowAttribute")))) {
-            const BOOL on = TRUE;
-            f(app.hwnd, 20, &on, sizeof(on));
-        }
-    }
-    ShowWindow(app.hwnd, SW_SHOWDEFAULT);
+    app.main_win.hwnd = CreateWindowExW(0, wc.lpszClassName, L"CrossLink Studio — ULAC-256 Edition", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, w, h,
+                                        nullptr, nullptr, wc.hInstance, &app.main_win);
+    if (app.main_win.hwnd == nullptr) return 1;
+    app.main_win.dpi = static_cast<float>(GetDpiForWindow(app.main_win.hwnd));
+    app.apply_dark_titlebar(app.main_win.hwnd);
+    ShowWindow(app.main_win.hwnd, SW_SHOWDEFAULT);
     RECT rc;
-    GetClientRect(app.hwnd, &rc);
-    app.resize(static_cast<UINT>(rc.right), static_cast<UINT>(rc.bottom));
-    HWND hw = app.hwnd;
+    GetClientRect(app.main_win.hwnd, &rc);
+    app.main_win.resize(static_cast<UINT>(rc.right), static_cast<UINT>(rc.bottom));
+    HWND hw = app.main_win.hwnd;
     app.ticker = std::thread([&app, hw] {
         HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         LARGE_INTEGER due;
@@ -481,8 +729,8 @@ int main(int argc, char **argv) {
     app.ticker.join();
     fabric_agent.stop();
     app.engine->stop();
-    app.drop_target();
-    app.canvas.release_text();
+    app.main_win.drop_target();
+    app.main_win.canvas.release_text();
     safe_release(app.dw);
     safe_release(app.d2d);
     return 0;

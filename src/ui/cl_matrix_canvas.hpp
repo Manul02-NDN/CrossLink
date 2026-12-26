@@ -74,6 +74,9 @@ public:
     void set_stereo_pairs(bool on) { stereo_pairs_ = on; rebuild_axes(); }
     void set_density(ClMatrixDensity d) noexcept { density_ = d; }
     void set_loop_guard(bool on) noexcept { loop_guard_ = on; }
+    void set_show_toolbar(bool show) noexcept { show_toolbar_ = show; }
+    void tick_visuals(float dt_sec = 1.0f / 60.0f);
+    void set_meter_levels(const int16_t *db10, size_t count);
 
     bool active_only() const noexcept { return active_only_; }
     bool stereo_pairs() const noexcept { return stereo_pairs_; }
@@ -147,6 +150,8 @@ private:
 
     float scroll_x_ = 0.0f;
     float scroll_y_ = 0.0f;
+    float target_scroll_x_ = 0.0f;
+    float target_scroll_y_ = 0.0f;
     int   hover_r_  = -1;
     int   hover_c_  = -1;
     uint32_t sel_s_ = 0u;
@@ -157,8 +162,20 @@ private:
     int  drag_c0_          = -1;
     bool dragging_minimap_ = false;
     bool ctx_open_         = false;
+    bool show_toolbar_     = true;
     uint32_t action_cnt_   = 0u;
+    float hover_px_        = -1.0f;
+    float hover_py_        = -1.0f;
+    float anim_phase_      = 0.0f;
     std::string status_formula_;
+
+    struct PulseRing {
+        int   r   = 0;
+        int   c   = 0;
+        float age = 0.0f; /* 0..1 over 0.36s */
+    };
+    std::vector<PulseRing> pulses_;
+    std::array<float, 64u> meter_db_{};
 
     std::vector<ClMatrixGroup> src_groups_;
     std::vector<ClMatrixGroup> dst_groups_;

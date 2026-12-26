@@ -16,6 +16,7 @@
 #include "crosslink/cl_shm_map.hpp"
 
 #include <avrt.h>
+#include <mmsystem.h>
 #include <olectl.h>
 
 #include <algorithm>
@@ -36,7 +37,7 @@ static const CLSID CLSID_LegacyLanVidAsio = { 0x8b9f1c2d, 0x4e5a, 0x4b7c, { 0x9d
 static const char *kDriverName      = "CrossLink ASIO (ULAC-256)";
 static const char *kClsidStr        = "{3CB10CA0-2ABF-4844-96D9-44E98ECC55D5}";
 static const char *kLegacyClClsid   = "{9C4E2A1B-7D3F-4E8A-B15C-2D8E4F6A7B90}";
-static const char *kLegacyClName    = "CrossLink Virtual ASIO";
+static const char *kLegacyClName    = "CrossLink ASIO 64 (Matrix)";
 static const char *kLegacyLvClsid   = "{8B9F1C2D-4E5A-4B7C-9D1E-6F2A3B4C5D6E}";
 static const char *kLegacyLvName    = "LanVid Virtual ASIO";
 
@@ -103,12 +104,13 @@ public:
     }
 
     ASIOBool init(void *) override {
+        /* Multi-Probe Safe: NEVER mutate live SHM streaming fields (driver_channels / tx / heartbeat)
+           during init(), so background probe instances from VB-Audio Matrix never disturb an active stream! */
         if (!bus_.open(nullptr, true)) { set_err("CrossLink SHM bus could not be opened"); return ASIOFalse; }
         (void)tap_.open_slot(CL_SHM_BROADCAST_TAP, false);
         h_ = bus_.header();
-        h_->driver_channels.store(static_cast<uint32_t>(ch_count_), std::memory_order_release);
         const uint32_t er = h_->sample_rate.load(std::memory_order_acquire);
-        if (engine_alive(*h_, qpc_ns()) && (er == 48000u || er == 96000u)) rate_ = er;
+        if (engine_alive(*h_, qpc_ns()) && (er == 44100u || er == 48000u || er == 96000u)) rate_ = er;
         return ASIOTrue;
     }
     void getDriverName(char *name) override { std::snprintf(name, 32, "%s", drv_name_); }
@@ -134,7 +136,13 @@ public:
         stop_.store(true);
         if (th_.joinable()) th_.join();
         running_.store(false);
-        if (h_ != nullptr) h_->driver_io_running.fetch_and(~1u, std::memory_order_acq_rel);
+        if (h_ != nullptr) {
+            /* Zero-Silence Guarantee: immediately clear heartbeat & flush TX ring so CrossLinkEngine
+               never loops stale samples after Fairlight Live / VB-Matrix stops ASIO! */
+            h_->driver_io_running.fetch_and(~1u, std::memory_order_acq_rel);
+            h_->driver_heartbeat_ns.store(0, std::memory_order_release);
+            h_->tx.read_pos.store(h_->tx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+        }
         return ASE_OK;
     }
     ASIOError getChannels(long *in, long *out) override {
@@ -155,16 +163,20 @@ public:
         if (gran != nullptr) *gran = -1; /* powers of two */
         return ASE_OK;
     }
-    ASIOError canSampleRate(ASIOSampleRate r) override { return (r == 48000.0 || r == 96000.0) ? ASE_OK : ASE_NoClock; }
+    ASIOError canSampleRate(ASIOSampleRate r) override {
+        return (r == 44100.0 || r == 48000.0 || r == 96000.0) ? ASE_OK : ASE_NoClock;
+    }
     ASIOError getSampleRate(ASIOSampleRate *r) override {
         if (r == nullptr) return ASE_InvalidParameter;
-        *r = static_cast<double>(rate_.load());
+        *r = static_cast<double>(rate_.load(std::memory_order_acquire));
         return ASE_OK;
     }
     ASIOError setSampleRate(ASIOSampleRate r) override {
         if (r == 0.0) return ASE_OK;
-        if (r != 48000.0 && r != 96000.0) return ASE_NoClock;
-        rate_.store(static_cast<uint32_t>(r));
+        if (r != 44100.0 && r != 48000.0 && r != 96000.0) return ASE_NoClock;
+        const uint32_t nr = static_cast<uint32_t>(r);
+        if (rate_.load(std::memory_order_acquire) == nr) return ASE_OK; /* no-op if already at rate */
+        rate_.store(nr, std::memory_order_release);
         return ASE_OK;
     }
     ASIOError getClockSources(ASIOClockSource *c, long *n) override {
@@ -257,7 +269,16 @@ public:
         MessageBoxA(nullptr, msg, drv_name_, MB_OK | MB_ICONINFORMATION);
         return ASE_OK;
     }
-    ASIOError future(long, void *) override { return ASE_InvalidParameter; }
+    ASIOError future(long selector, void *) override {
+        switch (selector) {
+            case kAsioCanTimeInfo:
+            case kAsioCanTimeCode:
+            case kAsioCanReportOverload:
+                return ASE_SUCCESS;
+            default:
+                return ASE_InvalidParameter;
+        }
+    }
     ASIOError outputReady() override { return ASE_NotPresent; }
 
 private:
@@ -270,6 +291,8 @@ private:
     void set_err(const char *s) { std::snprintf(err_, sizeof(err_), "%s", s); }
 
     void io_main() {
+        timeBeginPeriod(1);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         DWORD task = 0;
         HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
         if (mm != nullptr) AvSetMmThreadPriority(mm, AVRT_PRIORITY_CRITICAL);
@@ -277,11 +300,10 @@ private:
         if (timer == nullptr) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
         const long B = bufsize_;
         const long C = ch_count_;
-        uint32_t rate = rate_.load();
+        const uint32_t rate = rate_.load(std::memory_order_acquire);
         int64_t t0 = qpc_ns();
         uint64_t cycles = 0u;
         long idx = 0;
-        bool reset_asked = false;
         ASIOTime tinfo{};
         while (!stop_.load(std::memory_order_acquire)) {
             const int64_t due = t0 + static_cast<int64_t>(static_cast<double>(cycles) * B * 1e9 / rate);
@@ -299,12 +321,8 @@ private:
                 h_->driver_io_frames.store(static_cast<uint32_t>(B), std::memory_order_relaxed);
                 clock_publish(h_->clock, pos_, due, static_cast<int64_t>(4294967296.0 * 1e9 / rate));
                 engine = engine_alive(*h_, now);
-                const uint32_t er = h_->sample_rate.load(std::memory_order_acquire);
-                if (engine && (er == 48000u || er == 96000u) && er != rate_.load() && !reset_asked && cb_->asioMessage != nullptr) {
-                    rate_.store(er);
-                    reset_asked = true;
-                    cb_->asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
-                }
+                /* Autonomous Clock Invariant: NEVER fire kAsioResetRequest into VB-Audio Matrix when
+                   CrossLinkEngine restarts or pauses! Keep ticking smoothly with silence until engine returns. */
             }
             if (engine) {
                 (void)ring_read(h_, h_->rx, static_cast<uint32_t>(C), static_cast<uint32_t>(B), [&](uint32_t c) -> int32_t * {
@@ -320,6 +338,11 @@ private:
                     if (in_map_[c] != nullptr) std::memset(in_map_[c]->b[idx], 0, static_cast<size_t>(B) * sizeof(int32_t));
                 if (h_ != nullptr) h_->rx.read_pos.store(h_->rx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
             }
+            /* Zero all host output buffers BEFORE bufferSwitch so any channel the DAW (Fairlight Live /
+               VB-Matrix) does not write to is guaranteed digital silence (0), never looping stale garbage! */
+            for (long c = 0; c < C; ++c) {
+                if (out_map_[c] != nullptr) std::memset(out_map_[c]->b[idx], 0, static_cast<size_t>(B) * sizeof(int32_t));
+            }
             cur_pos_.store(pos_, std::memory_order_release);
             cur_ns_.store(due, std::memory_order_release);
             if (time_info_) {
@@ -329,7 +352,7 @@ private:
                 tinfo.timeInfo.systemTime.hi = static_cast<unsigned long>(static_cast<uint64_t>(due) >> 32);
                 tinfo.timeInfo.systemTime.lo = static_cast<unsigned long>(static_cast<uint64_t>(due) & 0xFFFFFFFFu);
                 tinfo.timeInfo.sampleRate = static_cast<double>(rate);
-                tinfo.timeInfo.flags = kSystemTimeValid | kSamplePositionValid | kSampleRateValid;
+                tinfo.timeInfo.flags = kSystemTimeValid | kSamplePositionValid | kSampleRateValid | kSpeedValid;
                 cb_->bufferSwitchTimeInfo(&tinfo, idx, ASIOTrue);
             } else {
                 cb_->bufferSwitch(idx, ASIOTrue);
@@ -337,8 +360,12 @@ private:
             if (engine) {
                 for (long c = 0; c < C; ++c) {
                     int32_t *d = scratch_.data() + static_cast<size_t>(c) * static_cast<size_t>(B);
-                    if (out_map_[c] != nullptr) { const int32_t *p = out_map_[c]->b[idx]; for (long i = 0; i < B; ++i) d[i] = p[i] >> 8; }
-                    else std::memset(d, 0, static_cast<size_t>(B) * sizeof(int32_t));
+                    if (out_map_[c] != nullptr) {
+                        const int32_t *p = out_map_[c]->b[idx];
+                        for (long i = 0; i < B; ++i) d[i] = std::clamp<int32_t>(p[i] >> 8, -8388608, 8388607);
+                    } else {
+                        std::memset(d, 0, static_cast<size_t>(B) * sizeof(int32_t));
+                    }
                 }
                 ring_write(h_, h_->tx, static_cast<uint32_t>(C), static_cast<uint32_t>(B),
                            [&](uint32_t c) -> const int32_t * { return scratch_.data() + static_cast<size_t>(c) * static_cast<size_t>(B); });
@@ -349,6 +376,7 @@ private:
         }
         if (timer != nullptr) CloseHandle(timer);
         if (mm != nullptr) AvRevertMmThreadCharacteristics(mm);
+        timeEndPeriod(1);
     }
 
     const long ch_count_;
@@ -465,8 +493,13 @@ STDAPI DllRegisterServer() {
     if (set_str(HKEY_LOCAL_MACHINE, key, "CLSID", kClsidStr) != ERROR_SUCCESS) return SELFREG_E_CLASS;
     if (set_str(HKEY_LOCAL_MACHINE, key, "Description", kDriverName) != ERROR_SUCCESS) return SELFREG_E_CLASS;
 
-    /* 2. Redirect legacy 64-ch COM CLSIDs to CrossLinkAsioV2.dll (64x64 proxy) and remove duplicate ASIO list keys */
+    /* 2. Register 64x64 VB-Audio Matrix compatible profile ("CrossLink ASIO 64 (Matrix)") on the same SHM bus */
     (void)register_com_clsid(kLegacyClClsid, kLegacyClName, path);
+    std::snprintf(key, sizeof(key), "SOFTWARE\\ASIO\\%s", kLegacyClName);
+    (void)set_str(HKEY_LOCAL_MACHINE, key, "CLSID", kLegacyClClsid);
+    (void)set_str(HKEY_LOCAL_MACHINE, key, "Description", kLegacyClName);
+
+    /* 3. Keep legacy LanVid CLSID redirected for old projects without adding extra dropdown clutter */
     (void)register_com_clsid(kLegacyLvClsid, kLegacyLvName, path);
     RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO\\CrossLink Virtual ASIO");
     RegDeleteKeyA(HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO\\LanVid Virtual ASIO");

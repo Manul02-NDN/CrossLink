@@ -12,10 +12,14 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace crosslink::ui {
+
+class ClMatrixCanvas;
 
 struct Rect {
     float x = 0, y = 0, w = 0, h = 0;
@@ -33,6 +37,8 @@ struct Color {
 
 enum class Font : uint8_t { Small = 0, Normal = 1, Bold = 2, Big = 3, Mono = 4 };
 enum class Align : uint8_t { Left = 0, Center = 1, Right = 2 };
+enum class Icon : uint8_t { None = 0, Headphones, Lock, Unlock, Grip, Detach, Mono, Stereo, Check };
+enum class CursorShape : uint8_t { Arrow = 0, Hand = 1, SizeWE = 2 };
 enum class ThemeMode : uint8_t { Auto = 0, Light = 1, Dark = 2 };
 enum class UiLang : uint8_t { UA = 0, EN = 1 };
 enum class StudioTab : uint8_t { Routing = 0, Devices = 1, Server = 2, Transport = 3 };
@@ -82,6 +88,11 @@ public:
     virtual void text(const Rect &r, const std::string &s, Font f, Color c, Align a = Align::Left) = 0;
     virtual void fill_rounded(const Rect &r, float radius, Color c) { (void)radius; fill(r, c); }
     virtual void stroke_rounded(const Rect &r, float radius, Color c, float width = 1.0f) { (void)radius; stroke(r, c, width); }
+    virtual void fill_gradient_v(const Rect &r, float radius, Color top, Color /*bot*/) { fill_rounded(r, radius, top); }
+    virtual void fill_shadow(const Rect & /*r*/, float /*radius*/, float /*blur_px*/, float /*offset_y*/, float /*alpha*/) {}
+    virtual void fill_circle(float cx, float cy, float rad, Color c) { fill_rounded({ cx - rad, cy - rad, rad * 2.f, rad * 2.f }, rad, c); }
+    virtual void stroke_circle(float cx, float cy, float rad, Color c, float width = 1.2f) { stroke_rounded({ cx - rad, cy - rad, rad * 2.f, rad * 2.f }, rad, c, width); }
+    virtual void draw_icon(Icon /*ic*/, const Rect & /*r*/, Color /*c*/) {}
     virtual void push_clip(const Rect &r) { (void)r; }
     virtual void pop_clip() {}
     virtual void fill_many(const Rect *rs, size_t n, Color c) {
@@ -101,6 +112,7 @@ struct Control {
     int zone = 0; /* 1 = topbar, 2 = main content, 3 = popup overlay */
     float radius = 8.0f;
     Rect rect;
+    Icon icon = Icon::None;
     std::function<void()> action;
     std::function<bool()> active;
     std::function<bool()> enabled;
@@ -118,6 +130,12 @@ struct DropdownPopup {
 class StudioUi {
 public:
     explicit StudioUi(Engine &e);
+    ~StudioUi();
+
+    void set_detach_handler(std::function<void(StudioTab)> fn) { on_detach_window_ = std::move(fn); }
+    void set_tab(StudioTab t) { tab_ = t; build(); ++ui_op_epoch_; }
+    bool layout_locked() const noexcept { return layout_locked_; }
+    CursorShape cursor_shape() const noexcept { return cursor_shape_; }
 
     void layout(float w, float h);
     void draw(Canvas &c);
@@ -264,6 +282,32 @@ private:
     int toast_ticks_ = 0;
     int list_ticks_ = 0;
     uint64_t frames_ = 0u;
+
+    /* v1.7.0 Native Matrix Pro, Draggable Splitter, Layout Lock, Multi-Monitor & Tactile Feedback */
+    std::unique_ptr<ClMatrixCanvas> matrix_pro_;
+    Rect matrix_rect_{};
+    Rect splitter_rect_{};
+    float insp_w_ = 304.f;
+    bool layout_locked_ = false;
+    bool dragging_splitter_ = false;
+    bool pointer_is_down_ = false;
+    std::function<void(StudioTab)> on_detach_window_;
+    struct UiRipple { float x = 0.f, y = 0.f, age = 0.f, max_r = 28.f; };
+    std::vector<UiRipple> ripples_;
+    std::unordered_map<std::string, float> anim_hover_;
+    std::unordered_map<std::string, float> anim_active_;
+    float tab_pill_x_ = 0.f;
+    float tab_pill_w_ = 0.f;
+    CursorShape cursor_shape_ = CursorShape::Arrow;
+    int slot_order_[6] = { 0, 1, 2, 3, 4, 5 };
+    int drag_slot_pos_ = -1;
+    int drag_slot_insert_ = -1;
+    float drag_slot_insert_x_ = 0.f;
+    float drag_slot_start_x_ = 0.f;
+    float drag_slot_start_y_ = 0.f;
+    float hover_x_ = 0.f;
+    float hover_y_ = 0.f;
+    bool drag_slot_active_ = false;
 };
 
 } /* namespace crosslink::ui */

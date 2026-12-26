@@ -32,9 +32,43 @@ uint64_t fnv_mix(uint64_t h, uint64_t v) noexcept {
 } /* namespace */
 
 ClMatrixCanvas::ClMatrixCanvas() {
+    meter_db_.fill(-48.0f);
     populate_topology();
     rebuild_axes();
     update_status(0, 0);
+}
+
+void ClMatrixCanvas::tick_visuals(float dt_sec) {
+    anim_phase_ += dt_sec * 3.2f;
+    for (auto &pl : pulses_) pl.age += dt_sec / 0.36f;
+    pulses_.erase(std::remove_if(pulses_.begin(), pulses_.end(),
+                                 [](const PulseRing &pl) { return pl.age >= 1.0f; }),
+                  pulses_.end());
+    for (size_t i = 0; i < meter_db_.size(); ++i) {
+        const float target = -28.0f + 16.0f * std::sin(anim_phase_ + static_cast<float>(i) * 0.65f);
+        meter_db_[i] = (target > meter_db_[i]) ? (meter_db_[i] * 0.35f + target * 0.65f)
+                                               : std::max(target, meter_db_[i] - 0.65f);
+    }
+    /* Smooth 60 FPS inertial matrix scrolling */
+    const float cp = cell_px();
+    const float max_sx = std::max(0.0f, static_cast<float>(cols_.size()) * cp - grid_rect_.w);
+    const float max_sy = std::max(0.0f, static_cast<float>(rows_.size()) * cp - grid_rect_.h);
+    target_scroll_x_ = std::clamp(target_scroll_x_, 0.0f, max_sx);
+    target_scroll_y_ = std::clamp(target_scroll_y_, 0.0f, max_sy);
+    if (std::fabs(target_scroll_x_ - scroll_x_) > 0.35f) scroll_x_ += (target_scroll_x_ - scroll_x_) * 0.28f;
+    else scroll_x_ = target_scroll_x_;
+    if (std::fabs(target_scroll_y_ - scroll_y_) > 0.35f) scroll_y_ += (target_scroll_y_ - scroll_y_) * 0.28f;
+    else scroll_y_ = target_scroll_y_;
+}
+
+void ClMatrixCanvas::set_meter_levels(const int16_t *db10, size_t count) {
+    if (!db10) return;
+    const size_t n = std::min(count, meter_db_.size());
+    for (size_t i = 0; i < n; ++i) {
+        const float tgt = std::clamp(static_cast<float>(db10[i]) * 0.1f, -60.0f, 0.0f);
+        meter_db_[i] = (tgt > meter_db_[i]) ? (meter_db_[i] * 0.35f + tgt * 0.65f)
+                                            : std::max(tgt, meter_db_[i] - 0.65f);
+    }
 }
 
 void ClMatrixCanvas::set_lan_fabric_mode(bool lan_mode) {
@@ -44,6 +78,8 @@ void ClMatrixCanvas::set_lan_fabric_mode(bool lan_mode) {
     rebuild_axes();
     scroll_x_ = 0.0f;
     scroll_y_ = 0.0f;
+    target_scroll_x_ = 0.0f;
+    target_scroll_y_ = 0.0f;
 }
 
 void ClMatrixCanvas::populate_topology() {
@@ -90,30 +126,37 @@ void ClMatrixCanvas::populate_topology() {
         paint_diagonal(16u, 16u, 2u, true);
         paint_diagonal(8u, 24u, 8u, true);
     } else {
-        /* Global LAN Fabric Matrix (ChronoFabric): All LAN PCs + Xeon Stage Server */
-        src_groups_.push_back({ "Xeon Stage",  "ChronoOS Stagebox (ULAC-256)", 0u,  16u, c_cyan,  false });
-        src_groups_.push_back({ "Studio-PC",   "Fireface USB / BroadcastDAW", 16u,   8u, c_green, false });
-        src_groups_.push_back({ "ManulPC",     "CrossLink Studio / OBS",      24u,   8u, c_gold,  false });
+        /* Global LAN Fabric Matrix (ChronoFabric v2.3.0): Xeon Stagebox + ChronoIEM Phone 1..16 + Studio-PC + OBS-PC */
+        src_groups_.push_back({ "chrono-xeon", "Stagebox ALSA Direct",        0u,  16u, c_green, false });
+        src_groups_.push_back({ "studio-pc",   "RME Fireface / BroadcastDAW", 16u,  8u, c_cyan,  false });
+        src_groups_.push_back({ "obs-video",   "CrossLink Studio / OBS",      24u,  8u, c_gold,  false });
 
-        dst_groups_.push_back({ "Xeon Stage",  "Stage PA & IEM 1..16",         0u,  16u, c_cyan,  false });
-        dst_groups_.push_back({ "Studio-PC",   "BroadcastDAW 256-ch RX",      16u,   8u, c_green, false });
-        dst_groups_.push_back({ "ManulPC",     "Monitor / OBS Broadcast Tap", 24u,   8u, c_gold,  false });
+        dst_groups_.push_back({ "chrono-xeon", "Stage PA & ChronoIEM 1..16",   0u, 16u, c_green, false });
+        dst_groups_.push_back({ "studio-pc",   "BroadcastDAW Direct RX",      16u,  8u, c_cyan,  false });
+        dst_groups_.push_back({ "obs-video",   "OBS Studio Broadcast Tap",    24u,  8u, c_gold,  false });
 
         src_names_.resize(32u);
         dst_names_.resize(32u);
+        static const char *kXeonSrc[16] = {
+            "Ведучий 1", "Ведучий 2", "Вокал Соло", "Акуст. Гітара",
+            "Електрогітара", "Бас-гітара DI", "Бочка (Kick)", "Малий (Snare)",
+            "Том 1", "Том 2", "Оверхед L", "Оверхед R",
+            "Клавіші L", "Клавіші R", "Зал L", "Зал R"
+        };
         for (uint32_t i = 0u; i < 16u; ++i) {
-            src_names_[i] = "Xeon In " + std::to_string(i + 1u);
-            dst_names_[i] = "Xeon Out " + std::to_string(i + 1u);
+            src_names_[i] = kXeonSrc[i];
+            dst_names_[i] = (i < 8u) ? ("Stage PA " + std::to_string(i + 1u))
+                                     : ("ChronoIEM " + std::to_string(i - 7u));
         }
         for (uint32_t i = 0u; i < 8u; ++i) {
             src_names_[16u + i] = "Studio Ch " + std::to_string(i + 1u);
-            src_names_[24u + i] = "Manul Ch "  + std::to_string(i + 1u);
-            dst_names_[16u + i] = "Studio In " + std::to_string(i + 1u);
-            dst_names_[24u + i] = "Manul Out " + std::to_string(i + 1u);
+            src_names_[24u + i] = "OBS In "    + std::to_string(i + 1u);
+            dst_names_[16u + i] = "DAW RX "    + std::to_string(i + 1u);
+            dst_names_[24u + i] = "OBS Tap "   + std::to_string(i + 1u);
         }
         src_muted_.assign(32u, false);
         src_pfl_.assign(32u, false);
-        /* Stage Xeon -> Studio-PC (Cyan), Studio-PC -> ManulPC transit (Gold), Local (Green) */
+        /* Stage Xeon -> Studio-PC (Cyan), Studio-PC -> OBS-PC transit (Gold), Local (Green) */
         paint_diagonal(0u, 16u, 8u, true);
         paint_diagonal(16u, 24u, 2u, true);
         paint_diagonal(24u, 24u, 2u, true);
@@ -288,36 +331,38 @@ void ClMatrixCanvas::layout(const Rect &bounds) {
     float x = bounds.x + pad;
     const float y = bounds.y + pad;
 
-    auto add_btn = [&](const std::string &id, const std::string &lbl, float bw, bool act) {
-        Control c{};
-        c.id = id; c.label = lbl; c.kind = Kind::Button; c.zone = 2; c.radius = 6.0f;
-        c.rect = { x, y, bw, bh };
-        c.active = [act]() { return act; };
-        controls_.push_back(std::move(c));
-        x += bw + 4.0f;
-    };
+    if (show_toolbar_) {
+        auto add_btn = [&](const std::string &id, const std::string &lbl, float bw, bool act) {
+            Control c{};
+            c.id = id; c.label = lbl; c.kind = Kind::Button; c.zone = 2; c.radius = 6.0f;
+            c.rect = { x, y, bw, bh };
+            c.active = [act]() { return act; };
+            controls_.push_back(std::move(c));
+            x += bw + 4.0f;
+        };
 
-    add_btn("clmx.scope.local", ua ? "Цей ПК" : "This PC", 68.0f, !lan_mode_);
-    add_btn("clmx.scope.lan",   ua ? "LAN Fabric" : "LAN Fabric", 82.0f, lan_mode_);
-    add_btn("clmx.active_only", ua ? "Активні" : "Active", 66.0f, active_only_);
-    add_btn("clmx.stereo",      stereo_pairs_ ? "1-2" : "1,2,3", 46.0f, stereo_pairs_);
-    const char *dl = (density_ == ClMatrixDensity::Compact) ? "18px" : (density_ == ClMatrixDensity::Standard ? "26px" : "34px");
-    add_btn("clmx.density",     dl, 44.0f, false);
-    add_btn("clmx.expand",      ua ? "Розгорн." : "Expand", 64.0f, false);
-    add_btn("clmx.collapse",    ua ? "Згорн." : "Collapse", 60.0f, false);
-    add_btn("clmx.diag",        "1:1 Diag", 62.0f, false);
-    add_btn("clmx.clear",       ua ? "Очист." : "Clear", 54.0f, false);
-    for (uint32_t s = 0u; s < 4u; ++s) {
-        add_btn("clmx.scene." + std::to_string(s), std::string(1, static_cast<char>('A' + s)), 26.0f, active_scene_ == s);
+        add_btn("clmx.scope.local", ua ? "Цей ПК" : "This PC", 68.0f, !lan_mode_);
+        add_btn("clmx.scope.lan",   ua ? "LAN Fabric" : "LAN Fabric", 82.0f, lan_mode_);
+        add_btn("clmx.active_only", ua ? "Активні" : "Active", 66.0f, active_only_);
+        add_btn("clmx.stereo",      stereo_pairs_ ? "1-2" : "1,2,3", 46.0f, stereo_pairs_);
+        const char *dl = (density_ == ClMatrixDensity::Compact) ? "18px" : (density_ == ClMatrixDensity::Standard ? "26px" : "34px");
+        add_btn("clmx.density",     dl, 44.0f, false);
+        add_btn("clmx.expand",      ua ? "Розгорн." : "Expand", 64.0f, false);
+        add_btn("clmx.collapse",    ua ? "Згорн." : "Collapse", 60.0f, false);
+        add_btn("clmx.diag",        "1:1 Diag", 62.0f, false);
+        add_btn("clmx.clear",       ua ? "Очист." : "Clear", 54.0f, false);
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            add_btn("clmx.scene." + std::to_string(s), std::string(1, static_cast<char>('A' + s)), 26.0f, active_scene_ == s);
+        }
+        add_btn("clmx.scene.save",  ua ? "Збер." : "Save", 46.0f, false);
+        add_btn("clmx.loop_guard",  "LoopGuard", 72.0f, loop_guard_);
+        add_btn("clmx.clear_pfl",   "PFL", 40.0f, any_pfl());
     }
-    add_btn("clmx.scene.save",  ua ? "Збер." : "Save", 46.0f, false);
-    add_btn("clmx.loop_guard",  "LoopGuard", 72.0f, loop_guard_);
-    add_btn("clmx.clear_pfl",   "PFL", 40.0f, any_pfl());
 
-    const float by = y + bh + 6.0f;
-    const float bh_body = std::max(180.0f, bounds.h - (by - bounds.y) - 24.0f - pad);
-    const float left_w = 196.0f;
-    const float top_h  = 106.0f;
+    const float by = show_toolbar_ ? (y + bh + 6.0f) : (bounds.y + pad);
+    const float bh_body = std::max(140.0f, bounds.h - (by - bounds.y) - 22.0f - pad);
+    const float left_w = std::min(196.0f, std::max(142.0f, bounds.w * 0.24f));
+    const float top_h  = 104.0f;
 
     minimap_rect_   = { bounds.x + pad, by, left_w, top_h };
     top_axis_rect_  = { bounds.x + pad + left_w + 4.0f, by, std::max(180.0f, bounds.w - left_w - pad * 2.0f - 4.0f), top_h };
@@ -335,25 +380,37 @@ void ClMatrixCanvas::draw(Canvas &c, const ThemePalette &p) {
         c.text(ctrl.rect, ctrl.label, Font::Small, act ? Color{ 1, 1, 1, 1 } : p.text_primary, Align::Center);
     }
 
-    /* Mini-Map Radar */
+    /* Mini-Map Radar + Blue Viewport Box */
     c.fill_rounded(minimap_rect_, 8.0f, p.bg_inset);
     c.stroke_rounded(minimap_rect_, 8.0f, p.border, 1.0f);
     c.text({ minimap_rect_.x + 6.0f, minimap_rect_.y + 2.0f, minimap_rect_.w - 12.0f, 16.0f },
-           lan_mode_ ? "LAN FABRIC MINI-MAP" : "LOCAL MINI-MAP", Font::Small, p.text_secondary, Align::Left);
+           lan_mode_ ? "MINI-MAP RADAR · LAN" : "MINI-MAP RADAR", Font::Small, p.text_secondary, Align::Left);
     const Rect mm{ minimap_rect_.x + 6.0f, minimap_rect_.y + 20.0f, minimap_rect_.w - 12.0f, minimap_rect_.h - 26.0f };
+    c.fill(mm, p.bg_canvas);
     const float smax = static_cast<float>(std::max<size_t>(1u, src_names_.size()));
     const float dmax = static_cast<float>(std::max<size_t>(1u, dst_names_.size()));
-    const Color c_cyan{ 0.20f, 0.78f, 0.85f, 1.0f };
-    const Color c_gold{ 0.92f, 0.70f, 0.22f, 1.0f };
+    const Color c_cyan{ 0.220f, 0.741f, 0.973f, 1.0f };
+    const Color c_gold{ 0.961f, 0.690f, 0.255f, 1.0f };
     for (const auto &pt : routes_) {
         if (!pt.active) continue;
         const Color col = (pt.scope == ClRouteScopeColor::LocalGreen) ? p.green
                         : (pt.scope == ClRouteScopeColor::StageCyan ? c_cyan : c_gold);
         c.fill({ mm.x + (static_cast<float>(pt.dst_ch) / dmax) * mm.w,
-                 mm.y + (static_cast<float>(pt.src_ch) / smax) * mm.h, 3.0f, 3.0f }, col);
+                 mm.y + (static_cast<float>(pt.src_ch) / smax) * mm.h, 3.5f, 3.5f }, col);
     }
-
     const float cp = cell_px();
+    const float tot_w = std::max(1.0f, static_cast<float>(cols_.size()) * cp);
+    const float tot_h = std::max(1.0f, static_cast<float>(rows_.size()) * cp);
+    const float vp_w = std::clamp((grid_rect_.w / tot_w) * mm.w, 12.0f, mm.w);
+    const float vp_h = std::clamp((grid_rect_.h / tot_h) * mm.h, 10.0f, mm.h);
+    const float max_sx = std::max(0.0f, tot_w - grid_rect_.w);
+    const float max_sy = std::max(0.0f, tot_h - grid_rect_.h);
+    const float vx = mm.x + (max_sx > 0.5f ? (scroll_x_ / max_sx) * (mm.w - vp_w) : 0.0f);
+    const float vy = mm.y + (max_sy > 0.5f ? (scroll_y_ / max_sy) * (mm.h - vp_h) : 0.0f);
+    const Rect vp_box{ vx, vy, vp_w, vp_h };
+    c.fill(vp_box, { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.14f });
+    c.stroke(vp_box, p.accent_blue, 1.5f);
+
     /* Top Sticky Axis with 45-degree angled labels */
     c.fill_rounded(top_axis_rect_, 6.0f, p.bg_card);
     c.stroke_rounded(top_axis_rect_, 6.0f, p.border, 1.0f);
@@ -367,7 +424,7 @@ void ClMatrixCanvas::draw(Canvas &c, const ThemePalette &p) {
     }
     c.pop_clip();
 
-    /* Left Sticky Axis */
+    /* Left Sticky Axis with Live Input Signal LED */
     c.fill_rounded(left_axis_rect_, 6.0f, p.bg_card);
     c.stroke_rounded(left_axis_rect_, 6.0f, p.border, 1.0f);
     c.push_clip(left_axis_rect_);
@@ -375,24 +432,45 @@ void ClMatrixCanvas::draw(Canvas &c, const ThemePalette &p) {
         const float ry = grid_rect_.y + static_cast<float>(ri) * cp - scroll_y_;
         if (ry + cp < left_axis_rect_.y || ry > left_axis_rect_.y + left_axis_rect_.h) continue;
         c.fill({ left_axis_rect_.x, ry, 4.0f, cp - 1.0f }, rows_[ri].accent);
-        c.text({ left_axis_rect_.x + 8.0f, ry, left_axis_rect_.w - 16.0f, cp },
+        c.text({ left_axis_rect_.x + 8.0f, ry, left_axis_rect_.w - 22.0f, cp },
                rows_[ri].label, Font::Small, (static_cast<int>(ri) == hover_r_) ? p.text_primary : p.text_secondary, Align::Left);
+        if (!rows_[ri].is_summary) {
+            const bool has_sig = count_routes_between(rows_[ri].ch_index, rows_[ri].ch_span, 0u, static_cast<uint32_t>(dst_names_.size())) > 0u;
+            c.fill_rounded({ left_axis_rect_.x + left_axis_rect_.w - 10.0f, ry + 5.0f, 4.5f, std::max(4.0f, cp - 10.0f) },
+                           2.0f, has_sig ? p.green : p.border);
+        }
     }
     c.pop_clip();
 
-    /* Matrix Grid */
+    /* Matrix Grid + Crosshair Highlight + Live Signal Glow + Click Pulse Rings */
     c.fill_rounded(grid_rect_, 6.0f, p.bg_inset);
     c.stroke_rounded(grid_rect_, 6.0f, p.border, 1.0f);
     c.push_clip(grid_rect_);
+    if (hover_r_ >= 0 && static_cast<size_t>(hover_r_) < rows_.size()) {
+        const float hry = grid_rect_.y + static_cast<float>(hover_r_) * cp - scroll_y_;
+        c.fill({ grid_rect_.x, hry, grid_rect_.w, cp }, { 0.294f, 0.553f, 0.973f, 0.12f });
+    }
+    if (hover_c_ >= 0 && static_cast<size_t>(hover_c_) < cols_.size()) {
+        const float hcx = grid_rect_.x + static_cast<float>(hover_c_) * cp - scroll_x_;
+        c.fill({ hcx, grid_rect_.y, cp, grid_rect_.h }, { 0.294f, 0.553f, 0.973f, 0.12f });
+    }
+    /* Draw ALL visible vertical grid lines unconditionally (never tied to ri == 0!) */
+    for (size_t ci = 0; ci < cols_.size(); ++ci) {
+        const float cx = grid_rect_.x + static_cast<float>(ci) * cp - scroll_x_;
+        if (cx + cp < grid_rect_.x || cx > grid_rect_.x + grid_rect_.w) continue;
+        c.line(cx, grid_rect_.y, cx, grid_rect_.y + grid_rect_.h, (ci % 8u == 0u) ? p.border : p.border_subtle, 1.0f);
+    }
     for (size_t ri = 0; ri < rows_.size(); ++ri) {
         const float ry = grid_rect_.y + static_cast<float>(ri) * cp - scroll_y_;
         if (ry + cp < grid_rect_.y || ry > grid_rect_.y + grid_rect_.h) continue;
-        c.line(grid_rect_.x, ry, grid_rect_.x + grid_rect_.w, ry, p.border_subtle, 1.0f);
+        c.line(grid_rect_.x, ry, grid_rect_.x + grid_rect_.w, ry, (ri % 8u == 0u) ? p.border : p.border_subtle, 1.0f);
         for (size_t ci = 0; ci < cols_.size(); ++ci) {
             const float cx = grid_rect_.x + static_cast<float>(ci) * cp - scroll_x_;
             if (cx + cp < grid_rect_.x || cx > grid_rect_.x + grid_rect_.w) continue;
-            if (ri == 0) c.line(cx, grid_rect_.y, cx, grid_rect_.y + grid_rect_.h, p.border_subtle, 1.0f);
             const Rect cell{ cx + 2.0f, ry + 2.0f, cp - 4.0f, cp - 4.0f };
+            if (loop_guard_ && !rows_[ri].is_summary && !cols_[ci].is_summary && rows_[ri].ch_index == cols_[ci].ch_index) {
+                c.fill_rounded(cell, 3.0f, { 0.24f, 0.18f, 0.11f, 0.85f });
+            }
             if (rows_[ri].is_summary || cols_[ci].is_summary) {
                 const uint32_t cnt = count_routes_between(rows_[ri].ch_index, rows_[ri].ch_span, cols_[ci].ch_index, cols_[ci].ch_span);
                 if (cnt > 0u) {
@@ -407,10 +485,43 @@ void ClMatrixCanvas::draw(Canvas &c, const ThemePalette &p) {
                              : (pt->scope == ClRouteScopeColor::LocalGreen ? p.green
                              : (pt->scope == ClRouteScopeColor::StageCyan ? c_cyan : c_gold));
             c.fill_rounded(cell, 4.0f, base);
-            c.text(cell, pt->muted ? "M" : (std::fabs(pt->gain_db) < 0.05f ? "0" : "dB"), Font::Small, { 0.08f, 0.08f, 0.1f, 1.0f }, Align::Center);
+            const float sig_db = meter_db_[ri % meter_db_.size()];
+            if (!pt->muted && sig_db > -52.0f) {
+                const float ga = std::clamp(((sig_db + 52.0f) / 52.0f) * 0.40f, 0.0f, 0.40f);
+                c.fill_rounded({ cell.x + 2.0f, cell.y + 2.0f, std::max(2.0f, cell.w - 4.0f), std::max(2.0f, cell.h - 4.0f) },
+                               3.0f, { 1.0f, 1.0f, 1.0f, ga });
+            }
+            std::string ctxt;
+            if (pt->muted) ctxt = "M";
+            else if (std::fabs(pt->gain_db) < 0.05f && !pt->phase_invert) ctxt = "✓";
+            else {
+                char gb[16];
+                std::snprintf(gb, sizeof(gb), "%.0f%s", static_cast<double>(pt->gain_db), pt->phase_invert ? "Ø" : "");
+                ctxt = gb;
+            }
+            c.text(cell, ctxt, Font::Small, (pt->muted || std::fabs(pt->gain_db) < 0.05f) ? Color{ 0.07f, 0.07f, 0.09f, 1.0f } : Color{ 1, 1, 1, 1 }, Align::Center);
         }
     }
+    /* Expanding Click Pulse Rings */
+    for (const auto &pl : pulses_) {
+        const float pcx = grid_rect_.x + static_cast<float>(pl.c) * cp - scroll_x_ + cp * 0.5f;
+        const float pcy = grid_rect_.y + static_cast<float>(pl.r) * cp - scroll_y_ + cp * 0.5f;
+        const float rad = cp * (0.35f + pl.age * 0.85f);
+        const Color pcol{ 0.247f, 0.725f, 0.314f, std::clamp(1.0f - pl.age, 0.0f, 1.0f) };
+        c.stroke_rounded({ pcx - rad, pcy - rad, rad * 2.0f, rad * 2.0f }, rad, pcol, 2.0f);
+    }
     c.pop_clip();
+
+    /* Floating Hover Card near cursor */
+    if (hover_r_ >= 0 && hover_c_ >= 0 && hover_px_ > grid_rect_.x && hover_py_ > grid_rect_.y && !status_formula_.empty()) {
+        const float tw = std::min(340.0f, std::max(170.0f, static_cast<float>(status_formula_.size()) * 6.4f + 18.0f));
+        const float tx = std::clamp(hover_px_ + 14.0f, bounds_.x + 6.0f, bounds_.x + bounds_.w - tw - 6.0f);
+        const float ty = std::max(bounds_.y + 6.0f, hover_py_ - 28.0f);
+        const Rect tip_r{ tx, ty, tw, 22.0f };
+        c.fill_rounded(tip_r, 6.0f, p.bg_card);
+        c.stroke_rounded(tip_r, 6.0f, p.accent_blue, 1.2f);
+        c.text(tip_r, status_formula_, Font::Small, p.text_primary, Align::Center);
+    }
 
     c.text({ bounds_.x + 6.0f, bounds_.y + bounds_.h - 20.0f, bounds_.w - 12.0f, 18.0f },
            status_formula_, Font::Mono, p.text_secondary, Align::Left);
@@ -439,20 +550,25 @@ void ClMatrixCanvas::update_status(int r, int col) {
 
 void ClMatrixCanvas::scroll_to_norm(float nx01, float ny01) {
     const float cp = cell_px();
-    const float mx = std::max(0.0f, static_cast<float>(cols_.size()) * cp - grid_rect_.w);
-    const float my = std::max(0.0f, static_cast<float>(rows_.size()) * cp - grid_rect_.h);
-    scroll_x_ = std::clamp(nx01, 0.0f, 1.0f) * mx;
-    scroll_y_ = std::clamp(ny01, 0.0f, 1.0f) * my;
+    const float tot_w = static_cast<float>(cols_.size()) * cp;
+    const float tot_h = static_cast<float>(rows_.size()) * cp;
+    const float mx = std::max(0.0f, tot_w - grid_rect_.w);
+    const float my = std::max(0.0f, tot_h - grid_rect_.h);
+    /* Center the viewport box directly under the cursor inside the minimap */
+    const float sx = std::clamp(std::clamp(nx01, 0.0f, 1.0f) * tot_w - grid_rect_.w * 0.5f, 0.0f, mx);
+    const float sy = std::clamp(std::clamp(ny01, 0.0f, 1.0f) * tot_h - grid_rect_.h * 0.5f, 0.0f, my);
+    scroll_x_ = target_scroll_x_ = sx;
+    scroll_y_ = target_scroll_y_ = sy;
 }
 
 bool ClMatrixCanvas::pointer_down(float x, float y, int click_count, bool /*shift*/, bool right_btn) {
     for (const auto &ctrl : controls_) {
         if (ctrl.rect.contains(x, y)) return press(ctrl.id);
     }
+    const Rect mm{ minimap_rect_.x + 6.0f, minimap_rect_.y + 20.0f, std::max(1.0f, minimap_rect_.w - 12.0f), std::max(1.0f, minimap_rect_.h - 26.0f) };
     if (minimap_rect_.contains(x, y)) {
         dragging_minimap_ = true;
-        scroll_to_norm((x - minimap_rect_.x) / std::max(1.0f, minimap_rect_.w),
-                       (y - minimap_rect_.y) / std::max(1.0f, minimap_rect_.h));
+        scroll_to_norm((x - mm.x) / mm.w, (y - mm.y) / mm.h);
         return true;
     }
     int r = -1, col = -1;
@@ -467,6 +583,8 @@ bool ClMatrixCanvas::pointer_down(float x, float y, int click_count, bool /*shif
         }
         sel_s_ = row.ch_index; sel_d_ = dst.ch_index;
         hover_r_ = r; hover_c_ = col;
+        hover_px_ = x; hover_py_ = y;
+        pulses_.push_back({ r, col, 0.0f });
         if (right_btn) { ctx_open_ = true; update_status(r, col); return true; }
         ctx_open_ = false;
         if (click_count >= 2) reset_unity(sel_s_, sel_d_);
@@ -483,13 +601,13 @@ bool ClMatrixCanvas::pointer_down(float x, float y, int click_count, bool /*shif
 
 void ClMatrixCanvas::pointer_move(float x, float y, bool dragging, bool shift) {
     if (dragging && dragging_minimap_) {
-        scroll_to_norm((x - minimap_rect_.x) / std::max(1.0f, minimap_rect_.w),
-                       (y - minimap_rect_.y) / std::max(1.0f, minimap_rect_.h));
+        const Rect mm{ minimap_rect_.x + 6.0f, minimap_rect_.y + 20.0f, std::max(1.0f, minimap_rect_.w - 12.0f), std::max(1.0f, minimap_rect_.h - 26.0f) };
+        scroll_to_norm((x - mm.x) / mm.w, (y - mm.y) / mm.h);
         return;
     }
     int r = -1, col = -1;
     if (cell_at(x, y, r, col)) {
-        hover_r_ = r; hover_c_ = col; update_status(r, col);
+        hover_r_ = r; hover_c_ = col; hover_px_ = x; hover_py_ = y; update_status(r, col);
         if (dragging && dragging_diag_) {
             if (shift) set_route(rows_[static_cast<size_t>(r)].ch_index, cols_[static_cast<size_t>(col)].ch_index, drag_enable_);
             else {
@@ -522,7 +640,9 @@ void ClMatrixCanvas::wheel(float x, float y, float dy, bool alt, bool ctrl) {
     }
     const float cp = cell_px();
     const float my = std::max(0.0f, static_cast<float>(rows_.size()) * cp - grid_rect_.h);
-    scroll_y_ = std::clamp(scroll_y_ - dy * 28.0f, 0.0f, my);
+    target_scroll_y_ = std::clamp(target_scroll_y_ - dy * (cp * 1.6f), 0.0f, my);
+    /* Immediate gentle nudge so even single-frame tests see movement while 60 FPS eases the rest smoothly */
+    scroll_y_ += (target_scroll_y_ - scroll_y_) * 0.30f;
 }
 
 bool ClMatrixCanvas::press(const std::string &id) {

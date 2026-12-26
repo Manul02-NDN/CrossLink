@@ -386,11 +386,19 @@ void FabricDiscoveryAgent::worker_loop() {
 
         const auto now = std::chrono::steady_clock::now();
         const bool hotplug_dirty = dirty_.exchange(false, std::memory_order_acq_rel);
-        /* Periodic low-overhead device check every 5 s (plus immediate on Windows IMMNotificationClient) */
-        if (hotplug_dirty || (now - last_rescan) >= std::chrono::seconds(5)) {
+        /* Event-Driven Device Enumeration: on Windows, ONLY re-enumerate when IMMNotificationClient fires a real
+           hardware event (NEVER poll WASAPI/ASIO on a timer — prevents disturbing VB-Audio Matrix / DAW slots!). */
+#if defined(_WIN32)
+        if (hotplug_dirty) {
             cached_devs = MultiDeviceRack::enumerate_audio_devices();
             last_rescan = now;
         }
+#else
+        if (hotplug_dirty || (now - last_rescan) >= std::chrono::seconds(15)) {
+            cached_devs = MultiDeviceRack::enumerate_audio_devices();
+            last_rescan = now;
+        }
+#endif
         std::string srv_ip;
         uint16_t hport = 8080u;
         {
