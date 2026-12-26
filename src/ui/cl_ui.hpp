@@ -121,6 +121,10 @@ public:
     void tick();
 
     bool click(float x, float y);
+    bool pointer_move(float x, float y);
+    void pointer_down(float x, float y);
+    void pointer_up(float x, float y);
+    void pointer_leave();
     bool right_click(float x, float y);
     bool scroll_wheel(float x, float y, float delta);
     void key_text(const std::string &utf8);
@@ -211,6 +215,10 @@ private:
     bool mon_muted_ = false;
     int meter_view_ = 0;
     std::string label_edit_text_;
+    std::string hover_id_;
+    std::string pressed_id_;
+    uint8_t sel_src_dev_ = kDevIdLanTrunk;
+    uint8_t sel_dst_dev_ = 3u;
 
     /* Text fields */
     std::string focus_;

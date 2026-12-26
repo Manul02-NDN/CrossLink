@@ -12,6 +12,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <windowsx.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <shellscalingapi.h>
@@ -58,9 +59,9 @@ public:
 
     bool init_text(IDWriteFactory *dw) {
         const struct { const wchar_t *face; float size; DWRITE_FONT_WEIGHT w; } spec[5] = {
-            { L"Segoe UI", 11.0f, DWRITE_FONT_WEIGHT_NORMAL },  { L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_NORMAL },
-            { L"Segoe UI", 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD }, { L"Segoe UI", 17.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD },
-            { L"Consolas", 11.5f, DWRITE_FONT_WEIGHT_NORMAL } };
+            { L"Segoe UI", 12.0f, DWRITE_FONT_WEIGHT_NORMAL },  { L"Segoe UI", 13.0f, DWRITE_FONT_WEIGHT_NORMAL },
+            { L"Segoe UI", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD }, { L"Segoe UI", 18.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD },
+            { L"Consolas", 12.0f, DWRITE_FONT_WEIGHT_NORMAL } };
         for (int i = 0; i < 5; ++i) {
             if (FAILED(dw->CreateTextFormat(spec[i].face, nullptr, spec[i].w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, spec[i].size, L"en-us", &fmt[i])))
                 return false;
@@ -77,37 +78,38 @@ public:
     }
     void release_text() { for (auto &f : fmt) safe_release(f); }
 
+    static float snap(float v) noexcept { return std::floor(v + 0.5f); }
     void color(Color c) { brush->SetColor(D2D1::ColorF(c.r, c.g, c.b, c.a)); }
     void fill(const Rect &r, Color c) override {
         color(c);
-        rt->FillRectangle(D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h), brush);
+        rt->FillRectangle(D2D1::RectF(snap(r.x), snap(r.y), snap(r.x + r.w), snap(r.y + r.h)), brush);
     }
     void fill_many(const Rect *rs, size_t n, Color c) override {
         if (n == 0) return;
         color(c); /* one brush colour per group: batched in the D2D command stream */
-        for (size_t i = 0; i < n; ++i) rt->FillRectangle(D2D1::RectF(rs[i].x, rs[i].y, rs[i].x + rs[i].w, rs[i].y + rs[i].h), brush);
+        for (size_t i = 0; i < n; ++i) rt->FillRectangle(D2D1::RectF(snap(rs[i].x), snap(rs[i].y), snap(rs[i].x + rs[i].w), snap(rs[i].y + rs[i].h)), brush);
     }
     void stroke(const Rect &r, Color c, float w) override {
         color(c);
-        rt->DrawRectangle(D2D1::RectF(r.x + 0.5f, r.y + 0.5f, r.x + r.w - 0.5f, r.y + r.h - 0.5f), brush, w);
+        rt->DrawRectangle(D2D1::RectF(snap(r.x) + 0.5f, snap(r.y) + 0.5f, snap(r.x + r.w) - 0.5f, snap(r.y + r.h) - 0.5f), brush, w);
     }
     void fill_rounded(const Rect &r, float radius, Color c) override {
         color(c);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h), radius, radius), brush);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(snap(r.x), snap(r.y), snap(r.x + r.w), snap(r.y + r.h)), radius, radius), brush);
     }
     void stroke_rounded(const Rect &r, float radius, Color c, float w) override {
         color(c);
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.x + 0.5f, r.y + 0.5f, r.x + r.w - 0.5f, r.y + r.h - 0.5f), radius, radius), brush, w);
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(snap(r.x) + 0.5f, snap(r.y) + 0.5f, snap(r.x + r.w) - 0.5f, snap(r.y + r.h) - 0.5f), radius, radius), brush, w);
     }
     void push_clip(const Rect &r) override {
-        rt->PushAxisAlignedClip(D2D1::RectF(r.x, r.y, r.x + r.w, r.y + r.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        rt->PushAxisAlignedClip(D2D1::RectF(snap(r.x), snap(r.y), snap(r.x + r.w), snap(r.y + r.h)), D2D1_ANTIALIAS_MODE_ALIASED);
     }
     void pop_clip() override {
         rt->PopAxisAlignedClip();
     }
     void line(float x0, float y0, float x1, float y1, Color c, float w) override {
         color(c);
-        rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), brush, w);
+        rt->DrawLine(D2D1::Point2F(snap(x0) + 0.5f, snap(y0) + 0.5f), D2D1::Point2F(snap(x1) + 0.5f, snap(y1) + 0.5f), brush, w);
     }
     void text(const Rect &r, const std::string &s, Font f, Color c, Align a) override {
         if (s.empty()) return;
@@ -115,7 +117,7 @@ public:
         tf->SetTextAlignment(a == Align::Center ? DWRITE_TEXT_ALIGNMENT_CENTER : (a == Align::Right ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING));
         const std::wstring w = widen(s);
         color(c);
-        rt->DrawText(w.c_str(), static_cast<UINT32>(w.size()), tf, D2D1::RectF(r.x + 2, r.y, r.x + r.w - 2, r.y + r.h), brush,
+        rt->DrawText(w.c_str(), static_cast<UINT32>(w.size()), tf, D2D1::RectF(snap(r.x) + 3.0f, snap(r.y), snap(r.x + r.w) - 3.0f, snap(r.y + r.h)), brush,
                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 };
@@ -129,6 +131,8 @@ struct App {
     std::unique_ptr<Engine> engine;
     std::unique_ptr<StudioUi> ui;
     float dpi = 96.0f;
+    bool hovering_ctl = false;
+    bool tracking_leave = false;
     std::atomic<bool> quit{ false };
     std::thread ticker;
 
@@ -136,10 +140,21 @@ struct App {
         if (rt != nullptr) return true;
         RECT rc;
         GetClientRect(hwnd, &rc);
-        const D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(), dpi, dpi);
+        const D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpi, dpi);
         if (FAILED(d2d->CreateHwndRenderTarget(p, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom))), &rt)))
             return false;
         rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        IDWriteRenderingParams *def_rp = nullptr, *crisp_rp = nullptr;
+        if (dw && SUCCEEDED(dw->CreateRenderingParams(&def_rp))) {
+            if (SUCCEEDED(dw->CreateCustomRenderingParams(def_rp->GetGamma(), def_rp->GetEnhancedContrast(), def_rp->GetClearTypeLevel(),
+                                                          def_rp->GetPixelGeometry(), DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC, &crisp_rp))) {
+                rt->SetTextRenderingParams(crisp_rp);
+                crisp_rp->Release();
+            }
+            def_rp->Release();
+        }
         if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &canvas.brush))) return false;
         canvas.rt = rt;
         return true;
@@ -215,13 +230,48 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         mm->ptMinTrackSize.y = static_cast<LONG>(720 * s);
         return 0;
     }
+    case WM_MOUSEMOVE:
+        if (a != nullptr && a->ui) {
+            if (!a->tracking_leave) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
+                TrackMouseEvent(&tme);
+                a->tracking_leave = true;
+            }
+            const float sc = a->ui->ui_scale();
+            a->hovering_ctl = a->ui->pointer_move(a->dip(GET_X_LPARAM(lp)) / sc, a->dip(GET_Y_LPARAM(lp)) / sc);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        if (a != nullptr && a->ui) {
+            a->tracking_leave = false;
+            a->hovering_ctl = false;
+            a->ui->pointer_leave();
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (a != nullptr && LOWORD(lp) == HTCLIENT) {
+            SetCursor(LoadCursorA(nullptr, a->hovering_ctl ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        break;
     case WM_LBUTTONDOWN:
         if (a != nullptr && a->ui) {
             const float sc = a->ui->ui_scale();
-            a->ui->click(a->dip(LOWORD(lp)) / sc, a->dip(HIWORD(lp)) / sc);
+            const float lx = a->dip(GET_X_LPARAM(lp)) / sc, ly = a->dip(GET_Y_LPARAM(lp)) / sc;
+            a->ui->pointer_down(lx, ly);
+            a->ui->click(lx, ly);
             InvalidateRect(h, nullptr, FALSE);
         }
         SetFocus(h);
+        return 0;
+    case WM_LBUTTONUP:
+        if (a != nullptr && a->ui) {
+            const float sc = a->ui->ui_scale();
+            a->ui->pointer_up(a->dip(GET_X_LPARAM(lp)) / sc, a->dip(GET_Y_LPARAM(lp)) / sc);
+            InvalidateRect(h, nullptr, FALSE);
+        }
         return 0;
     case WM_RBUTTONDOWN:
         if (a != nullptr && a->ui) {
@@ -346,7 +396,16 @@ int snapshot(const char *path, double seconds, int argc, char **argv) {
 } /* namespace */
 
 int main(int argc, char **argv) {
-    SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        using SetDpiCtx = BOOL(WINAPI *)(DPI_AWARENESS_CONTEXT);
+        if (auto fn = reinterpret_cast<SetDpiCtx>(reinterpret_cast<void *>(GetProcAddress(u32, "SetProcessDpiAwarenessContext")))) {
+            fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        } else {
+            SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+        }
+    } else {
+        SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+    }
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--snapshot") == 0) return snapshot(argv[i + 1], i + 2 < argc ? std::atof(argv[i + 2]) : 0.0, argc, argv);
 
@@ -357,6 +416,7 @@ int main(int argc, char **argv) {
     if (!app.canvas.init_text(app.dw)) return 1;
     app.engine = std::make_unique<Engine>();
     app.ui = std::make_unique<StudioUi>(*app.engine);
+    app.ui->set_system_light(detect_windows_light_theme());
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

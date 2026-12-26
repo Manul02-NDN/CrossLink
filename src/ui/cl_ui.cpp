@@ -408,57 +408,57 @@ void StudioUi::build_tab_routing() {
         }, [this, s]() { return active_quick_scene_ == s; }, nullptr, 6.0f);
         x += 26.f;
     }
-    add("vb.scene.save", tr("Зберегти", "Save"), Kind::Toggle, 2, { x + 1.f, top, 64.f, bh }, [this]() {
+    add("vb.scene.save", tr("Зберегти", "Save"), Kind::Toggle, 2, { x + 1.f, top, 78.f, bh }, [this]() {
         quick_scene_save_armed_ = !quick_scene_save_armed_;
         ++ui_op_epoch_;
         say(quick_scene_save_armed_ ? tr("Натисніть A/B/C/D для збереження", "Click A/B/C/D to save snapshot")
                                     : tr("Режим збереження скасовано", "Scene save cancelled"));
     }, [this]() { return quick_scene_save_armed_; });
-    x += 70.f;
+    x += 82.f;
 
-    add("vb.loop_guard", tr("Захист петель", "Loop Guard"), Kind::Toggle, 2, { x, top, 94.f, bh }, [this]() {
+    add("vb.loop_guard", tr("Захист петель", "Loop Guard"), Kind::Toggle, 2, { x, top, 102.f, bh }, [this]() {
         const bool next = !e_.rack().patchbay().loop_guard_enabled();
         e_.rack().patchbay().set_loop_guard(next);
         ++ui_op_epoch_;
         say(next ? tr("Захист від петель УВІМК", "Feedback Loop Guard ON")
                  : tr("Захист від петель ВИМК", "Feedback Loop Guard OFF"));
     }, [this]() { return e_.rack().patchbay().loop_guard_enabled(); });
-    x += 97.f;
+    x += 105.f;
 
-    add("vb.clear_solo", tr("Скинути Solo", "Clear Solo"), Kind::Toggle, 2, { x, top, 86.f, bh }, [this]() {
+    add("vb.clear_solo", tr("Скинути Solo", "Clear Solo"), Kind::Toggle, 2, { x, top, 98.f, bh }, [this]() {
         e_.rack().patchbay().clear_pfl_solo();
         e_.tx_patch().clear_mute_solo();
         e_.rx_patch().clear_mute_solo();
         ++ui_op_epoch_;
         say(tr("PFL Solo скинуто", "PFL Solo cleared"));
     }, [this]() { return e_.rack().patchbay().snapshot().pfl_active != 0u; });
-    x += 91.f;
+    x += 102.f;
 
-    add("patch.side.TX", "TX", Kind::Segment, 2, { x, top, 26.f, bh }, [this]() { patch_rx_ = false; ++ui_op_epoch_; }, [this]() { return !patch_rx_; });
-    x += 28.f;
-    add("patch.side.RX", "RX", Kind::Segment, 2, { x, top, 26.f, bh }, [this]() { patch_rx_ = true; ++ui_op_epoch_; }, [this]() { return patch_rx_; });
-    x += 30.f;
+    add("patch.side.TX", "TX", Kind::Segment, 2, { x, top, 24.f, bh }, [this]() { patch_rx_ = false; ++ui_op_epoch_; }, [this]() { return !patch_rx_; });
+    x += 26.f;
+    add("patch.side.RX", "RX", Kind::Segment, 2, { x, top, 24.f, bh }, [this]() { patch_rx_ = true; ++ui_op_epoch_; }, [this]() { return patch_rx_; });
+    x += 27.f;
 
     for (int i = 0; i < 3; ++i) {
         const uint32_t bval = 8u << i;
-        add("patch.bank." + std::to_string(bval), std::to_string(bval), Kind::Segment, 2, { x, top, 24.f, bh },
+        add("patch.bank." + std::to_string(bval), std::to_string(bval), Kind::Segment, 2, { x, top, 22.f, bh },
             [this, bval]() { bank_ = bval; dst_page_ = std::min(dst_page_, 256u / bank_ - 1u); build(); ++ui_op_epoch_; },
             [this, bval]() { return bank_ == bval; });
-        x += 26.f;
+        x += 24.f;
     }
     x += 2.f;
-    add("patch.identity", tr("Патч 1:1", "Patch 1:1"), Kind::Button, 2, { x, top, 64.f, bh }, [this]() {
+    add("patch.identity", tr("1:1", "1:1"), Kind::Button, 2, { x, top, 36.f, bh }, [this]() {
         (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).identity(256u);
         say(tr("Матриця 1:1", "Identity 1:1"));
     });
-    x += 67.f;
-    add("patch.headphones", tr("У монітор", "Monitor"), Kind::Button, 2, { x, top, 68.f, bh }, [this]() {
+    x += 39.f;
+    add("patch.headphones", tr("Монітор", "Monitor"), Kind::Button, 2, { x, top, 62.f, bh }, [this]() {
         e_.rack().patchbay().set_monitor_pair(kDevIdLanTrunk, static_cast<uint16_t>(dst_page_ * bank_), static_cast<uint16_t>(dst_page_ * bank_ + 1u), e_.rack().primary_output_slot());
         ++ui_op_epoch_;
         say(tr("Пару виведено на основний вихід", "Routed pair to Primary Out"));
     });
-    x += 71.f;
-    add("patch.clear", tr("Очистити", "Clear"), Kind::Button, 2, { x, top, 62.f, bh }, [this]() {
+    x += 65.f;
+    add("patch.clear", tr("Очист.", "Clear"), Kind::Button, 2, { x, top, 52.f, bh }, [this]() {
         (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).clear();
         e_.rack().patchbay().clear();
         say(tr("Матрицю очищено", "Patch cleared"));
@@ -470,36 +470,109 @@ void StudioUi::build_tab_routing() {
     const float mat_y = top + bh + 10.f;
     const float mat_h = h_ - mat_y - 44.f;
 
-    /* Block / Multi-Slot matrix cells */
-    const uint32_t nb = 256u / bank_;
-    const float mx = pad + 26.f, my = mat_y + 28.f;
-    const float avail_w = mat_w - 40.f;
-    const float avail_h = mat_h - 122.f;
-    const float cell = std::floor(std::min(avail_w / nb, avail_h / nb));
-    for (uint32_t r = 0; r < nb; ++r) {
-        for (uint32_t c = 0; c < nb; ++c) {
-            add("patch.cell.b" + std::to_string(bank_) + "." + std::to_string(r) + "." + std::to_string(c), "", Kind::Cell, 2,
-                { mx + c * cell, my + r * cell, std::max(4.f, cell - 2.f), std::max(4.f, cell - 2.f) },
-                [this, r, c]() {
-                    sel_dst_ch_ = static_cast<uint16_t>(r * bank_);
-                    sel_src_ch_ = static_cast<uint16_t>(c * bank_);
-                    Patchbay &p = patch_rx_ ? e_.rx_patch() : e_.tx_patch();
-                    const PatchMap m = p.snapshot();
-                    if (m.src[r * bank_] == static_cast<int16_t>(c * bank_)) {
-                        for (uint32_t k = 0; k < bank_; ++k) p.set(r * bank_ + k, -1);
-                    } else {
-                        p.route_block(r * bank_, c * bank_, bank_);
-                    }
-                    dst_page_ = r;
-                    ++ui_op_epoch_;
-                },
-                [this, r, c]() { return (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).snapshot().src[r * bank_] == static_cast<int16_t>(c * bank_); },
-                nullptr, 3.0f);
+    if (vb_grid_mode_) {
+        /* Real Full-Width Labeled Multi-Slot VB-Grid Matrix (collapsing/expanding slots LIVE!) */
+        struct VbEntry { uint8_t dev; uint16_t ch; int slot_idx; bool collapsed; std::string lbl; };
+        static const char *kShortSlot[6] = { "ASIO", "WDM", "VASIO", "DAW", "OBS", "LAN" };
+        static const uint16_t kSlotChVis[6] = { 2u, 2u, 2u, 2u, 2u, 4u };
+        std::vector<VbEntry> entries;
+        for (int s = 0; s < 6; ++s) {
+            if (slot_collapsed_[s]) {
+                entries.push_back({ kSlotDevIds[s], 0u, s, true, std::string(kShortSlot[s]) + " [+]" });
+            } else {
+                for (uint16_t ch = 0u; ch < kSlotChVis[s]; ++ch) {
+                    entries.push_back({ kSlotDevIds[s], ch, s, false, std::string(kShortSlot[s]) + " " + std::to_string(ch + 1u) });
+                }
+            }
+        }
+        const size_t n = entries.size();
+        const float hdr_x = 84.f, hdr_y = 28.f;
+        const float gx = pad + 10.f + hdr_x;
+        const float gy = mat_y + 30.f + hdr_y;
+        const float gw = mat_w - hdr_x - 20.f;
+        const float gh = mat_h - hdr_y - 122.f;
+        const float cw = std::max(24.f, std::floor(gw / static_cast<float>(n)));
+        const float chh = std::max(18.f, std::floor(gh / static_cast<float>(n)));
+        for (size_t r = 0; r < n; ++r) {
+            for (size_t c = 0; c < n; ++c) {
+                const uint8_t sdev = entries[r].dev;
+                const uint16_t sch = entries[r].ch;
+                const uint8_t ddev = entries[c].dev;
+                const uint16_t dch = entries[c].ch;
+                const bool is_self = (sdev == ddev && (sdev >= 3u || sch == dch) && sdev != kDevIdLanTrunk);
+                add("vb.cell." + std::to_string(r) + "." + std::to_string(c),
+                    is_self ? "LG" : "", Kind::Cell, 2,
+                    { gx + static_cast<float>(c) * cw, gy + static_cast<float>(r) * chh, cw - 2.f, chh - 2.f },
+                    [this, sdev, sch, ddev, dch]() {
+                        sel_src_dev_ = sdev; sel_src_ch_ = sch;
+                        sel_dst_dev_ = ddev; sel_dst_ch_ = dch;
+                        const auto snap = e_.rack().patchbay().snapshot();
+                        bool exists = false;
+                        for (uint32_t i = 0u; i < snap.count; ++i) {
+                            const auto &rt = snap.routes[i];
+                            if (rt.src_dev_id == sdev && rt.src_ch == sch && rt.dst_dev_id == ddev && rt.dst_ch == dch) {
+                                exists = true; break;
+                            }
+                        }
+                        if (exists) {
+                            (void)e_.rack().patchbay().remove_route(sdev, sch, ddev, dch);
+                            say(tr("Маршрут видалено", "Route removed"));
+                        } else {
+                            LocalRouteEntry nr{};
+                            nr.src_dev_id = sdev; nr.src_ch = sch;
+                            nr.dst_dev_id = ddev; nr.dst_ch = dch;
+                            nr.gain_db_x10 = 0; nr.flags = CHRONO_ROUTE_FLAG_ACTIVE;
+                            if (e_.rack().patchbay().add_route(nr, false)) {
+                                say(tr("З'єднано 0.0 дБ (Bit-Exact)", "Patched 0.0 dB (Bit-Exact)"));
+                            } else {
+                                say(tr("Заблоковано Захистом петель!", "Blocked by Feedback Loop Guard!"));
+                            }
+                        }
+                        ++ui_op_epoch_;
+                    },
+                    [this, sdev, sch, ddev, dch]() {
+                        const auto snap = e_.rack().patchbay().snapshot();
+                        for (uint32_t i = 0u; i < snap.count; ++i) {
+                            const auto &rt = snap.routes[i];
+                            if (rt.src_dev_id == sdev && rt.src_ch == sch && rt.dst_dev_id == ddev && rt.dst_ch == dch) return true;
+                        }
+                        return false;
+                    }, nullptr, 4.0f);
+            }
+        }
+    } else {
+        /* Classic 256x256 Block Matrix with full-width cell layout */
+        const uint32_t nb = 256u / bank_;
+        const float mx = pad + 44.f, my = mat_y + 44.f;
+        const float avail_w = mat_w - 56.f;
+        const float avail_h = mat_h - 138.f;
+        const float cw = std::floor(avail_w / static_cast<float>(nb));
+        const float chh = std::floor(avail_h / static_cast<float>(nb));
+        for (uint32_t r = 0; r < nb; ++r) {
+            for (uint32_t c = 0; c < nb; ++c) {
+                add("patch.cell.b" + std::to_string(bank_) + "." + std::to_string(r) + "." + std::to_string(c), "", Kind::Cell, 2,
+                    { mx + c * cw, my + r * chh, std::max(4.f, cw - 2.f), std::max(4.f, chh - 2.f) },
+                    [this, r, c]() {
+                        sel_dst_ch_ = static_cast<uint16_t>(r * bank_);
+                        sel_src_ch_ = static_cast<uint16_t>(c * bank_);
+                        Patchbay &p = patch_rx_ ? e_.rx_patch() : e_.tx_patch();
+                        const PatchMap m = p.snapshot();
+                        if (m.src[r * bank_] == static_cast<int16_t>(c * bank_)) {
+                            for (uint32_t k = 0; k < bank_; ++k) p.set(r * bank_ + k, -1);
+                        } else {
+                            p.route_block(r * bank_, c * bank_, bank_);
+                        }
+                        dst_page_ = r;
+                        ++ui_op_epoch_;
+                    },
+                    [this, r, c]() { return (patch_rx_ ? e_.rx_patch() : e_.tx_patch()).snapshot().src[r * bank_] == static_cast<int16_t>(c * bank_); },
+                    nullptr, 3.0f);
+            }
         }
     }
 
     /* Bank channel strip (M/S buttons + non-destructive PFL Solo) */
-    const float sy = my + nb * cell + 10.f;
+    const float sy = mat_y + mat_h - 86.f;
     add("patch.page.prev", "<", Kind::Button, 2, { pad + 12.f, sy, 28.f, 24.f }, [this]() { dst_page_ = (dst_page_ + 256u / bank_ - 1u) % (256u / bank_); build(); });
     add("patch.page.next", ">", Kind::Button, 2, { pad + 44.f, sy, 28.f, 24.f }, [this]() { dst_page_ = (dst_page_ + 1u) % (256u / bank_); build(); });
     add("patch.bank.mute", "Bank M", Kind::Toggle, 2, { pad + 78.f, sy, 68.f, 24.f }, [this]() {
@@ -1047,6 +1120,44 @@ bool StudioUi::scroll_wheel(float x, float y, float delta) {
     return true;
 }
 
+bool StudioUi::pointer_move(float x, float y) {
+    hover_id_.clear();
+    if (popup_.open) {
+        const float item_h = popup_.anchor.h > 10.f ? popup_.anchor.h : 26.f;
+        const Rect box{ popup_.anchor.x, popup_.anchor.y, popup_.anchor.w, item_h * static_cast<float>(popup_.items.size()) + 8.f };
+        if (box.contains(x, y)) {
+            const int idx = static_cast<int>((y - box.y - 4.f) / item_h);
+            if (idx >= 0 && idx < static_cast<int>(popup_.items.size())) popup_.selected_index = idx;
+            return true;
+        }
+        return false;
+    }
+    for (const auto &c : controls_) {
+        if (c.rect.contains(x, y)) {
+            hover_id_ = c.id;
+            return true;
+        }
+    }
+    return false;
+}
+
+void StudioUi::pointer_down(float x, float y) {
+    pressed_id_.clear();
+    for (const auto &c : controls_) {
+        if (c.rect.contains(x, y)) { pressed_id_ = c.id; return; }
+    }
+}
+
+void StudioUi::pointer_up(float x, float y) {
+    (void)x; (void)y;
+    pressed_id_.clear();
+}
+
+void StudioUi::pointer_leave() {
+    hover_id_.clear();
+    pressed_id_.clear();
+}
+
 bool StudioUi::press(const std::string &id) {
     for (const auto &c : controls_)
         if (c.id == id) return click(c.rect.x + c.rect.w * 0.5f, c.rect.y + c.rect.h * 0.5f);
@@ -1126,34 +1237,69 @@ void StudioUi::tick() {
 void StudioUi::draw_control(Canvas &c, const ThemePalette &p, const Control &k) {
     const bool on = k.active ? k.active() : false;
     const bool foc = !focus_.empty() && focus_ == k.id;
-    Color bg = p.btn_sec;
+    const bool hov = !hover_id_.empty() && hover_id_ == k.id;
+    const bool prs = !pressed_id_.empty() && pressed_id_ == k.id;
+    const bool light = is_light_active();
+    Color bg = hov ? p.btn_sec_hover : p.btn_sec;
     Color fg = p.text_primary;
-    Color bd = foc ? p.accent_blue : p.border;
+    Color bd = (foc || prs) ? p.accent_blue : (hov ? p.text_secondary : p.border);
 
     if (k.kind == Kind::Cta) {
-        bg = (k.id == "session.startstop" && on) ? p.red : p.cta_bg;
+        bg = (k.id == "session.startstop" && on) ? p.red : (hov ? p.cta_hover : p.cta_bg);
         fg = (k.id == "session.startstop" && on) ? hex(0xFFFFFF) : p.cta_text;
         bd = bg;
     } else if (k.kind == Kind::Segment) {
-        bg = on ? p.bg_pill_active : p.bg_pill_track;
-        fg = on ? p.text_primary : p.text_secondary;
-        bd = on ? p.border : p.border_subtle;
+        if (on) {
+            bg = p.accent_blue_soft;
+            fg = light ? p.accent_blue_txt : hex(0xFFFFFF);
+            bd = p.accent_blue;
+        } else {
+            bg = hov ? p.btn_sec_hover : p.bg_pill_track;
+            fg = hov ? p.text_primary : p.text_secondary;
+            bd = hov ? p.border : p.border_subtle;
+        }
     } else if (k.kind == Kind::Toggle) {
-        bg = on ? p.accent_blue_soft : p.btn_sec;
-        fg = on ? p.accent_blue_txt : p.text_secondary;
-        bd = on ? p.accent_blue : p.border;
+        const bool is_warn = (k.id == "vb.clear_solo" || k.id == "vb.scene.save" || k.id == "insp.pfl_solo");
+        const bool is_ok   = (k.id == "vb.loop_guard");
+        if (on) {
+            bg = is_warn ? p.amber_soft : (is_ok ? p.green_soft : p.accent_blue_soft);
+            fg = is_warn ? p.amber : (is_ok ? p.green : (light ? p.accent_blue_txt : hex(0xFFFFFF)));
+            bd = is_warn ? p.amber : (is_ok ? p.green : p.accent_blue);
+        } else {
+            bg = hov ? p.btn_sec_hover : p.btn_sec;
+            fg = hov ? p.text_primary : p.text_secondary;
+            bd = hov ? p.text_muted : p.border;
+        }
     } else if (k.kind == Kind::Field) {
         bg = p.bg_inset;
         fg = p.text_primary;
     } else if (k.kind == Kind::Cell) {
-        bg = on ? p.green : p.bg_inset;
+        const bool is_lg = (!on && k.label == "LG");
+        bg = on ? p.green : (is_lg ? p.amber_soft : (hov ? p.bg_card_hover : p.bg_inset));
         c.fill_rounded(k.rect, k.radius, bg);
-        c.stroke_rounded(k.rect, k.radius, on ? p.green : p.border_subtle, 1.0f);
+        c.stroke_rounded(k.rect, k.radius, on ? p.green : (hov ? p.accent_blue : p.border_subtle), hov ? 1.5f : 1.0f);
+        if (on && k.rect.w >= 20.f) {
+            c.text(k.rect, "0.0", Font::Mono, hex(0x101812), Align::Center);
+        } else if (is_lg && k.rect.w >= 20.f) {
+            c.text(k.rect, "LG", Font::Small, p.amber, Align::Center);
+        }
         return;
     }
 
-    c.fill_rounded(k.rect, k.radius, bg);
-    c.stroke_rounded(k.rect, k.radius, bd, foc ? 1.5f : 1.0f);
+    Rect r = k.rect;
+    if (prs) { r.x += 1.f; r.y += 1.f; r.w -= 2.f; r.h -= 2.f; }
+    c.fill_rounded(r, k.radius, bg);
+    c.stroke_rounded(r, k.radius, bd, (foc || on || prs) ? 1.5f : 1.0f);
+
+    /* Unmistakable active LED dot on Toggle buttons (when width >= 54px) */
+    if (k.kind == Kind::Toggle && r.w >= 54.f) {
+        const Color led = on ? bd : p.toggle_off;
+        c.fill_rounded({ r.x + 6.f, r.y + r.h * 0.5f - 3.f, 6.f, 6.f }, 3.f, led);
+    }
+    /* Crisp bottom accent bar on active Segment buttons */
+    if (k.kind == Kind::Segment && on && r.w >= 24.f) {
+        c.fill({ r.x + 4.f, r.y + r.h - 2.5f, r.w - 8.f, 2.f }, p.accent_blue);
+    }
 
     std::string lbl = k.label;
     if (k.id == "session.startstop") lbl = e_.running() ? tr("СТОП", "STOP") : tr("СТАРТ", "START");
@@ -1166,7 +1312,9 @@ void StudioUi::draw_control(Canvas &c, const ThemePalette &p, const Control &k) 
     else if (k.id == "insp.label.field") lbl = label_edit_text_.empty() ? tr("Назва каналу", "Channel Label") : label_edit_text_;
     else if (k.kind == Kind::Dropdown) lbl += " v";
     if (foc) lbl += "|";
-    c.text(k.rect, lbl, k.kind == Kind::Cta ? Font::Bold : Font::Small, fg, Align::Center);
+    Rect trc = r;
+    if (k.kind == Kind::Toggle && r.w >= 54.f) { trc.x += 10.f; trc.w -= 10.f; }
+    c.text(trc, lbl, (k.kind == Kind::Cta || (k.kind == Kind::Segment && on)) ? Font::Bold : Font::Small, fg, Align::Center);
 }
 
 void StudioUi::draw_topbar(Canvas &c, const ThemePalette &p) {
@@ -1176,8 +1324,8 @@ void StudioUi::draw_topbar(Canvas &c, const ThemePalette &p) {
     c.fill_rounded({ 12.f, 11.f, 32.f, 32.f }, 16.f, p.accent_blue_soft);
     c.stroke_rounded({ 12.f, 11.f, 32.f, 32.f }, 16.f, p.accent_blue, 1.5f);
     c.text({ 12.f, 11.f, 32.f, 32.f }, "~", Font::Big, p.accent_blue_txt, Align::Center);
-    c.text({ 50.f, 8.f, 132.f, 22.f }, "CrossLink Studio", Font::Bold, p.text_primary);
-    c.text({ 50.f, 28.f, 132.f, 16.f }, std::string("v1.5.1 · ") + state_name(st_.state), Font::Small, state_color(st_.state, p));
+    c.text({ 50.f, 8.f, 136.f, 22.f }, "CrossLink Studio", Font::Bold, p.text_primary);
+    c.text({ 50.f, 28.f, 136.f, 16.f }, std::string("v1.6.0 · ") + state_name(st_.state), Font::Small, state_color(st_.state, p));
     for (const auto &k : controls_) if (k.zone == 1) draw_control(c, p, k);
 }
 
@@ -1185,17 +1333,47 @@ void StudioUi::draw_tab_routing(Canvas &c, const ThemePalette &p) {
     const float pad = 14.f, mat_y = 132.f, insp_w = 280.f, mat_w = w_ - pad * 3.f - insp_w, mat_h = h_ - mat_y - 44.f;
     c.fill_rounded({ pad, mat_y, mat_w, mat_h }, 12.f, p.bg_card);
     c.stroke_rounded({ pad, mat_y, mat_w, mat_h }, 12.f, p.border, 1.0f);
-    c.text({ pad + 14.f, mat_y + 6.f, 440.f, 20.f },
+    c.text({ pad + 14.f, mat_y + 6.f, mat_w - 28.f, 22.f },
            routing_fabric_scope_ ? tr("ЦЕНТРАЛЬНА LAN-МАТРИЦЯ (VB-GRID / CHRONOFABRIC)", "CENTRAL LAN FABRIC MATRIX (VB-GRID)")
-                                 : (vb_grid_mode_ ? tr("МУЛЬТИ-СЛОТ МАТРИЦЯ VB-GRID (256x256)", "MULTI-SLOT VB-GRID MATRIX (256x256)")
+                                 : (vb_grid_mode_ ? tr("МУЛЬТИ-СЛОТ МАТРИЦЯ VB-GRID (Клік = патч · ПКМ = меню · Колесо = дБ)", "MULTI-SLOT VB-GRID MATRIX (Click = patch · Right-Click = menu · Wheel = dB)")
                                                   : tr("БЛОЧНА МАТРИЦЯ ПРИСТРОЇВ (256x256)", "BLOCK DEVICE MATRIX (256x256)")),
            Font::Bold, p.text_secondary);
+
+    if (vb_grid_mode_) {
+        static const char *kShortSlot[6] = { "ASIO", "WDM", "VASIO", "DAW", "OBS", "LAN" };
+        static const uint16_t kSlotChVis[6] = { 2u, 2u, 2u, 2u, 2u, 4u };
+        std::vector<std::string> lbls;
+        for (int s = 0; s < 6; ++s) {
+            if (slot_collapsed_[s]) lbls.push_back(std::string(kShortSlot[s]) + " [+]");
+            else for (uint16_t ch = 0u; ch < kSlotChVis[s]; ++ch) lbls.push_back(std::string(kShortSlot[s]) + " " + std::to_string(ch + 1u));
+        }
+        const size_t n = lbls.size();
+        const float hdr_x = 84.f, hdr_y = 28.f;
+        const float gx = pad + 10.f + hdr_x, gy = mat_y + 30.f + hdr_y;
+        const float cw = std::max(24.f, std::floor((mat_w - hdr_x - 20.f) / static_cast<float>(n)));
+        const float chh = std::max(18.f, std::floor((mat_h - hdr_y - 122.f) / static_cast<float>(n)));
+        c.text({ pad + 10.f, mat_y + 30.f, hdr_x - 4.f, hdr_y - 2.f }, tr("ВХІД \\ ВИХІД", "IN \\ OUT"), Font::Small, p.text_muted, Align::Center);
+        for (size_t i = 0; i < n; ++i) {
+            c.text({ gx + static_cast<float>(i) * cw, mat_y + 30.f, cw - 2.f, hdr_y - 2.f }, lbls[i], Font::Small, p.text_secondary, Align::Center);
+            c.text({ pad + 10.f, gy + static_cast<float>(i) * chh, hdr_x - 6.f, chh - 2.f }, lbls[i], Font::Small, p.text_secondary, Align::Right);
+        }
+    } else {
+        const uint32_t nb = 256u / bank_;
+        const float mx = pad + 44.f, my = mat_y + 44.f;
+        const float cw = std::floor((mat_w - 56.f) / static_cast<float>(nb));
+        const float chh = std::floor((mat_h - 138.f) / static_cast<float>(nb));
+        for (uint32_t i = 0; i < nb; ++i) {
+            const std::string bl = std::to_string(i * bank_ + 1u);
+            c.text({ mx + i * cw, mat_y + 26.f, cw - 2.f, 16.f }, bl, Font::Small, p.text_muted, Align::Center);
+            c.text({ pad + 6.f, my + i * chh, 34.f, chh - 2.f }, bl, Font::Small, p.text_muted, Align::Right);
+        }
+    }
 
     const float ix = pad * 2.f + mat_w;
     c.fill_rounded({ ix, mat_y, insp_w, mat_h }, 12.f, p.bg_card);
     c.stroke_rounded({ ix, mat_y, insp_w, mat_h }, 12.f, p.border, 1.0f);
     c.text({ ix + 14.f, mat_y + 12.f, insp_w - 28.f, 20.f }, tr("ІНСПЕКТОР КРОСПОІНТА", "CROSSPOINT INSPECTOR"), Font::Bold, p.text_secondary);
-    const std::string ch_lbl = e_.rack().patchbay().get_channel_label(kDevIdLanTrunk, sel_src_ch_);
+    const std::string ch_lbl = e_.rack().patchbay().get_channel_label(sel_src_dev_, sel_src_ch_);
     c.text({ ix + 14.f, mat_y + 236.f, insp_w - 28.f, 20.f },
            "Trim: " + fmt("%+.1f dB", insp_trim_db_) + (insp_phase_inv_ ? " [Ø]" : " [0]"), Font::Mono, p.text_primary);
     c.text({ ix + 14.f, mat_y + 258.f, insp_w - 28.f, 18.f },
@@ -1204,8 +1382,11 @@ void StudioUi::draw_tab_routing(Canvas &c, const ThemePalette &p) {
     const auto psnap = e_.rack().patchbay().snapshot();
     c.text({ ix + 14.f, mat_y + 278.f, insp_w - 28.f, 18.f },
            psnap.pfl_active ? (std::string("PFL SOLO: Ch ") + std::to_string(psnap.pfl_src_ch + 1u) + " (Non-Destructive)")
-                            : std::string(tr("Loop Guard: ", "Loop Guard: ")) + (e_.rack().patchbay().loop_guard_enabled() ? "ON" : "OFF"),
+                            : std::string(tr("Захист петель: ", "Loop Guard: ")) + (e_.rack().patchbay().loop_guard_enabled() ? "ON" : "OFF"),
            Font::Small, psnap.pfl_active ? p.amber : p.green);
+    c.text({ ix + 14.f, mat_y + 300.f, insp_w - 28.f, 18.f },
+           std::string(tr("Активних маршрутів: ", "Active Routes: ")) + std::to_string(psnap.count),
+           Font::Small, p.text_secondary);
     for (const auto &k : controls_) if (k.zone == 2) draw_control(c, p, k);
 }
 
@@ -1306,8 +1487,8 @@ void StudioUi::draw_footer(Canvas &c, const ThemePalette &p) {
     std::snprintf(b, sizeof(b), "Wire %.2f Mbps  |  Fill %.1f ms  |  RTT %.0f us  |  XRUN %llu  |  Scale %.0f%%",
                   st_.rx_wire_mbps > 0 ? st_.rx_wire_mbps : st_.tx_wire_mbps,
                   st_.fill_cur_ms, st_.rtt_us, static_cast<unsigned long long>(st_.xruns), ui_scale_ * 100.f);
-    c.text({ 14.f, hs.y, 460.f, 34.f }, b, Font::Mono, p.text_secondary);
-    c.text({ 480.f, hs.y, w_ - 494.f, 34.f }, toast_.empty() ? std::string(st_.message) : toast_, Font::Small, p.accent_blue_txt, Align::Right);
+    c.text({ 14.f, hs.y, 560.f, 34.f }, b, Font::Mono, p.text_secondary);
+    c.text({ 580.f, hs.y, w_ - 594.f, 34.f }, toast_.empty() ? std::string(st_.message) : toast_, Font::Small, p.accent_blue_txt, Align::Right);
 }
 
 void StudioUi::draw(Canvas &c) {
