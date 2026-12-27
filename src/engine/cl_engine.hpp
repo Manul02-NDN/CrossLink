@@ -21,7 +21,9 @@
 #include "cl_seqlock.hpp"
 #include "cl_server_ctrl.hpp"
 #include "cl_stagebox_sync.hpp"
+#include "lanvid/afv_tally_controller.hpp"
 #include "lanvid/broadcast_bus_lipsync_delay.hpp"
+#include "lanvid/intercom_iem_ducker.hpp"
 #include "ulac/ulac_midi.h"
 
 #include <atomic>
@@ -74,6 +76,7 @@ struct EngineConfig {
     uint8_t     rx_threads = 1u;          /* 1..4 */
     uint32_t    av_delay_ms = 0u;         /* ChronoAnchor A/V delay 0..500 ms (added to the RX playout) */
     bool        auto_av_lipsync = false;  /* ARCH-03 Auto A/V Lip-Sync (0..120 ms on Broadcast Tap ONLY; Stage/FOH/IEM = 0 samples) */
+    bool        afv_auto_mix = false;     /* ARCH-05A Audio-Follows-Video (AFV) via LanVidTallyArb_v1 with Manual Override */
     std::string peer_ip = "";             /* TX destination (and Direct Stagebox Peer filter) */
     uint16_t    peer_port = 50210u;       /* TX destination UDP port (--tx-port) */
     uint16_t    listen_port = 50210u;     /* RX listen UDP port (--rx-port / --port) */
@@ -187,6 +190,9 @@ struct EngineStatus {
     StageboxSyncStats stagebox;
     /* ARCH-03 Broadcast Bus Auto A/V Lip-Sync telemetry (Stage/FOH/IEM always 0.0 ms) */
     lanvid::audio::LipSyncStatus lipsync{};
+    /* ARCH-05A Intercom -> IEM Ducker & AFV Tally Controller telemetry */
+    lanvid::audio::IntercomIemStatus intercom_iem{};
+    lanvid::audio::AfvTallyStatus    afv_tally{};
     /* process */
     double   cpu_pct = 0.0;
     double   ram_mb = 0.0;
@@ -231,6 +237,29 @@ public:
     bool poll_tally_arb_lipsync_from(const LvTallyArbShm *shm, uint64_t now_ns) noexcept;
     lanvid::audio::LipSyncStatus lipsync_status() const noexcept;
     lanvid::audio::BroadcastBusLipSyncDelay &broadcast_lipsync() noexcept;
+
+    /* ARCH-05A Intercom -> IEM Monitor Bus Ducker (-14 dB, 8 ms atk / 180 ms rel, ZERO PGM/RF64/Tap bleed) */
+    bool open_intercom_shm(bool create_if_missing = false) noexcept;
+    void close_intercom_shm() noexcept;
+    void set_intercom_shm_for_test(const LvIntercomIemShm *shm) noexcept;
+    void process_iem_monitor_bus_rt(lanvid::audio::AudioBusKind kind, uint32_t bus_idx,
+                                    float *l, float *r, uint32_t frames, uint64_t now_ns = 0ULL) noexcept;
+    void process_iem_monitor_bus_i32_rt(lanvid::audio::AudioBusKind kind, uint32_t bus_idx,
+                                        int32_t *l, int32_t *r, uint32_t frames, uint64_t now_ns = 0ULL) noexcept;
+    lanvid::audio::IntercomIemDucker &intercom_ducker() noexcept;
+    lanvid::audio::IntercomIemStatus intercom_iem_status() const noexcept;
+
+    /* ARCH-05A Audio-Follows-Video (AFV) via LanVidTallyArb_v1 with Instant Manual Override */
+    void set_afv_tally_master_enabled(bool on) noexcept;
+    bool afv_tally_master_enabled() const noexcept;
+    void set_afv_tally_group(uint32_t group, const lanvid::audio::AfvGroupConfig &cfg) noexcept;
+    lanvid::audio::AfvGroupConfig afv_tally_group(uint32_t group) const noexcept;
+    void notify_manual_fader_move(uint32_t group) noexcept;
+    bool is_afv_manual_override(uint32_t group) const noexcept;
+    bool poll_tally_arb_afv(uint64_t now_ns = 0ULL) noexcept;
+    bool poll_tally_arb_afv_from(const LvTallyArbShm *shm, uint64_t now_ns) noexcept;
+    lanvid::audio::AfvTallyStatus afv_tally_status() const noexcept;
+    lanvid::audio::AfvTallyController &afv_tally() noexcept;
 
     Patchbay &tx_patch() { return tx_patch_; }
     Patchbay &rx_patch() { return rx_patch_; }

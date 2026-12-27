@@ -1039,6 +1039,21 @@ void StudioUi::build_tab_transport() {
             build();
         },
         [this]() { return cfg_.auto_av_lipsync; });
+    add("afv.auto_mix",
+        tr("AFV Автомікш", "AFV Auto-Mix"),
+        Kind::Toggle, 2, { rx + 158.f, ry + 30.f, 134.f, 24.f },
+        [this]() {
+            cfg_.afv_auto_mix = !cfg_.afv_auto_mix;
+            e_.set_afv_tally_master_enabled(cfg_.afv_auto_mix);
+            (void)e_.poll_tally_arb_afv();
+            st_ = e_.status();
+            ++ui_op_epoch_;
+            say(cfg_.afv_auto_mix
+                    ? tr("AFV Автомікш (TallyArb): ON", "AFV Auto-Mix (TallyArb): ON")
+                    : tr("AFV Автомікш: OFF", "AFV Auto-Mix: OFF"));
+            build();
+        },
+        [this]() { return cfg_.afv_auto_mix; });
 
     /* Bottom full-width Meter Bridge controls */
     const float my = top + 214.f;
@@ -1344,6 +1359,7 @@ std::string StudioUi::fingerprint() const {
     f += "|bank " + std::to_string(bank_) + " page " + std::to_string(dst_page_) + " prx " + std::to_string(patch_rx_ ? 1 : 0);
     f += "|op " + std::to_string(ui_op_epoch_) + " diag " + std::to_string(lv_diag_is_enabled_fast()) +
          " avls " + std::to_string(cfg_.auto_av_lipsync ? 1 : 0) +
+         " afv " + std::to_string(cfg_.afv_auto_mix ? 1 : 0) +
          " rt " + std::to_string(auth_req_tab_ ? 1 : 0) +
          " au " + auth_user_text_ + " as " + auth_server_text_ + " ap " + std::to_string(auth_pass_text_.size());
     return f;
@@ -1353,6 +1369,7 @@ void StudioUi::tick() {
     ++frames_;
     lv_diag_ui_heartbeat();
     (void)e_.poll_tally_arb_lipsync();
+    (void)e_.poll_tally_arb_afv();
     st_ = e_.status();
     e_.meters(meters_, meters_tx_);
     if (matrix_pro_) {
@@ -1727,11 +1744,12 @@ void StudioUi::draw_tab_transport(Canvas &c, const ThemePalette &p) {
             ? (ls.video_profile_mode == LV_PROFILE_BROADCAST_HQ ? "HQ" : "ULL")
             : "IDLE";
         char ls_buf[96]{};
-        std::snprintf(ls_buf, sizeof(ls_buf), "Bcast: %.1f ms | Stage/IEM: %.1f ms [%s]",
+        std::snprintf(ls_buf, sizeof(ls_buf), "Bcast:%.1fms IEM:%.1fms [%s] AFV:%s",
                       static_cast<double>(ls.effective_delay_ms),
                       static_cast<double>(ls.stage_iem_delay_ms),
-                      prof);
-        c.text({ rx + 170.f, top + 176.f, std::max(160.f, rw - 182.f), 20.f },
+                      prof,
+                      st_.afv_tally.master_enabled ? "ON" : "OFF");
+        c.text({ rx + 302.f, top + 176.f, std::max(140.f, rw - 314.f), 20.f },
                ls_buf, Font::Mono, ls.auto_enabled ? p.green : p.text_muted, Align::Left);
     }
 

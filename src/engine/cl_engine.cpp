@@ -466,6 +466,11 @@ struct Engine::Impl {
     lanvid::audio::BroadcastBusLipSyncDelay broadcast_lipsync;
     lanvid::audio::TallyArbDelayPoller      tally_poller;
     std::vector<int32_t>                    tap_delay_buf;
+    /* ARCH-05A Intercom -> IEM Ducker & AFV Tally Controller */
+    lanvid::audio::IntercomIemDucker        intercom_ducker;
+    lanvid::audio::IntercomIemShmHandle     intercom_shm_handle;
+    std::atomic<const LvIntercomIemShm *>   intercom_shm_override{nullptr};
+    lanvid::audio::AfvTallyController       afv_tally;
 
     struct PodRuntimeCfg {
         uint16_t    listen_port = 50210u;
@@ -1347,6 +1352,8 @@ void Engine::Impl::rx_main() {
         S.dac.assign(static_cast<size_t>(S.ch) * S.N, 0);
         S.out.assign(static_cast<size_t>(kPatchCh) * S.N, 0);
         broadcast_lipsync.prepare_i32(S.rate, kPatchCh, 10u);
+        intercom_ducker.prepare(S.rate);
+        afv_tally.prepare(S.rate);
         tap_delay_buf.assign(S.out.size(), 0);
         S.calib_iat.reserve(16384u);
         S.calib_scratch.reserve(16384u);
@@ -1521,6 +1528,12 @@ void Engine::Impl::rx_main() {
         const uint32_t oc = std::min<uint32_t>(sink_ch, kPatchCh);
         Patchbay::apply(pm, S.dac.data(), S.ch, S.out.data(), oc, S.N, S.N);
         if (S.s.bit_depth == 16u) for (uint32_t i = 0u; i < oc * S.N; ++i) S.out[i] *= 256;
+        if (afv_tally.master_enabled()) {
+            const uint32_t afv_n = std::min<uint32_t>(oc, lanvid::audio::AfvTallyController::kMaxGroups);
+            for (uint32_t ch = 0u; ch < afv_n; ++ch) {
+                afv_tally.process_group_i32_rt(ch, S.out.data() + static_cast<size_t>(ch) * S.N, nullptr, S.N);
+            }
+        }
         if (peak_reset_rx.exchange(false)) meter.reset_peaks();
         meter.add_block(S.out.data(), S.N, S.N, S.prev_incomplete);
 
@@ -1566,6 +1579,20 @@ void Engine::Impl::rx_main() {
             }
         }
         if (play != nullptr && play->ready()) {
+            /* ARCH-05A: Apply Intercom -> IEM smooth -14 dB ducking + director talkback STRICTLY ONLY
+             * to the physical IEM monitor output bus AFTER Broadcast Tap and DAW/RF64 have been published
+             * (guarantees bit-exact 0.0f bleed into CrossLink_Broadcast_Tap, PGM, and RF64!). */
+            if (c.iem_bus > 0u && oc >= 1u) {
+                const LvIntercomIemShm *ic_shm = intercom_shm_override.load(std::memory_order_acquire);
+                if (!ic_shm) ic_shm = intercom_shm_handle.view();
+                if (ic_shm) {
+                    (void)intercom_ducker.begin_block_rt(ic_shm, static_cast<uint64_t>(std::max<int64_t>(0, now)), S.N);
+                    const uint32_t bus_idx = static_cast<uint32_t>(c.iem_bus - 1u);
+                    int32_t *ol = S.out.data();
+                    int32_t *or_ = (oc >= 2u) ? (S.out.data() + S.N) : nullptr;
+                    intercom_ducker.apply_bus_i32_rt(lanvid::audio::AudioBusKind::IemMonitor, bus_idx, ol, or_, S.N);
+                }
+            }
             if (!io.is_playback_armed()) {
                 /* Pre-fill LocalRing to 3*burst_frames + 3*N, write first decoded frame, then arm WASAPI Exclusive DMA (0 startup XRUNs!) */
                 const uint64_t want = std::max<uint64_t>(4u * static_cast<uint64_t>(S.N),
@@ -2361,6 +2388,8 @@ void Engine::stop() {
         I.tap_ok = false;
     }
     I.tally_poller.close();
+    I.intercom_shm_handle.close();
+    I.afv_tally.close_system_shm();
     if (I.legacy_ok) {
         I.legacy_bus.close();
         I.legacy_ok = false;
@@ -2378,6 +2407,7 @@ void Engine::set_config(const EngineConfig &in) {
     control_epoch_.fetch_add(1u);
     impl_->av_delay_ms.store(c.av_delay_ms);
     impl_->broadcast_lipsync.set_auto_enabled(c.auto_av_lipsync);
+    impl_->afv_tally.set_master_enabled(c.afv_auto_mix);
     impl_->test_signal.store(static_cast<uint8_t>(c.test_signal));
     const bool same = old.mode == c.mode && old.channels == c.channels && old.sample_rate == c.sample_rate && old.bit_depth == c.bit_depth &&
                       old.quality == c.quality && old.transport == c.transport && old.fec == c.fec && old.buffer == c.buffer &&
@@ -2427,6 +2457,8 @@ EngineStatus Engine::status() const {
     s.broadcast_tap_active = I.tap_ok;
     s.legacy_mirror_active = I.legacy_ok && I.legacy_bus.reader_active(legacy_bus_now_ms());
     s.lipsync = I.broadcast_lipsync.status();
+    s.intercom_iem = I.intercom_ducker.status();
+    s.afv_tally = I.afv_tally.status();
 
     ClShmHeader *h = I.shm_ok ? I.shm.header() : nullptr;
     if (h == nullptr) {
@@ -2543,6 +2575,92 @@ lanvid::audio::LipSyncStatus Engine::lipsync_status() const noexcept {
 
 lanvid::audio::BroadcastBusLipSyncDelay &Engine::broadcast_lipsync() noexcept {
     return impl_->broadcast_lipsync;
+}
+
+bool Engine::open_intercom_shm(bool create_if_missing) noexcept {
+    const uint32_t sr = impl_->snap_pod().sample_rate;
+    return impl_->intercom_shm_handle.open(create_if_missing, sr ? sr : 48000u);
+}
+
+void Engine::close_intercom_shm() noexcept {
+    impl_->intercom_shm_handle.close();
+}
+
+void Engine::set_intercom_shm_for_test(const LvIntercomIemShm *shm) noexcept {
+    impl_->intercom_shm_override.store(shm, std::memory_order_release);
+}
+
+void Engine::process_iem_monitor_bus_rt(lanvid::audio::AudioBusKind kind, uint32_t bus_idx,
+                                        float *l, float *r, uint32_t frames, uint64_t now_ns) noexcept {
+    const LvIntercomIemShm *ic_shm = impl_->intercom_shm_override.load(std::memory_order_acquire);
+    if (!ic_shm) ic_shm = impl_->intercom_shm_handle.view();
+    if (!ic_shm) return;
+    const uint64_t ts = (now_ns != 0ULL) ? now_ns : static_cast<uint64_t>(std::max<int64_t>(0, monotonic_time_ns()));
+    (void)impl_->intercom_ducker.begin_block_rt(ic_shm, ts, frames);
+    impl_->intercom_ducker.apply_bus_stereo_rt(kind, bus_idx, l, r, frames);
+}
+
+void Engine::process_iem_monitor_bus_i32_rt(lanvid::audio::AudioBusKind kind, uint32_t bus_idx,
+                                            int32_t *l, int32_t *r, uint32_t frames, uint64_t now_ns) noexcept {
+    const LvIntercomIemShm *ic_shm = impl_->intercom_shm_override.load(std::memory_order_acquire);
+    if (!ic_shm) ic_shm = impl_->intercom_shm_handle.view();
+    if (!ic_shm) return;
+    const uint64_t ts = (now_ns != 0ULL) ? now_ns : static_cast<uint64_t>(std::max<int64_t>(0, monotonic_time_ns()));
+    (void)impl_->intercom_ducker.begin_block_rt(ic_shm, ts, frames);
+    impl_->intercom_ducker.apply_bus_i32_rt(kind, bus_idx, l, r, frames);
+}
+
+lanvid::audio::IntercomIemDucker &Engine::intercom_ducker() noexcept {
+    return impl_->intercom_ducker;
+}
+
+lanvid::audio::IntercomIemStatus Engine::intercom_iem_status() const noexcept {
+    return impl_->intercom_ducker.status();
+}
+
+void Engine::set_afv_tally_master_enabled(bool on) noexcept {
+    control_epoch_.fetch_add(1u, std::memory_order_relaxed);
+    impl_->afv_tally.set_master_enabled(on);
+    std::lock_guard<std::mutex> g(impl_->cfg_m);
+    impl_->cfg.afv_auto_mix = on;
+}
+
+bool Engine::afv_tally_master_enabled() const noexcept {
+    return impl_->afv_tally.master_enabled();
+}
+
+void Engine::set_afv_tally_group(uint32_t group, const lanvid::audio::AfvGroupConfig &cfg) noexcept {
+    control_epoch_.fetch_add(1u, std::memory_order_relaxed);
+    impl_->afv_tally.set_group_config(group, cfg);
+}
+
+lanvid::audio::AfvGroupConfig Engine::afv_tally_group(uint32_t group) const noexcept {
+    return impl_->afv_tally.group_config(group);
+}
+
+void Engine::notify_manual_fader_move(uint32_t group) noexcept {
+    impl_->afv_tally.notify_manual_fader_move(group);
+}
+
+bool Engine::is_afv_manual_override(uint32_t group) const noexcept {
+    return impl_->afv_tally.is_manual_override(group);
+}
+
+bool Engine::poll_tally_arb_afv(uint64_t now_ns) noexcept {
+    const uint64_t t_ns = (now_ns != 0ULL) ? now_ns : static_cast<uint64_t>(std::max<int64_t>(0, monotonic_time_ns()));
+    return impl_->afv_tally.poll_system_shm(t_ns);
+}
+
+bool Engine::poll_tally_arb_afv_from(const LvTallyArbShm *shm, uint64_t now_ns) noexcept {
+    return impl_->afv_tally.poll_tally_arb_shm(shm, now_ns);
+}
+
+lanvid::audio::AfvTallyStatus Engine::afv_tally_status() const noexcept {
+    return impl_->afv_tally.status();
+}
+
+lanvid::audio::AfvTallyController &Engine::afv_tally() noexcept {
+    return impl_->afv_tally;
 }
 
 } /* namespace crosslink */
