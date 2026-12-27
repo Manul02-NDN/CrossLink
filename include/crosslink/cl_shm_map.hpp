@@ -32,8 +32,9 @@
 #include <unistd.h>
 #endif
 
-#if defined(__AVX2__)
-#include <immintrin.h>
+#if defined(_M_X64) || defined(_M_AMD64) || defined(__SSE2__)
+#include <emmintrin.h>
+#define CL_SHM_SSE2 1
 #endif
 
 namespace crosslink {
@@ -455,8 +456,8 @@ public:
         }
 
         constexpr float kScale24 = 1.0f / 8388608.0f;
-#if defined(__AVX2__)
-        const __m256 vscale = _mm256_set1_ps(kScale24);
+#if defined(CL_SHM_SSE2)
+        const __m128 vscale = _mm_set1_ps(kScale24);
 #endif
         const uint32_t mask = kLegacyBusFrames - 1u;
         for (uint32_t c = 0u; c < ch_n; ++c) {
@@ -466,11 +467,11 @@ public:
             if (pos0 + frames <= kLegacyBusFrames) {
                 float *dst = dst_ring + pos0;
                 uint32_t i = 0u;
-#if defined(__AVX2__)
-                for (; i + 8u <= frames; i += 8u) {
-                    const __m256i vi = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
-                    const __m256  vf = _mm256_mul_ps(_mm256_cvtepi32_ps(vi), vscale);
-                    _mm256_storeu_ps(dst + i, vf);
+#if defined(CL_SHM_SSE2)
+                for (; i + 4u <= frames; i += 4u) {
+                    const __m128i vi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+                    const __m128  vf = _mm_mul_ps(_mm_cvtepi32_ps(vi), vscale);
+                    _mm_storeu_ps(dst + i, vf);
                 }
 #endif
                 for (; i < frames; ++i) dst[i] = static_cast<float>(src[i]) * kScale24;

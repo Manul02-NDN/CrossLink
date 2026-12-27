@@ -52,7 +52,7 @@ endif()
 
 if(MSVC)
     # C4324: alignas(64) padding of the SHM / SeqLock structures is intended (cache-line separation)
-    set(CL_WARN /W4 /WX /permissive- /utf-8 /arch:AVX2 /wd4324)
+    set(CL_WARN /W4 /WX /permissive- /utf-8 /wd4324)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 else()
     set(CL_WARN -Wall -Wextra -Wpedantic -Werror -Wno-gnu-zero-variadic-macro-arguments)
