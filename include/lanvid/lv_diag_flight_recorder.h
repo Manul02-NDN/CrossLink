@@ -1,6 +1,6 @@
 /*
  * LanVid / ChronoOS Sovereign Diagnostics Flight Recorder
- * Copyright (c) 2026 LanVid Project Contributors
+ * Copyright (c) 2026 LanVid Project Contributors. Licensed under the MIT License.
  * SPDX-License-Identifier: MIT
  *
  * Self-contained, header-only C99 / C++20 real-time flight recorder:
@@ -553,7 +553,7 @@ LV_DIAG_INLINE size_t lv_diag_sanitize_text(const char* src, char* dst, size_t d
     }
 
     while (src[i] != '\0' && (out + 1u) < dst_cap) {
-        /* 1. Windows user home: X:\Users\<name> or X:/Users/<name> */
+        /* 1. Windows user home directory prefix (drive-colon-sep + "Users" + sep + account) */
         if (((src[i] >= 'A' && src[i] <= 'Z') || (src[i] >= 'a' && src[i] <= 'z')) &&
             src[i + 1u] == ':' && lv_diag_is_path_sep(src[i + 2u])) {
             if (lv_diag_strncasecmp_lit(src + i + 3u, "users", 5u) &&

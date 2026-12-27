@@ -8,6 +8,7 @@
 
 #include "cl_ui.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -113,6 +114,29 @@ public:
         CTLineDraw(draw, cg);
         CGContextRestoreGState(cg);
         if (trunc != nullptr) CFRelease(trunc);
+        CFRelease(line);
+        CFRelease(as);
+        CFRelease(attrs);
+        CGColorRelease(col);
+        CFRelease(str);
+    }
+    void text_angled(float x, float y, float angle_deg, const std::string &s, Font f, Color c) override {
+        if (s.empty() || cg == nullptr) return;
+        CFStringRef str = CFStringCreateWithBytes(nullptr, reinterpret_cast<const UInt8 *>(s.data()), static_cast<CFIndex>(s.size()), kCFStringEncodingUTF8, false);
+        if (str == nullptr) return;
+        CGColorRef col = CGColorCreateSRGB(c.r, c.g, c.b, c.a);
+        const void *keys[] = { kCTFontAttributeName, kCTForegroundColorAttributeName };
+        const void *vals[] = { fonts_[static_cast<int>(f)], col };
+        CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFAttributedStringRef as = CFAttributedStringCreate(nullptr, str, attrs);
+        CTLineRef line = CTLineCreateWithAttributedString(as);
+        CGContextSaveGState(cg);
+        CGContextTranslateCTM(cg, static_cast<CGFloat>(x), static_cast<CGFloat>(y));
+        CGContextRotateCTM(cg, static_cast<CGFloat>(angle_deg) * static_cast<CGFloat>(3.14159265358979323846 / 180.0));
+        CGContextSetTextMatrix(cg, CGAffineTransformMakeScale(1.0, -1.0));
+        CGContextSetTextPosition(cg, 0.0, 0.0);
+        CTLineDraw(line, cg);
+        CGContextRestoreGState(cg);
         CFRelease(line);
         CFRelease(as);
         CFRelease(attrs);

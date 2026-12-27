@@ -128,7 +128,7 @@ private:
     std::atomic<bool>                     loop_guard_{true};
     std::array<LocalPatchSnapshot, 4>     quick_scenes_{};
     std::array<bool, 4>                   quick_scene_valid_{};
-    std::array<std::string, 512>          ch_labels_{};
+    std::array<std::string, 2048>         ch_labels_{};
 };
 
 /*

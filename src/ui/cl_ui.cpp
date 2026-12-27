@@ -5,6 +5,7 @@
 #include "cl_net_util.hpp"
 #include "cl_preset.hpp"
 #include "crosslink/cl_virtual_shm.h"
+#include "lanvid/lv_diag_flight_recorder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -998,6 +999,30 @@ void StudioUi::build_tab_transport() {
             ++ui_op_epoch_;
         });
     }
+    ry += 38.f;
+    const bool diag_on = (lv_diag_is_enabled_fast() != 0);
+    add("diag.policy",
+        diag_on ? tr("Діагностика: ON", "Diagnostics: ON") : tr("Діагностика: OFF", "Diagnostics: OFF"),
+        Kind::Toggle, 2, { rx, ry, 146.f, bh },
+        [this]() {
+            const int next = (lv_diag_is_enabled_fast() != 0) ? 0 : 1;
+            (void)lv_diag_set_policy_enabled(next);
+            ++ui_op_epoch_;
+            say(next ? tr("Діагностика увімкнена", "Diagnostics enabled")
+                     : tr("Діагностика вимкнена", "Diagnostics disabled"));
+            build();
+        },
+        []() { return lv_diag_is_enabled_fast() != 0; });
+    add("diag.export",
+        tr("Експортувати діагностику (.lvdiag)", "Export Diagnostics (.lvdiag)"),
+        Kind::Button, 2, { rx + 152.f, ry, 234.f, bh },
+        [this]() {
+            const std::string out_path = preset_dir() + "/CrossLink_diagnostics.lvdiag";
+            const int ok = lv_diag_export_report(out_path.c_str(), "{\"app\":\"CrossLinkStudio\"}");
+            ++ui_op_epoch_;
+            say(ok ? tr("Діагностику збережено (.lvdiag)", "Diagnostics exported (.lvdiag)")
+                   : tr("Помилка експорту діагностики", "Diagnostics export failed"));
+        });
 
     /* Bottom full-width Meter Bridge controls */
     const float my = top + 214.f;
@@ -1301,13 +1326,15 @@ std::string StudioUi::fingerprint() const {
     f += "|focus " + focus_ + "|toast " + toast_ + "|pop " + (popup_.open ? popup_.owner_id : "0");
     f += "|view " + std::to_string(meter_view_) + " side " + std::to_string(meters_tx_ ? 1 : 0);
     f += "|bank " + std::to_string(bank_) + " page " + std::to_string(dst_page_) + " prx " + std::to_string(patch_rx_ ? 1 : 0);
-    f += "|op " + std::to_string(ui_op_epoch_) + " rt " + std::to_string(auth_req_tab_ ? 1 : 0) +
+    f += "|op " + std::to_string(ui_op_epoch_) + " diag " + std::to_string(lv_diag_is_enabled_fast()) +
+         " rt " + std::to_string(auth_req_tab_ ? 1 : 0) +
          " au " + auth_user_text_ + " as " + auth_server_text_ + " ap " + std::to_string(auth_pass_text_.size());
     return f;
 }
 
 void StudioUi::tick() {
     ++frames_;
+    lv_diag_ui_heartbeat();
     st_ = e_.status();
     e_.meters(meters_, meters_tx_);
     if (matrix_pro_) {

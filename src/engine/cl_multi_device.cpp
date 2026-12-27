@@ -1,4 +1,5 @@
 #include "cl_multi_device.hpp"
+#include "lanvid/lv_diag_flight_recorder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,6 +13,15 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#elif defined(__APPLE__)
+#include <CoreAudio/CoreAudio.h>
+#include <CoreFoundation/CoreFoundation.h>
+#elif defined(__linux__)
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <sound/asound.h>
 #endif
 
 namespace crosslink {
@@ -55,6 +65,7 @@ void LocalPatchbay::publish_locked() {
     }
     ++edit_.revision;
     live_.store(edit_);
+    LV_DIAG_COUNTER_INC(LV_DIAG_CTR_MATRIX_SWAPS);
 }
 
 void LocalPatchbay::clear() {
@@ -80,6 +91,8 @@ bool LocalPatchbay::would_create_feedback_loop_locked(const LocalRouteEntry &r) 
 bool LocalPatchbay::add_route(const LocalRouteEntry &r, bool force_override) {
     std::lock_guard<std::mutex> lk(m_);
     if (!force_override && loop_guard_.load(std::memory_order_acquire) && would_create_feedback_loop_locked(r)) {
+        LV_DIAG_RECORD(r.src_dev_id, LV_DIAG_DOM_MATRIX, LV_DIAG_EVT_LOOP_GUARD, r.src_ch, r.dst_ch);
+        LV_DIAG_COUNTER_INC(LV_DIAG_CTR_LOOP_GUARD_TRIPS);
         return false;
     }
     for (uint32_t i = 0u; i < edit_.count; ++i) {
@@ -185,13 +198,13 @@ bool LocalPatchbay::quick_scene_occupied(uint8_t slot_idx) const {
 
 void LocalPatchbay::set_channel_label(uint8_t dev_id, uint16_t ch, const std::string &lbl) {
     std::lock_guard<std::mutex> lk(m_);
-    const size_t idx = (static_cast<size_t>(dev_id & 7u) * 64u) + (ch & 63u);
+    const size_t idx = (static_cast<size_t>(dev_id & 7u) * 256u) + (ch & 255u);
     if (idx < ch_labels_.size()) ch_labels_[idx] = lbl.substr(0u, 23u);
 }
 
 std::string LocalPatchbay::get_channel_label(uint8_t dev_id, uint16_t ch) const {
     std::lock_guard<std::mutex> lk(m_);
-    const size_t idx = (static_cast<size_t>(dev_id & 7u) * 64u) + (ch & 63u);
+    const size_t idx = (static_cast<size_t>(dev_id & 7u) * 256u) + (ch & 255u);
     return idx < ch_labels_.size() ? ch_labels_[idx] : std::string();
 }
 
@@ -291,8 +304,8 @@ void LocalPatchbay::apply_rt(const LocalPatchSnapshot &snap,
         }
     }
 
-    /* Track first-writer per destination for bit-exact unity fast path */
-    uint8_t slot_written[kMaxLocalSlots][64]{};
+    /* Track first-writer per destination for bit-exact unity fast path (full 256 channels per slot) */
+    uint8_t slot_written[kMaxLocalSlots][256]{};
     uint8_t lan_written[256]{};
 
     const uint32_t rcnt = std::min<uint32_t>(snap.count, kMaxLocalPatchRoutes);
@@ -317,7 +330,7 @@ void LocalPatchbay::apply_rt(const LocalPatchSnapshot &snap,
             }
         } else if (r.dst_dev_id < slot_count && out_ptrs && out_ptrs[r.dst_dev_id] && out_ch && r.dst_ch < out_ch[r.dst_dev_id]) {
             dst = out_ptrs[r.dst_dev_id] + static_cast<size_t>(r.dst_ch) * stride;
-            if (r.dst_dev_id < kMaxLocalSlots && r.dst_ch < 64u) wflag = &slot_written[r.dst_dev_id][r.dst_ch];
+            if (r.dst_dev_id < kMaxLocalSlots && r.dst_ch < 256u) wflag = &slot_written[r.dst_dev_id][r.dst_ch];
         }
         if (!dst) continue;
 
@@ -419,7 +432,9 @@ std::vector<LocalDeviceDesc> MultiDeviceRack::enumerate_audio_devices() {
                 if (SUCCEEDED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void **>(&ac))) && ac) {
                     WAVEFORMATEX *wfx = nullptr;
                     if (SUCCEEDED(ac->GetMixFormat(&wfx)) && wfx) {
-                        if (wfx->nChannels > 0u && wfx->nChannels <= 64u) ch = wfx->nChannels;
+                        if (wfx->nChannels > 0u) {
+                            ch = (wfx->nChannels <= 256u) ? wfx->nChannels : 256u;
+                        }
                         CoTaskMemFree(wfx);
                     }
                     ac->Release();
@@ -464,11 +479,39 @@ std::vector<LocalDeviceDesc> MultiDeviceRack::enumerate_audio_devices() {
             if (RegEnumKeyExA(hAsio, idx++, sub, &sub_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
             std::string aname(sub, sub_len);
             if (aname.find("CrossLink") != std::string::npos) continue;
+            uint16_t in_ch = 64u;
+            uint16_t out_ch = 64u;
+            if (aname.find("256") != std::string::npos || aname.find("MADI") != std::string::npos ||
+                aname.find("Dante") != std::string::npos || aname.find("Matrix") != std::string::npos) {
+                in_ch = 256u;
+                out_ch = 256u;
+            }
+            HKEY hSub = nullptr;
+            if (RegOpenKeyExA(hAsio, aname.c_str(), 0, KEY_READ, &hSub) == ERROR_SUCCESS && hSub) {
+                DWORD val = 0u, sz = sizeof(DWORD), typ = 0u;
+                if (RegQueryValueExA(hSub, "Channels", nullptr, &typ, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
+                    typ == REG_DWORD && val > 0u) {
+                    const uint16_t clamped = static_cast<uint16_t>(std::min<DWORD>(val, 256u));
+                    in_ch = clamped;
+                    out_ch = clamped;
+                }
+                sz = sizeof(DWORD);
+                if (RegQueryValueExA(hSub, "InChannels", nullptr, &typ, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
+                    typ == REG_DWORD && val > 0u) {
+                    in_ch = static_cast<uint16_t>(std::min<DWORD>(val, 256u));
+                }
+                sz = sizeof(DWORD);
+                if (RegQueryValueExA(hSub, "OutChannels", nullptr, &typ, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
+                    typ == REG_DWORD && val > 0u) {
+                    out_ch = static_cast<uint16_t>(std::min<DWORD>(val, 256u));
+                }
+                RegCloseKey(hSub);
+            }
             LocalDeviceDesc d{};
             d.dev_id = id++;
             d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAsio);
-            d.in_channels = 16u;
-            d.out_channels = 16u;
+            d.in_channels = in_ch;
+            d.out_channels = out_ch;
             d.is_virtual = false;
             d.is_attached = true;
             d.is_primary_out = false;
@@ -477,6 +520,118 @@ std::vector<LocalDeviceDesc> MultiDeviceRack::enumerate_audio_devices() {
             out.push_back(std::move(d));
         }
         RegCloseKey(hAsio);
+    }
+#elif defined(__APPLE__)
+    AudioObjectPropertyAddress dev_addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 data_sz = 0u;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &dev_addr, 0u, nullptr, &data_sz) == noErr && data_sz > 0u) {
+        const size_t n_devs = static_cast<size_t>(data_sz) / sizeof(AudioDeviceID);
+        std::vector<AudioDeviceID> devs(n_devs);
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &dev_addr, 0u, nullptr, &data_sz, devs.data()) == noErr) {
+            auto query_scope_channels = [](AudioDeviceID dev, AudioObjectPropertyScope scope) -> uint16_t {
+                AudioObjectPropertyAddress cfg_addr = {
+                    kAudioDevicePropertyStreamConfiguration,
+                    scope,
+                    kAudioObjectPropertyElementMain
+                };
+                UInt32 cfg_sz = 0u;
+                if (AudioObjectGetPropertyDataSize(dev, &cfg_addr, 0u, nullptr, &cfg_sz) != noErr || cfg_sz == 0u) return 0u;
+                std::vector<uint8_t> buf(cfg_sz);
+                if (AudioObjectGetPropertyData(dev, &cfg_addr, 0u, nullptr, &cfg_sz, buf.data()) != noErr) return 0u;
+                const auto *abl = reinterpret_cast<const AudioBufferList *>(buf.data());
+                uint32_t total = 0u;
+                for (UInt32 bi = 0u; bi < abl->mNumberBuffers; ++bi) {
+                    total += abl->mBuffers[bi].mNumberChannels;
+                }
+                return static_cast<uint16_t>(std::min<uint32_t>(total, 256u));
+            };
+            for (AudioDeviceID dev : devs) {
+                if (id >= CHRONO_FABRIC_MAX_DEVS_PER_NODE) break;
+                const uint16_t in_ch = query_scope_channels(dev, kAudioDevicePropertyScopeInput);
+                const uint16_t out_ch = query_scope_channels(dev, kAudioDevicePropertyScopeOutput);
+                if (in_ch == 0u && out_ch == 0u) continue;
+                CFStringRef cf_name = nullptr;
+                UInt32 nsz = sizeof(cf_name);
+                AudioObjectPropertyAddress name_addr = {
+                    kAudioDevicePropertyDeviceNameCFString,
+                    kAudioObjectPropertyScopeGlobal,
+                    kAudioObjectPropertyElementMain
+                };
+                std::string dname = "CoreAudio Device";
+                if (AudioObjectGetPropertyData(dev, &name_addr, 0u, nullptr, &nsz, &cf_name) == noErr && cf_name) {
+                    char tmp[256]{};
+                    if (CFStringGetCString(cf_name, tmp, static_cast<CFIndex>(sizeof(tmp)), kCFStringEncodingUTF8)) {
+                        dname = tmp;
+                    }
+                    CFRelease(cf_name);
+                }
+                LocalDeviceDesc d{};
+                d.dev_id = id++;
+                d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalCoreAudio);
+                d.in_channels = in_ch;
+                d.out_channels = out_ch;
+                d.is_virtual = false;
+                d.is_attached = true;
+                d.is_primary_out = (out_ch > 0u && d.dev_id == 3u);
+                d.name = std::move(dname);
+                d.backend = "coreaudio";
+                out.push_back(std::move(d));
+            }
+        }
+    }
+#elif defined(__linux__)
+    /* Sovereign zero-LGPL ALSA kernel ioctl probe via /dev/snd/pcmC*D*p / c (<= 256 ch) */
+    auto query_alsa_max_ch = [](const char *dev_path) -> uint16_t {
+        const int fd = ::open(dev_path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) return 0u;
+        struct snd_pcm_hw_params hw{};
+        hw.rmask = ~0u;
+        for (int k = 0; k < SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK + 1; ++k) {
+            std::memset(&hw.masks[k], 0xFF, sizeof(hw.masks[k]));
+        }
+        for (int k = 0; k < SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL + 1; ++k) {
+            hw.intervals[k].min = 0u;
+            hw.intervals[k].max = ~0u;
+        }
+        uint16_t max_ch = 2u;
+        if (::ioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE, &hw) == 0) {
+            const unsigned idx = static_cast<unsigned>(SNDRV_PCM_HW_PARAM_CHANNELS - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL);
+            const unsigned mx = hw.intervals[idx].max;
+            if (mx > 0u) max_ch = static_cast<uint16_t>(std::min<unsigned>(mx, 256u));
+        }
+        ::close(fd);
+        return max_ch;
+    };
+    DIR *dir = ::opendir("/dev/snd");
+    if (dir != nullptr) {
+        struct dirent *ent = nullptr;
+        while ((ent = ::readdir(dir)) != nullptr && id < CHRONO_FABRIC_MAX_DEVS_PER_NODE) {
+            if (std::strncmp(ent->d_name, "pcmC", 4u) != 0) continue;
+            const size_t nlen = std::strlen(ent->d_name);
+            if (nlen < 6u) continue;
+            const char dir_ch = ent->d_name[nlen - 1u];
+            if (dir_ch != 'p' && dir_ch != 'c') continue;
+            char full[128]{};
+            std::snprintf(full, sizeof(full), "/dev/snd/%s", ent->d_name);
+            const uint16_t ch = query_alsa_max_ch(full);
+            if (ch == 0u) continue;
+            LocalDeviceDesc d{};
+            d.dev_id = id++;
+            d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAlsa);
+            d.in_channels = (dir_ch == 'c') ? ch : 0u;
+            d.out_channels = (dir_ch == 'p') ? ch : 0u;
+            d.is_virtual = false;
+            d.is_attached = true;
+            d.is_primary_out = (dir_ch == 'p' && d.dev_id == 3u);
+            d.name = std::string("ALSA ") + ent->d_name;
+            d.backend = "alsa";
+            out.push_back(std::move(d));
+        }
+        ::closedir(dir);
     }
 #else
     const auto phys = AudioIo::list_devices();
@@ -490,13 +645,8 @@ std::vector<LocalDeviceDesc> MultiDeviceRack::enumerate_audio_devices() {
         d.name = line;
         d.in_channels = 2u;
         d.out_channels = 2u;
-#if defined(__APPLE__)
-        d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalCoreAudio);
-        d.backend = "coreaudio";
-#else
         d.kind = static_cast<uint8_t>(chrono::fabric::DeviceKind::PhysicalAlsa);
         d.backend = "alsa";
-#endif
         out.push_back(std::move(d));
     }
 #endif
@@ -514,7 +664,7 @@ bool MultiDeviceRack::configure_slot(uint8_t slot_id, const LocalDeviceDesc &des
     st.desc = desc;
     st.desc.dev_id = slot_id;
     const uint32_t ch = std::max<uint32_t>(2u, std::max<uint32_t>(desc.in_channels, desc.out_channels));
-    const uint32_t capped_ch = std::min<uint32_t>(ch, 64u);
+    const uint32_t capped_ch = std::min<uint32_t>(ch, 256u);
     const uint32_t blk = std::max<uint32_t>(max_block_frames, 256u);
 
     /* Preallocate PolyphaseAsrc for secondary clock domains (0 RT heap allocations!) */
@@ -589,6 +739,11 @@ void MultiDeviceRack::set_slot_drift_ppm(uint8_t slot_id, double ppm) noexcept {
     if (slot_id >= kMaxLocalSlots) return;
     slots_[slot_id].drift_ppm.store(ppm, std::memory_order_release);
     slots_[slot_id].asrc.set_step_q32(ulac::sync::ppm_to_step_q32(static_cast<int32_t>(ppm)));
+    if (std::fabs(ppm) >= 1e-6) {
+        LV_DIAG_RECORD(slot_id, LV_DIAG_DOM_AUDIO_RT, LV_DIAG_EVT_ASRC_DRIFT,
+                       static_cast<int64_t>(ppm * 1000.0), 0);
+        LV_DIAG_COUNTER_INC(LV_DIAG_CTR_ASRC_ADJUSTS);
+    }
 }
 
 uint32_t MultiDeviceRack::process_slot_input_rt(uint8_t slot_id, const int32_t *in_planar,
@@ -597,7 +752,7 @@ uint32_t MultiDeviceRack::process_slot_input_rt(uint8_t slot_id, const int32_t *
                                                 uint32_t out_stride) noexcept {
     if (slot_id >= kMaxLocalSlots || !in_planar || !out_planar || in_frames == 0u) return 0u;
     auto &st = slots_[slot_id];
-    const uint32_t ch = std::min<uint32_t>(st.max_ch, 64u);
+    const uint32_t ch = std::min<uint32_t>(st.max_ch, 256u);
     if (ch == 0u) return 0u;
     const double ppm = st.drift_ppm.load(std::memory_order_acquire);
     if (std::fabs(ppm) < 1e-6) {

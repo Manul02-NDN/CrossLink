@@ -67,6 +67,11 @@ public:
 
     void set_lan_fabric_mode(bool lan_mode);
     bool lan_fabric_mode() const noexcept { return lan_mode_; }
+    void set_topology(std::vector<ClMatrixGroup> src_groups,
+                      std::vector<ClMatrixGroup> dst_groups,
+                      std::vector<std::string> src_names,
+                      std::vector<std::string> dst_names,
+                      bool auto_collapse_large = true);
     void set_lang(UiLang l) noexcept { lang_ = l; }
     void set_src_filter(const std::string &q) { src_filter_ = q; rebuild_axes(); }
     void set_dst_filter(const std::string &q) { dst_filter_ = q; rebuild_axes(); }
@@ -128,6 +133,7 @@ public:
 private:
     void populate_topology();
     void rebuild_axes();
+    void rebuild_route_index();
     bool cell_at(float x, float y, int &r, int &col) const noexcept;
     void update_status(int r, int col);
     ClRouteScopeColor classify_route_scope(uint32_t s, uint32_t d) const noexcept;
@@ -175,7 +181,7 @@ private:
         float age = 0.0f; /* 0..1 over 0.36s */
     };
     std::vector<PulseRing> pulses_;
-    std::array<float, 64u> meter_db_{};
+    std::vector<float>     meter_db_;
 
     std::vector<ClMatrixGroup> src_groups_;
     std::vector<ClMatrixGroup> dst_groups_;
@@ -185,6 +191,19 @@ private:
     std::vector<bool>          src_pfl_;
     std::vector<ClMatrixPoint> routes_;
     std::array<std::vector<ClMatrixPoint>, 4u> scenes_{};
+
+    /* O(1) flat open-addressed route lookup & precomputed counts (UI-thread rebuilt on mutation) */
+    struct RouteHashSlot {
+        uint64_t key = 0ull;
+        uint32_t idx_plus1 = 0u;
+    };
+    std::vector<RouteHashSlot> route_hash_;
+    uint32_t                   route_hash_mask_ = 0u;
+    std::vector<uint32_t>      src_active_cnt_;
+    std::vector<uint32_t>      dst_active_cnt_;
+    std::vector<uint32_t>      group_pair_cnt_;
+    std::vector<int32_t>       src_to_group_;
+    std::vector<int32_t>       dst_to_group_;
 
     std::vector<ClMatrixAxisRow> rows_;
     std::vector<ClMatrixAxisRow> cols_;

@@ -32,8 +32,9 @@ uint64_t fnv_mix(uint64_t h, uint64_t v) noexcept {
 } /* namespace */
 
 ClMatrixCanvas::ClMatrixCanvas() {
-    meter_db_.fill(-48.0f);
+    meter_db_.assign(256u, -48.0f);
     populate_topology();
+    rebuild_route_index();
     rebuild_axes();
     update_status(0, 0);
 }
@@ -63,6 +64,9 @@ void ClMatrixCanvas::tick_visuals(float dt_sec) {
 
 void ClMatrixCanvas::set_meter_levels(const int16_t *db10, size_t count) {
     if (!db10) return;
+    if (count > meter_db_.size()) {
+        meter_db_.resize(count, -48.0f);
+    }
     const size_t n = std::min(count, meter_db_.size());
     for (size_t i = 0; i < n; ++i) {
         const float tgt = std::clamp(static_cast<float>(db10[i]) * 0.1f, -60.0f, 0.0f);
@@ -75,11 +79,40 @@ void ClMatrixCanvas::set_lan_fabric_mode(bool lan_mode) {
     if (lan_mode_ == lan_mode) return;
     lan_mode_ = lan_mode;
     populate_topology();
+    rebuild_route_index();
     rebuild_axes();
     scroll_x_ = 0.0f;
     scroll_y_ = 0.0f;
     target_scroll_x_ = 0.0f;
     target_scroll_y_ = 0.0f;
+}
+
+void ClMatrixCanvas::set_topology(std::vector<ClMatrixGroup> src_groups,
+                                  std::vector<ClMatrixGroup> dst_groups,
+                                  std::vector<std::string> src_names,
+                                  std::vector<std::string> dst_names,
+                                  bool auto_collapse_large) {
+    src_groups_ = std::move(src_groups);
+    dst_groups_ = std::move(dst_groups);
+    src_names_  = std::move(src_names);
+    dst_names_  = std::move(dst_names);
+    if (auto_collapse_large) {
+        for (auto &g : src_groups_) {
+            if (g.count >= 32u) g.collapsed = true;
+        }
+        for (auto &g : dst_groups_) {
+            if (g.count >= 32u) g.collapsed = true;
+        }
+    }
+    routes_.clear();
+    src_muted_.assign(src_names_.size(), false);
+    src_pfl_.assign(src_names_.size(), false);
+    const size_t msz = std::max<size_t>(256u, src_names_.size());
+    if (meter_db_.size() < msz) meter_db_.resize(msz, -48.0f);
+    rebuild_route_index();
+    rebuild_axes();
+    scroll_x_ = target_scroll_x_ = 0.0f;
+    scroll_y_ = target_scroll_y_ = 0.0f;
 }
 
 void ClMatrixCanvas::populate_topology() {
@@ -219,14 +252,87 @@ void ClMatrixCanvas::rebuild_axes() {
     }
 }
 
-const ClMatrixPoint *ClMatrixCanvas::find_route(uint32_t s, uint32_t d) const noexcept {
-    for (const auto &r : routes_) {
-        if (r.active && r.src_ch == s && r.dst_ch == d) return &r;
+void ClMatrixCanvas::rebuild_route_index() {
+    src_active_cnt_.assign(src_names_.size(), 0u);
+    dst_active_cnt_.assign(dst_names_.size(), 0u);
+    src_to_group_.assign(src_names_.size(), -1);
+    dst_to_group_.assign(dst_names_.size(), -1);
+    for (size_t gi = 0u; gi < src_groups_.size(); ++gi) {
+        const auto &g = src_groups_[gi];
+        const size_t end = std::min<size_t>(src_names_.size(), static_cast<size_t>(g.start_ch) + g.count);
+        for (size_t c = g.start_ch; c < end; ++c) src_to_group_[c] = static_cast<int32_t>(gi);
     }
-    return nullptr;
+    for (size_t gi = 0u; gi < dst_groups_.size(); ++gi) {
+        const auto &g = dst_groups_[gi];
+        const size_t end = std::min<size_t>(dst_names_.size(), static_cast<size_t>(g.start_ch) + g.count);
+        for (size_t c = g.start_ch; c < end; ++c) dst_to_group_[c] = static_cast<int32_t>(gi);
+    }
+    const size_t ng_s = src_groups_.size();
+    const size_t ng_d = dst_groups_.size();
+    group_pair_cnt_.assign(ng_s * ng_d, 0u);
+
+    uint32_t cap = 64u;
+    const size_t need = routes_.size() * 2u + 16u;
+    while (cap < need && cap < (1u << 24)) cap <<= 1u;
+    route_hash_.assign(cap, RouteHashSlot{});
+    route_hash_mask_ = cap - 1u;
+
+    for (size_t i = 0u; i < routes_.size(); ++i) {
+        const auto &r = routes_[i];
+        if (!r.active) continue;
+        if (r.src_ch < src_active_cnt_.size()) ++src_active_cnt_[r.src_ch];
+        if (r.dst_ch < dst_active_cnt_.size()) ++dst_active_cnt_[r.dst_ch];
+        if (r.src_ch < src_to_group_.size() && r.dst_ch < dst_to_group_.size()) {
+            const int32_t gs = src_to_group_[r.src_ch];
+            const int32_t gd = dst_to_group_[r.dst_ch];
+            if (gs >= 0 && gd >= 0) {
+                ++group_pair_cnt_[static_cast<size_t>(gs) * ng_d + static_cast<size_t>(gd)];
+            }
+        }
+        const uint64_t key = (static_cast<uint64_t>(r.src_ch) << 32) | static_cast<uint64_t>(r.dst_ch);
+        uint32_t slot = static_cast<uint32_t>((key * 11400714819323198485ull) >> 32) & route_hash_mask_;
+        while (route_hash_[slot].idx_plus1 != 0u) {
+            if (route_hash_[slot].key == key) break;
+            slot = (slot + 1u) & route_hash_mask_;
+        }
+        route_hash_[slot].key = key;
+        route_hash_[slot].idx_plus1 = static_cast<uint32_t>(i + 1u);
+    }
+}
+
+const ClMatrixPoint *ClMatrixCanvas::find_route(uint32_t s, uint32_t d) const noexcept {
+    if (route_hash_.empty()) return nullptr;
+    const uint64_t key = (static_cast<uint64_t>(s) << 32) | static_cast<uint64_t>(d);
+    uint32_t slot = static_cast<uint32_t>((key * 11400714819323198485ull) >> 32) & route_hash_mask_;
+    for (;;) {
+        const auto &e = route_hash_[slot];
+        if (e.idx_plus1 == 0u) return nullptr;
+        if (e.key == key) {
+            const size_t idx = static_cast<size_t>(e.idx_plus1 - 1u);
+            if (idx < routes_.size() && routes_[idx].active) return &routes_[idx];
+            return nullptr;
+        }
+        slot = (slot + 1u) & route_hash_mask_;
+    }
 }
 
 uint32_t ClMatrixCanvas::count_routes_between(uint32_t s0, uint32_t sn, uint32_t d0, uint32_t dn) const noexcept {
+    if (sn == 0u || dn == 0u) return 0u;
+    if (d0 == 0u && dn >= dst_names_.size()) {
+        uint32_t sum = 0u;
+        const size_t end = std::min<size_t>(src_active_cnt_.size(), static_cast<size_t>(s0) + sn);
+        for (size_t s = s0; s < end; ++s) sum += src_active_cnt_[s];
+        return sum;
+    }
+    if (s0 == 0u && sn >= src_names_.size()) {
+        uint32_t sum = 0u;
+        const size_t end = std::min<size_t>(dst_active_cnt_.size(), static_cast<size_t>(d0) + dn);
+        for (size_t d = d0; d < end; ++d) sum += dst_active_cnt_[d];
+        return sum;
+    }
+    if (sn == 1u && dn == 1u) {
+        return find_route(s0, d0) != nullptr ? 1u : 0u;
+    }
     uint32_t cnt = 0u;
     for (const auto &r : routes_) {
         if (r.active && r.src_ch >= s0 && r.src_ch < s0 + sn && r.dst_ch >= d0 && r.dst_ch < d0 + dn) ++cnt;
@@ -238,20 +344,22 @@ bool ClMatrixCanvas::set_route(uint32_t s, uint32_t d, bool enable, float gain_d
     if (s >= src_names_.size() || d >= dst_names_.size()) return false;
     /* Loop Guard: prevent feeding LAN Trunk RX directly back to same-channel LAN Trunk TX */
     if (enable && loop_guard_ && !lan_mode_ && s >= 24u && d >= 24u && s == d) return false;
-    for (auto it = routes_.begin(); it != routes_.end(); ++it) {
-        if (it->src_ch == s && it->dst_ch == d) {
-            if (!enable) routes_.erase(it);
-            else {
-                it->gain_db = std::clamp(gain_db, -60.0f, 12.0f);
-                it->phase_invert = phase;
-                it->muted = muted;
-                it->active = true;
-            }
-            return true;
+    if (const auto *existing = find_route(s, d)) {
+        const size_t idx = static_cast<size_t>(existing - routes_.data());
+        if (!enable) {
+            routes_.erase(routes_.begin() + static_cast<std::ptrdiff_t>(idx));
+        } else {
+            routes_[idx].gain_db = std::clamp(gain_db, -60.0f, 12.0f);
+            routes_[idx].phase_invert = phase;
+            routes_[idx].muted = muted;
+            routes_[idx].active = true;
         }
+        rebuild_route_index();
+        return true;
     }
     if (enable) {
         routes_.push_back({ s, d, std::clamp(gain_db, -60.0f, 12.0f), muted, phase, true, classify_route_scope(s, d) });
+        rebuild_route_index();
     }
     return true;
 }
@@ -295,7 +403,7 @@ void ClMatrixCanvas::paint_diagonal(uint32_t s0, uint32_t d0, uint32_t count, bo
     for (uint32_t k = 0u; k < count; ++k) set_route(s0 + k, d0 + k, enable);
 }
 
-void ClMatrixCanvas::clear_routes() { routes_.clear(); }
+void ClMatrixCanvas::clear_routes() { routes_.clear(); rebuild_route_index(); }
 
 void ClMatrixCanvas::set_src_pfl(uint32_t s, bool on) {
     if (s < src_pfl_.size()) src_pfl_[s] = on;
@@ -318,6 +426,7 @@ bool ClMatrixCanvas::recall_scene(uint32_t slot0_3) {
     if (slot0_3 >= 4u) return false;
     routes_ = scenes_[slot0_3];
     active_scene_ = slot0_3;
+    rebuild_route_index();
     return true;
 }
 
@@ -411,13 +520,18 @@ void ClMatrixCanvas::draw(Canvas &c, const ThemePalette &p) {
     c.fill(vp_box, { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.14f });
     c.stroke(vp_box, p.accent_blue, 1.5f);
 
+    /* O(V_r * V_c) Frustum Culling Bounds: zero full-axis scans per frame */
+    const size_t c0 = static_cast<size_t>(std::max(0, static_cast<int>(std::floor(scroll_x_ / cp))));
+    const size_t c1 = std::min(cols_.size(), static_cast<size_t>(std::max(0, static_cast<int>(std::ceil((scroll_x_ + grid_rect_.w) / cp)) + 1)));
+    const size_t r0 = static_cast<size_t>(std::max(0, static_cast<int>(std::floor(scroll_y_ / cp))));
+    const size_t r1 = std::min(rows_.size(), static_cast<size_t>(std::max(0, static_cast<int>(std::ceil((scroll_y_ + grid_rect_.h) / cp)) + 1)));
+
     /* Top Sticky Axis with 45-degree angled labels */
     c.fill_rounded(top_axis_rect_, 6.0f, p.bg_card);
     c.stroke_rounded(top_axis_rect_, 6.0f, p.border, 1.0f);
     c.push_clip(top_axis_rect_);
-    for (size_t ci = 0; ci < cols_.size(); ++ci) {
+    for (size_t ci = c0; ci < c1; ++ci) {
         const float cx = grid_rect_.x + static_cast<float>(ci) * cp - scroll_x_;
-        if (cx + cp < top_axis_rect_.x || cx > top_axis_rect_.x + top_axis_rect_.w) continue;
         c.fill({ cx, top_axis_rect_.y, cp - 1.0f, 4.0f }, cols_[ci].accent);
         c.text_angled(cx + cp * 0.5f, top_axis_rect_.y + top_axis_rect_.h - 12.0f, -45.0f,
                       cols_[ci].label, Font::Small, (static_cast<int>(ci) == hover_c_) ? p.text_primary : p.text_secondary);
@@ -428,14 +542,17 @@ void ClMatrixCanvas::draw(Canvas &c, const ThemePalette &p) {
     c.fill_rounded(left_axis_rect_, 6.0f, p.bg_card);
     c.stroke_rounded(left_axis_rect_, 6.0f, p.border, 1.0f);
     c.push_clip(left_axis_rect_);
-    for (size_t ri = 0; ri < rows_.size(); ++ri) {
+    for (size_t ri = r0; ri < r1; ++ri) {
         const float ry = grid_rect_.y + static_cast<float>(ri) * cp - scroll_y_;
-        if (ry + cp < left_axis_rect_.y || ry > left_axis_rect_.y + left_axis_rect_.h) continue;
         c.fill({ left_axis_rect_.x, ry, 4.0f, cp - 1.0f }, rows_[ri].accent);
         c.text({ left_axis_rect_.x + 8.0f, ry, left_axis_rect_.w - 22.0f, cp },
                rows_[ri].label, Font::Small, (static_cast<int>(ri) == hover_r_) ? p.text_primary : p.text_secondary, Align::Left);
         if (!rows_[ri].is_summary) {
-            const bool has_sig = count_routes_between(rows_[ri].ch_index, rows_[ri].ch_span, 0u, static_cast<uint32_t>(dst_names_.size())) > 0u;
+            bool has_sig = false;
+            const size_t s_end = std::min<size_t>(src_active_cnt_.size(), static_cast<size_t>(rows_[ri].ch_index) + rows_[ri].ch_span);
+            for (size_t s = rows_[ri].ch_index; s < s_end; ++s) {
+                if (src_active_cnt_[s] > 0u) { has_sig = true; break; }
+            }
             c.fill_rounded({ left_axis_rect_.x + left_axis_rect_.w - 10.0f, ry + 5.0f, 4.5f, std::max(4.0f, cp - 10.0f) },
                            2.0f, has_sig ? p.green : p.border);
         }
@@ -454,25 +571,29 @@ void ClMatrixCanvas::draw(Canvas &c, const ThemePalette &p) {
         const float hcx = grid_rect_.x + static_cast<float>(hover_c_) * cp - scroll_x_;
         c.fill({ hcx, grid_rect_.y, cp, grid_rect_.h }, { 0.294f, 0.553f, 0.973f, 0.12f });
     }
-    /* Draw ALL visible vertical grid lines unconditionally (never tied to ri == 0!) */
-    for (size_t ci = 0; ci < cols_.size(); ++ci) {
+    /* Draw ONLY visible vertical grid lines [c0, c1) */
+    for (size_t ci = c0; ci < c1; ++ci) {
         const float cx = grid_rect_.x + static_cast<float>(ci) * cp - scroll_x_;
-        if (cx + cp < grid_rect_.x || cx > grid_rect_.x + grid_rect_.w) continue;
         c.line(cx, grid_rect_.y, cx, grid_rect_.y + grid_rect_.h, (ci % 8u == 0u) ? p.border : p.border_subtle, 1.0f);
     }
-    for (size_t ri = 0; ri < rows_.size(); ++ri) {
+    const size_t ng_d = dst_groups_.size();
+    for (size_t ri = r0; ri < r1; ++ri) {
         const float ry = grid_rect_.y + static_cast<float>(ri) * cp - scroll_y_;
-        if (ry + cp < grid_rect_.y || ry > grid_rect_.y + grid_rect_.h) continue;
         c.line(grid_rect_.x, ry, grid_rect_.x + grid_rect_.w, ry, (ri % 8u == 0u) ? p.border : p.border_subtle, 1.0f);
-        for (size_t ci = 0; ci < cols_.size(); ++ci) {
+        for (size_t ci = c0; ci < c1; ++ci) {
             const float cx = grid_rect_.x + static_cast<float>(ci) * cp - scroll_x_;
-            if (cx + cp < grid_rect_.x || cx > grid_rect_.x + grid_rect_.w) continue;
             const Rect cell{ cx + 2.0f, ry + 2.0f, cp - 4.0f, cp - 4.0f };
             if (loop_guard_ && !rows_[ri].is_summary && !cols_[ci].is_summary && rows_[ri].ch_index == cols_[ci].ch_index) {
                 c.fill_rounded(cell, 3.0f, { 0.24f, 0.18f, 0.11f, 0.85f });
             }
             if (rows_[ri].is_summary || cols_[ci].is_summary) {
-                const uint32_t cnt = count_routes_between(rows_[ri].ch_index, rows_[ri].ch_span, cols_[ci].ch_index, cols_[ci].ch_span);
+                uint32_t cnt = 0u;
+                if (rows_[ri].is_summary && cols_[ci].is_summary && ng_d > 0u) {
+                    const size_t idx = static_cast<size_t>(rows_[ri].group_idx) * ng_d + static_cast<size_t>(cols_[ci].group_idx);
+                    if (idx < group_pair_cnt_.size()) cnt = group_pair_cnt_[idx];
+                } else {
+                    cnt = count_routes_between(rows_[ri].ch_index, rows_[ri].ch_span, cols_[ci].ch_index, cols_[ci].ch_span);
+                }
                 if (cnt > 0u) {
                     c.fill_rounded(cell, 4.0f, p.accent_blue);
                     c.text(cell, std::to_string(cnt), Font::Small, { 1, 1, 1, 1 }, Align::Center);
@@ -485,7 +606,8 @@ void ClMatrixCanvas::draw(Canvas &c, const ThemePalette &p) {
                              : (pt->scope == ClRouteScopeColor::LocalGreen ? p.green
                              : (pt->scope == ClRouteScopeColor::StageCyan ? c_cyan : c_gold));
             c.fill_rounded(cell, 4.0f, base);
-            const float sig_db = meter_db_[ri % meter_db_.size()];
+            const size_t midx = rows_[ri].ch_index;
+            const float sig_db = (midx < meter_db_.size()) ? meter_db_[midx] : -60.0f;
             if (!pt->muted && sig_db > -52.0f) {
                 const float ga = std::clamp(((sig_db + 52.0f) / 52.0f) * 0.40f, 0.0f, 0.40f);
                 c.fill_rounded({ cell.x + 2.0f, cell.y + 2.0f, std::max(2.0f, cell.w - 4.0f), std::max(2.0f, cell.h - 4.0f) },

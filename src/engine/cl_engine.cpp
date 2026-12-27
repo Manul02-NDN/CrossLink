@@ -19,6 +19,7 @@
 #include "cl_protocol.hpp"
 #include "cl_testgen.hpp"
 #include "crosslink/cl_shm_map.hpp"
+#include "lanvid/lv_diag_flight_recorder.h"
 
 #include "ulac/ulac.h"
 #include "ulac/ulac_midi.h"
@@ -1462,7 +1463,11 @@ void Engine::Impl::rx_main() {
         ps.seen = true;
         ps.rd_seen = rd;
         ps.under_seen = u;
-        if (underrun) ps.primed = false;
+        if (underrun) {
+            ps.primed = false;
+            LV_DIAG_RECORD(chans, LV_DIAG_DOM_AUDIO_RT, LV_DIAG_EVT_XRUN, static_cast<int64_t>(u), 0);
+            LV_DIAG_COUNTER_INC(LV_DIAG_CTR_AUDIO_XRUNS);
+        }
         const double fill = static_cast<double>(ring_available(R));
         if (ps.primed) {
             if (drive_servo) {
