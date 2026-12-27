@@ -677,6 +677,25 @@ void StudioUi::build_tab_devices() {
         say(s.driver_installed ? tr("Драйвер CrossLink готовий", "CrossLink driver registered") : tr("Драйвер не встановлено", "Driver not installed"));
     });
 
+    /* ARCH-06 Tactile Control Surfaces (MCU MIDI / OSC :9000 / HID Panel) */
+    ly += 52.f;
+    const float sw = std::min(134.f, (col_w - 40.f) / 3.f);
+    add("surface.mcu.toggle",
+        mcu_surface_enabled_ ? tr("MCU MIDI: ВКЛ", "MCU MIDI: ON") : tr("MCU MIDI: ВИМК", "MCU MIDI: OFF"),
+        Kind::Toggle, 2, { lx, ly, sw, bh },
+        [this]() { mcu_surface_enabled_ = !mcu_surface_enabled_; ++ui_op_epoch_; build(); },
+        [this]() { return mcu_surface_enabled_; });
+    add("surface.osc.toggle",
+        osc_surface_enabled_ ? tr("OSC :9000: ВКЛ", "OSC :9000: ON") : tr("OSC :9000: ВИМК", "OSC :9000: OFF"),
+        Kind::Toggle, 2, { lx + sw + 6.f, ly, sw, bh },
+        [this]() { osc_surface_enabled_ = !osc_surface_enabled_; ++ui_op_epoch_; build(); },
+        [this]() { return osc_surface_enabled_; });
+    add("surface.hid.toggle",
+        hid_surface_enabled_ ? tr("HID Панель: ВКЛ", "HID Panel: ON") : tr("HID Панель: ВИМК", "HID Panel: OFF"),
+        Kind::Toggle, 2, { lx + (sw + 6.f) * 2.f, ly, sw, bh },
+        [this]() { hid_surface_enabled_ = !hid_surface_enabled_; ++ui_op_epoch_; build(); },
+        [this]() { return hid_surface_enabled_; });
+
     /* Right column: Virtual App Buses & Test Signal */
     const float rx = pad * 2.f + col_w + 14.f;
     float ry = top + 44.f;
@@ -1358,6 +1377,9 @@ std::string StudioUi::fingerprint() const {
     f += "|view " + std::to_string(meter_view_) + " side " + std::to_string(meters_tx_ ? 1 : 0);
     f += "|bank " + std::to_string(bank_) + " page " + std::to_string(dst_page_) + " prx " + std::to_string(patch_rx_ ? 1 : 0);
     f += "|op " + std::to_string(ui_op_epoch_) + " diag " + std::to_string(lv_diag_is_enabled_fast()) +
+         " surf " + std::to_string(mcu_surface_enabled_ ? 1 : 0) +
+         std::to_string(osc_surface_enabled_ ? 1 : 0) +
+         std::to_string(hid_surface_enabled_ ? 1 : 0) +
          " avls " + std::to_string(cfg_.auto_av_lipsync ? 1 : 0) +
          " afv " + std::to_string(cfg_.afv_auto_mix ? 1 : 0) +
          " rt " + std::to_string(auth_req_tab_ ? 1 : 0) +

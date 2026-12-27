@@ -270,6 +270,9 @@ private:
     std::vector<FabricRouteView>    fabric_routes_;
     std::vector<PendingRoleRequest> pending_reqs_;
     uint32_t    ui_op_epoch_ = 0u;
+    bool        mcu_surface_enabled_ = true;
+    bool        osc_surface_enabled_ = true;
+    bool        hid_surface_enabled_ = true;
     bool        fabric_midi_layer_ = false;
     bool        mt_backing_mode_ = false;
     uint16_t    setlist_marker_idx_ = 0u;

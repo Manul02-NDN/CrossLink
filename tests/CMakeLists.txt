@@ -135,6 +135,15 @@ target_compile_options(test_arch05a_afv_tally_and_manual_override PRIVATE ${CL_W
 add_test(NAME test_arch05a_afv_tally_and_manual_override COMMAND test_arch05a_afv_tally_and_manual_override)
 set_tests_properties(test_arch05a_afv_tally_and_manual_override PROPERTIES TIMEOUT 60)
 
+add_executable(test_arch06_mcu_osc_hid_surfaces test_arch06_mcu_osc_hid_surfaces.cpp)
+target_link_libraries(test_arch06_mcu_osc_hid_surfaces PRIVATE crosslink_engine)
+if(WIN32)
+    target_link_libraries(test_arch06_mcu_osc_hid_surfaces PRIVATE winmm ws2_32)
+endif()
+target_compile_options(test_arch06_mcu_osc_hid_surfaces PRIVATE ${CL_WARN})
+add_test(NAME test_arch06_mcu_osc_hid_surfaces COMMAND test_arch06_mcu_osc_hid_surfaces)
+set_tests_properties(test_arch06_mcu_osc_hid_surfaces PROPERTIES TIMEOUT 60)
+
 add_executable(test_cl_arch03b_simd_cpuid_equivalence test_arch03b_simd_cpuid_equivalence.cpp)
 target_include_directories(test_cl_arch03b_simd_cpuid_equivalence PRIVATE ${ULAC256_DIR}/tests)
 target_link_libraries(test_cl_arch03b_simd_cpuid_equivalence PRIVATE crosslink_engine)
