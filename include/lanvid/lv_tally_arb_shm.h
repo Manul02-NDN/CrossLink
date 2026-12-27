@@ -331,26 +331,6 @@ LV_TALLY_INLINE void lv_tally_arb_write_video_delay(LvTallyArbShm* shm,
     lv_tally_atomic_store_u64_rel(&shm->seq, seq + 2ULL);
 }
 
-LV_TALLY_INLINE uint32_t lv_tally_arb_resolve_pgm_video_delay_us(const LvTallyArbShm* snap,
-                                                                 uint64_t now_ns) {
-    uint32_t i;
-    uint32_t max_pgm_us = 0u;
-    uint32_t max_any_us = 0u;
-    if (!snap || snap->video_delay_heartbeat_ns == 0ULL) return 0u;
-    if (now_ns > snap->video_delay_heartbeat_ns &&
-        (now_ns - snap->video_delay_heartbeat_ns) > LV_TALLY_STALE_TIMEOUT_NS) {
-        return 0u;
-    }
-    for (i = 0u; i < LV_TALLY_MAX_STREAMS; ++i) {
-        uint32_t d = snap->effective_video_delay_us[i];
-        if (d > max_any_us) max_any_us = d;
-        if (d > 0u && lv_tally_arb_resolve_stream(snap, i, now_ns) == (uint8_t)LV_TALLY_PROGRAM) {
-            if (d > max_pgm_us) max_pgm_us = d;
-        }
-    }
-    return (max_pgm_us > 0u) ? max_pgm_us : max_any_us;
-}
-
 /* ---- Deterministic Multi-Controller Tally Resolver (OBS Supremacy) ---- */
 
 LV_TALLY_INLINE int lv_tally_ctrl_is_fresh(const LvTallyControllerSlot* c, uint64_t now_ns) {
@@ -434,6 +414,26 @@ LV_TALLY_INLINE uint8_t lv_tally_arb_resolve_stream(const LvTallyArbShm* snap,
         if (icm_v > m) m = icm_v;
         return m;
     }
+}
+
+LV_TALLY_INLINE uint32_t lv_tally_arb_resolve_pgm_video_delay_us(const LvTallyArbShm* snap,
+                                                                 uint64_t now_ns) {
+    uint32_t i;
+    uint32_t max_pgm_us = 0u;
+    uint32_t max_any_us = 0u;
+    if (!snap || snap->video_delay_heartbeat_ns == 0ULL) return 0u;
+    if (now_ns > snap->video_delay_heartbeat_ns &&
+        (now_ns - snap->video_delay_heartbeat_ns) > LV_TALLY_STALE_TIMEOUT_NS) {
+        return 0u;
+    }
+    for (i = 0u; i < LV_TALLY_MAX_STREAMS; ++i) {
+        uint32_t d = snap->effective_video_delay_us[i];
+        if (d > max_any_us) max_any_us = d;
+        if (d > 0u && lv_tally_arb_resolve_stream(snap, i, now_ns) == (uint8_t)LV_TALLY_PROGRAM) {
+            if (d > max_pgm_us) max_pgm_us = d;
+        }
+    }
+    return (max_pgm_us > 0u) ? max_pgm_us : max_any_us;
 }
 
 /* ---- TX-Side Hysteresis & Watchdog State Machine ---- */

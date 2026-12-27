@@ -21,6 +21,7 @@
 #include "cl_seqlock.hpp"
 #include "cl_server_ctrl.hpp"
 #include "cl_stagebox_sync.hpp"
+#include "lanvid/broadcast_bus_lipsync_delay.hpp"
 #include "ulac/ulac_midi.h"
 
 #include <atomic>
@@ -72,6 +73,7 @@ struct EngineConfig {
     uint8_t     tx_threads = 1u;          /* 1..4 */
     uint8_t     rx_threads = 1u;          /* 1..4 */
     uint32_t    av_delay_ms = 0u;         /* ChronoAnchor A/V delay 0..500 ms (added to the RX playout) */
+    bool        auto_av_lipsync = false;  /* ARCH-03 Auto A/V Lip-Sync (0..120 ms on Broadcast Tap ONLY; Stage/FOH/IEM = 0 samples) */
     std::string peer_ip = "";             /* TX destination (and Direct Stagebox Peer filter) */
     uint16_t    peer_port = 50210u;       /* TX destination UDP port (--tx-port) */
     uint16_t    listen_port = 50210u;     /* RX listen UDP port (--rx-port / --port) */
@@ -183,6 +185,8 @@ struct EngineStatus {
     uint64_t midi_tx_events = 0u, midi_rx_events = 0u, midi_rx_dedup = 0u, midi_auth_failures = 0u;
     MidiBridgeStats   midi_bridge;
     StageboxSyncStats stagebox;
+    /* ARCH-03 Broadcast Bus Auto A/V Lip-Sync telemetry (Stage/FOH/IEM always 0.0 ms) */
+    lanvid::audio::LipSyncStatus lipsync{};
     /* process */
     double   cpu_pct = 0.0;
     double   ram_mb = 0.0;
@@ -219,6 +223,14 @@ public:
     bool   send_bridge_midi(uint8_t status, uint8_t data1, uint8_t data2, uint8_t port_index = 0u, uint64_t media_ts_us = 0u) noexcept;
     size_t poll_bridge_midi(ulac::midi::UlacMidiEvent *out_events, size_t max_events) noexcept;
     std::string channel_name(uint32_t ch) const;
+
+    /* ARCH-03 Separate Auto A/V Lip-Sync (Broadcast Tap ONLY; Stage/FOH/IEM strictly 0 samples added) */
+    void set_auto_av_lipsync(bool on) noexcept;
+    bool auto_av_lipsync() const noexcept;
+    bool poll_tally_arb_lipsync(uint64_t now_ns = 0u) noexcept;
+    bool poll_tally_arb_lipsync_from(const LvTallyArbShm *shm, uint64_t now_ns) noexcept;
+    lanvid::audio::LipSyncStatus lipsync_status() const noexcept;
+    lanvid::audio::BroadcastBusLipSyncDelay &broadcast_lipsync() noexcept;
 
     Patchbay &tx_patch() { return tx_patch_; }
     Patchbay &rx_patch() { return rx_patch_; }

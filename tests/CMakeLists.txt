@@ -117,6 +117,12 @@ target_compile_options(test_multi_device_matrix_routing PRIVATE ${CL_WARN})
 add_test(NAME test_multi_device_matrix_routing COMMAND test_multi_device_matrix_routing)
 set_tests_properties(test_multi_device_matrix_routing PROPERTIES TIMEOUT 120)
 
+add_executable(test_arch03_audio_lipsync_buses test_arch03_audio_lipsync_buses.cpp)
+target_link_libraries(test_arch03_audio_lipsync_buses PRIVATE crosslink_engine)
+target_compile_options(test_arch03_audio_lipsync_buses PRIVATE ${CL_WARN})
+add_test(NAME test_arch03_audio_lipsync_buses COMMAND test_arch03_audio_lipsync_buses)
+set_tests_properties(test_arch03_audio_lipsync_buses PROPERTIES TIMEOUT 60)
+
 if(WIN32 AND CROSSLINK_BUILD_DRIVERS)
     add_executable(test_asio_vbmatrix_stability test_asio_vbmatrix_stability.cpp)
     target_include_directories(test_asio_vbmatrix_stability PRIVATE ${CMAKE_SOURCE_DIR}/driver/windows_asio_bridge)

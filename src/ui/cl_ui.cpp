@@ -1023,6 +1023,22 @@ void StudioUi::build_tab_transport() {
             say(ok ? tr("Діагностику збережено (.lvdiag)", "Diagnostics exported (.lvdiag)")
                    : tr("Помилка експорту діагностики", "Diagnostics export failed"));
         });
+    add("av.lipsync.auto",
+        tr("Авто A/V Lip-Sync", "Auto A/V Lip-Sync"),
+        Kind::Toggle, 2, { rx, ry + 30.f, 152.f, 24.f },
+        [this]() {
+            cfg_.auto_av_lipsync = !cfg_.auto_av_lipsync;
+            e_.set_auto_av_lipsync(cfg_.auto_av_lipsync);
+            (void)e_.poll_tally_arb_lipsync();
+            st_ = e_.status();
+            ++ui_op_epoch_;
+            say(cfg_.auto_av_lipsync
+                    ? tr("Авто A/V Lip-Sync (Broadcast Tap): ON | Stage/IEM: 0.0 ms",
+                         "Auto A/V Lip-Sync (Broadcast Tap): ON | Stage/IEM: 0.0 ms")
+                    : tr("Авто A/V Lip-Sync: OFF", "Auto A/V Lip-Sync: OFF"));
+            build();
+        },
+        [this]() { return cfg_.auto_av_lipsync; });
 
     /* Bottom full-width Meter Bridge controls */
     const float my = top + 214.f;
@@ -1327,6 +1343,7 @@ std::string StudioUi::fingerprint() const {
     f += "|view " + std::to_string(meter_view_) + " side " + std::to_string(meters_tx_ ? 1 : 0);
     f += "|bank " + std::to_string(bank_) + " page " + std::to_string(dst_page_) + " prx " + std::to_string(patch_rx_ ? 1 : 0);
     f += "|op " + std::to_string(ui_op_epoch_) + " diag " + std::to_string(lv_diag_is_enabled_fast()) +
+         " avls " + std::to_string(cfg_.auto_av_lipsync ? 1 : 0) +
          " rt " + std::to_string(auth_req_tab_ ? 1 : 0) +
          " au " + auth_user_text_ + " as " + auth_server_text_ + " ap " + std::to_string(auth_pass_text_.size());
     return f;
@@ -1335,6 +1352,7 @@ std::string StudioUi::fingerprint() const {
 void StudioUi::tick() {
     ++frames_;
     lv_diag_ui_heartbeat();
+    (void)e_.poll_tally_arb_lipsync();
     st_ = e_.status();
     e_.meters(meters_, meters_tx_);
     if (matrix_pro_) {
@@ -1703,6 +1721,19 @@ void StudioUi::draw_tab_transport(Canvas &c, const ThemePalette &p) {
     c.fill_rounded({ rx, top, rw, top_h }, 12.f, p.bg_card);
     c.stroke_rounded({ rx, top, rw, top_h }, 12.f, p.border, 1.0f);
     c.text({ rx + 12.f, top + 8.f, rw - 24.f, 20.f }, tr("MIDI HUB, CIEM2 ТА ПРЕСЕТИ", "MIDI HUB, CIEM2 & PRESETS"), Font::Bold, p.text_secondary);
+    {
+        const auto &ls = st_.lipsync;
+        const char *prof = ls.shm_fresh
+            ? (ls.video_profile_mode == LV_PROFILE_BROADCAST_HQ ? "HQ" : "ULL")
+            : "IDLE";
+        char ls_buf[96]{};
+        std::snprintf(ls_buf, sizeof(ls_buf), "Bcast: %.1f ms | Stage/IEM: %.1f ms [%s]",
+                      static_cast<double>(ls.effective_delay_ms),
+                      static_cast<double>(ls.stage_iem_delay_ms),
+                      prof);
+        c.text({ rx + 170.f, top + 176.f, std::max(160.f, rw - 182.f), 20.f },
+               ls_buf, Font::Mono, ls.auto_enabled ? p.green : p.text_muted, Align::Left);
+    }
 
     const float my = top + top_h + 10.f, mh = h_ - my - 44.f;
     draw_meters_card(c, p, { pad, my, w_ - pad * 2.f, mh });

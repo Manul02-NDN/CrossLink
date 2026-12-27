@@ -463,6 +463,9 @@ struct Engine::Impl {
 
     std::atomic<uint32_t> av_delay_ms{0u};
     std::atomic<uint8_t> test_signal{2u};
+    lanvid::audio::BroadcastBusLipSyncDelay broadcast_lipsync;
+    lanvid::audio::TallyArbDelayPoller      tally_poller;
+    std::vector<int32_t>                    tap_delay_buf;
 
     struct PodRuntimeCfg {
         uint16_t    listen_port = 50210u;
@@ -1343,6 +1346,8 @@ void Engine::Impl::rx_main() {
         S.pcm.assign(static_cast<size_t>(S.ch) * S.N, 0);
         S.dac.assign(static_cast<size_t>(S.ch) * S.N, 0);
         S.out.assign(static_cast<size_t>(kPatchCh) * S.N, 0);
+        broadcast_lipsync.prepare_i32(S.rate, kPatchCh, 10u);
+        tap_delay_buf.assign(S.out.size(), 0);
         S.calib_iat.reserve(16384u);
         S.calib_scratch.reserve(16384u);
         if (shm_h != nullptr) { shm_h->sample_rate.store(S.rate, std::memory_order_release); shm_h->active_channels.store(S.ch, std::memory_order_release); }
@@ -1521,9 +1526,17 @@ void Engine::Impl::rx_main() {
 
         const int64_t now = monotonic_time_ns();
 
-        /* Slot 3: SPMC Lock-Free Broadcast Tap ("CrossLink_Broadcast_Tap") — always live for OBS & Monitor */
+        /* Slot 3: SPMC Lock-Free Broadcast Tap ("CrossLink_Broadcast_Tap") — always live for OBS & Monitor.
+         * ARCH-03: Apply Auto A/V Lip-Sync delay STRICTLY ONLY to Broadcast Tap (never to Stage/FOH/IEM/DAW)! */
         if (tap_ok) {
-            tap_publish_planar(*tap.block(), S.out.data(), oc, S.N, S.N, S.rate, pull_anchor_ns, now);
+            const uint32_t tap_samps = static_cast<uint32_t>(oc) * S.N;
+            if (broadcast_lipsync.auto_enabled() && tap_samps <= tap_delay_buf.size()) {
+                std::memcpy(tap_delay_buf.data(), S.out.data(), static_cast<size_t>(tap_samps) * sizeof(int32_t));
+                broadcast_lipsync.process_i32_planar_rt(tap_delay_buf.data(), oc, S.N, S.N);
+                tap_publish_planar(*tap.block(), tap_delay_buf.data(), oc, S.N, S.N, S.rate, pull_anchor_ns, now);
+            } else {
+                tap_publish_planar(*tap.block(), S.out.data(), oc, S.N, S.N, S.rate, pull_anchor_ns, now);
+            }
         }
         /* Dormant Legacy 64-ch Bus Mirror ("CrossLinkAudioBus_v1") — 0% CPU when no legacy reader is polling */
         if (legacy_ok) {
@@ -2347,6 +2360,7 @@ void Engine::stop() {
         I.tap.close();
         I.tap_ok = false;
     }
+    I.tally_poller.close();
     if (I.legacy_ok) {
         I.legacy_bus.close();
         I.legacy_ok = false;
@@ -2363,6 +2377,7 @@ void Engine::set_config(const EngineConfig &in) {
     EngineConfig old = impl_->snap();
     control_epoch_.fetch_add(1u);
     impl_->av_delay_ms.store(c.av_delay_ms);
+    impl_->broadcast_lipsync.set_auto_enabled(c.auto_av_lipsync);
     impl_->test_signal.store(static_cast<uint8_t>(c.test_signal));
     const bool same = old.mode == c.mode && old.channels == c.channels && old.sample_rate == c.sample_rate && old.bit_depth == c.bit_depth &&
                       old.quality == c.quality && old.transport == c.transport && old.fec == c.fec && old.buffer == c.buffer &&
@@ -2411,6 +2426,7 @@ EngineStatus Engine::status() const {
     s.driver_installed = virtual_driver_installed();
     s.broadcast_tap_active = I.tap_ok;
     s.legacy_mirror_active = I.legacy_ok && I.legacy_bus.reader_active(legacy_bus_now_ms());
+    s.lipsync = I.broadcast_lipsync.status();
 
     ClShmHeader *h = I.shm_ok ? I.shm.header() : nullptr;
     if (h == nullptr) {
@@ -2499,6 +2515,34 @@ bool Engine::connect_peer(size_t index) {
     std::lock_guard<std::mutex> g(impl_->cfg_m);
     impl_->cfg = c;
     return true;
+}
+
+void Engine::set_auto_av_lipsync(bool on) noexcept {
+    control_epoch_.fetch_add(1u, std::memory_order_relaxed);
+    impl_->broadcast_lipsync.set_auto_enabled(on);
+    std::lock_guard<std::mutex> g(impl_->cfg_m);
+    impl_->cfg.auto_av_lipsync = on;
+}
+
+bool Engine::auto_av_lipsync() const noexcept {
+    return impl_->broadcast_lipsync.auto_enabled();
+}
+
+bool Engine::poll_tally_arb_lipsync(uint64_t now_ns) noexcept {
+    const uint64_t t_ns = (now_ns != 0u) ? now_ns : static_cast<uint64_t>(std::max<int64_t>(0, monotonic_time_ns()));
+    return impl_->tally_poller.poll(impl_->broadcast_lipsync, t_ns);
+}
+
+bool Engine::poll_tally_arb_lipsync_from(const LvTallyArbShm *shm, uint64_t now_ns) noexcept {
+    return impl_->broadcast_lipsync.poll_tally_arb_shm(shm, now_ns);
+}
+
+lanvid::audio::LipSyncStatus Engine::lipsync_status() const noexcept {
+    return impl_->broadcast_lipsync.status();
+}
+
+lanvid::audio::BroadcastBusLipSyncDelay &Engine::broadcast_lipsync() noexcept {
+    return impl_->broadcast_lipsync;
 }
 
 } /* namespace crosslink */
