@@ -144,6 +144,12 @@ target_compile_options(test_arch06_mcu_osc_hid_surfaces PRIVATE ${CL_WARN})
 add_test(NAME test_arch06_mcu_osc_hid_surfaces COMMAND test_arch06_mcu_osc_hid_surfaces)
 set_tests_properties(test_arch06_mcu_osc_hid_surfaces PROPERTIES TIMEOUT 60)
 
+add_executable(test_arch07_cwan2_tieline test_arch07_cwan2_tieline.cpp)
+target_include_directories(test_arch07_cwan2_tieline PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_options(test_arch07_cwan2_tieline PRIVATE ${CL_WARN})
+add_test(NAME test_arch07_cwan2_tieline COMMAND test_arch07_cwan2_tieline)
+set_tests_properties(test_arch07_cwan2_tieline PROPERTIES TIMEOUT 60)
+
 add_executable(test_cl_arch03b_simd_cpuid_equivalence test_arch03b_simd_cpuid_equivalence.cpp)
 target_include_directories(test_cl_arch03b_simd_cpuid_equivalence PRIVATE ${ULAC256_DIR}/tests)
 target_link_libraries(test_cl_arch03b_simd_cpuid_equivalence PRIVATE crosslink_engine)
