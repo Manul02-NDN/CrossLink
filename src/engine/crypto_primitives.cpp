@@ -4,6 +4,7 @@
  */
 
 #include "crypto_primitives.hpp"
+#include <lanvid/fs_utf8.hpp>
 
 #include <cstdio>
 #include <cstring>
@@ -294,7 +295,7 @@ std::string sha256_hex(const void *data, size_t len) {
 }
 
 bool sha256_file(const char *path, std::array<uint8_t, 32> &out_digest) noexcept {
-    FILE *f = std::fopen(path, "rb");
+    FILE *f = path ? lanvid::fs::wfopen_utf8(path, "rb") : nullptr;
     if (!f) return false;
     Sha256 ctx;
     uint8_t buf[65536];

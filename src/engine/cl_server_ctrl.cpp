@@ -1,9 +1,11 @@
 #include "cl_server_ctrl.hpp"
+#include <lanvid/fs_utf8.hpp>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -112,14 +114,10 @@ bool parse_http_url(const std::string &url, std::string &host, uint16_t &port) {
 }
 
 void ensure_parent_dir(const std::string &path) {
-    const size_t sep = path.find_last_of("/\\");
-    if (sep == std::string::npos) return;
-    const std::string dir = path.substr(0u, sep);
-#if defined(_WIN32)
-    CreateDirectoryA(dir.c_str(), nullptr);
-#else
-    ::mkdir(dir.c_str(), 0700);
-#endif
+    const auto p = lanvid::fs::utf8_to_path(path).parent_path();
+    if (p.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
 }
 
 } /* namespace */
@@ -127,13 +125,8 @@ void ensure_parent_dir(const std::string &path) {
 ChronoServerController::ChronoServerController() : session_path_(default_session_path()) {}
 
 std::string ChronoServerController::default_session_path() {
-#if defined(_WIN32)
-    const char *ap = std::getenv("APPDATA");
-    return std::string(ap ? ap : ".") + "\\CrossLink\\server_session.json";
-#else
-    const char *hm = std::getenv("HOME");
-    return std::string(hm ? hm : ".") + "/.crosslink_server_session.json";
-#endif
+    const std::string dir = lanvid::fs::user_appdata_dir("LanVid/CrossLink");
+    return lanvid::fs::path_to_utf8(lanvid::fs::utf8_to_path(dir) / "server_session.json");
 }
 
 void ChronoServerController::set_session_path(const std::string &path) {
@@ -247,7 +240,7 @@ bool ChronoServerController::http_request(const std::string &base_url, const std
 void ChronoServerController::save_session_locked() const {
     if (!st_.remember_session || st_.token.empty() || session_path_.empty()) return;
     ensure_parent_dir(session_path_);
-    std::ofstream f(session_path_, std::ios::binary | std::ios::trunc);
+    auto f = lanvid::fs::open_ofstream_utf8(session_path_, std::ios::binary | std::ios::trunc);
     if (!f) return;
     /* SECURITY INVARIANT: NEVER store plaintext password on disk! Only signed chr1 token + metadata. */
     f << "{\"server_url\":\"" << json_escape(st_.server_url)
@@ -259,7 +252,10 @@ void ChronoServerController::save_session_locked() const {
 }
 
 void ChronoServerController::delete_session_file() const {
-    if (!session_path_.empty()) std::remove(session_path_.c_str());
+    if (!session_path_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(lanvid::fs::utf8_to_path(session_path_), ec);
+    }
 }
 
 bool ChronoServerController::login(const std::string &server_url, const std::string &username,
@@ -325,7 +321,7 @@ bool ChronoServerController::restore_saved_session(std::string &err) {
     std::string raw;
     {
         std::lock_guard<std::mutex> lk(m_);
-        std::ifstream f(session_path_, std::ios::binary);
+        auto f = lanvid::fs::open_ifstream_utf8(session_path_, std::ios::binary);
         if (!f) { err = "no saved session"; return false; }
         std::ostringstream ss;
         ss << f.rdbuf();

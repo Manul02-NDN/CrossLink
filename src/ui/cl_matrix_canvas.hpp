@@ -112,6 +112,10 @@ public:
     const ClMatrixPoint *find_route(uint32_t s, uint32_t d) const noexcept;
     uint32_t count_routes_between(uint32_t s0, uint32_t sn, uint32_t d0, uint32_t dn) const noexcept;
     const std::vector<ClMatrixPoint> &routes() const noexcept { return routes_; }
+    const std::vector<std::string> &src_names() const noexcept { return src_names_; }
+    const std::vector<std::string> &dst_names() const noexcept { return dst_names_; }
+    void set_src_name(uint32_t ch, const std::string &n) { if (ch < src_names_.size()) { src_names_[ch] = n; rebuild_axes(); } }
+    void set_dst_name(uint32_t ch, const std::string &n) { if (ch < dst_names_.size()) { dst_names_[ch] = n; rebuild_axes(); } }
 
     /* Layout, Render & Input */
     void layout(const Rect &bounds);

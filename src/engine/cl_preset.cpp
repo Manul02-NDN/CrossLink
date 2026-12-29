@@ -1,16 +1,11 @@
 #include "cl_preset.hpp"
+#include <lanvid/fs_utf8.hpp>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
-
-#if defined(_WIN32)
-#include <direct.h>
-#else
-#include <sys/stat.h>
-#endif
 
 namespace crosslink {
 
@@ -181,14 +176,14 @@ bool preset_from_text(const std::string &text, EngineConfig &out, PatchMap &tx_o
 }
 
 bool preset_save(const std::string &path, const EngineConfig &c, const PatchMap &tx, const PatchMap &rx, std::string &err) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    auto f = lanvid::fs::open_ofstream_utf8(path, std::ios::binary | std::ios::trunc);
     if (!f) { err = "cannot write " + path; return false; }
     f << preset_to_text(c, tx, rx);
     return static_cast<bool>(f);
 }
 
 bool preset_load(const std::string &path, EngineConfig &c, PatchMap &tx, PatchMap &rx, std::string &err) {
-    std::ifstream f(path, std::ios::binary);
+    auto f = lanvid::fs::open_ifstream_utf8(path, std::ios::binary);
     if (!f) { err = "cannot read " + path; return false; }
     std::ostringstream s;
     s << f.rdbuf();
@@ -196,21 +191,7 @@ bool preset_load(const std::string &path, EngineConfig &c, PatchMap &tx, PatchMa
 }
 
 std::string preset_dir() {
-#if defined(_WIN32)
-    const char *a = std::getenv("APPDATA");
-    std::string d = std::string(a != nullptr ? a : ".") + "\\CrossLink";
-    _mkdir(d.c_str());
-    d += "\\Presets";
-    _mkdir(d.c_str());
-    return d;
-#else
-    const char *h = std::getenv("HOME");
-    std::string d = std::string(h != nullptr ? h : ".") + "/Library/Application Support/CrossLink";
-    mkdir(d.c_str(), 0755);
-    d += "/Presets";
-    mkdir(d.c_str(), 0755);
-    return d;
-#endif
+    return lanvid::fs::user_documents_dir("CrossLink/Scenes");
 }
 
 } /* namespace crosslink */

@@ -6,6 +6,7 @@
 #include "cl_preset.hpp"
 #include "crosslink/cl_virtual_shm.h"
 #include "lanvid/lv_diag_flight_recorder.h"
+#include <lanvid/fs_utf8.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -42,22 +47,16 @@ std::string fmt(const char *f, double v) {
 std::vector<std::string> list_presets() {
     std::vector<std::string> v;
     const std::string d = preset_dir();
-#if defined(_WIN32)
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA((d + "\\*.clnk").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do { v.emplace_back(fd.cFileName); } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-#else
-    if (DIR *dp = opendir(d.c_str())) {
-        while (dirent *e = readdir(dp)) {
-            const std::string n = e->d_name;
-            if (n.size() > 5u && n.compare(n.size() - 5u, 5u, ".clnk") == 0) v.push_back(n);
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator(lanvid::fs::utf8_to_path(d), ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = lanvid::fs::path_to_utf8(entry.path().extension());
+        for (char &ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (ext == ".clscene" || ext == ".clnk" || ext == ".json") {
+            v.push_back(lanvid::fs::path_to_utf8(entry.path().filename()));
         }
-        closedir(dp);
     }
-#endif
     std::sort(v.begin(), v.end());
     return v;
 }
@@ -228,11 +227,11 @@ void StudioUi::build() {
 void StudioUi::build_topbar() {
     const float y = 11.f, h = 30.f;
 
-    /* Centered 4-tab segmented pill matching web prototype: Маршрути | Пристрої | Сцена | Мережа */
-    const float tab_w = 80.f, tab_gap = 3.f;
-    const float tx0 = 174.f;
-    const char *ua_tabs[4] = { "Маршрути", "Пристрої", "Сцена", "Мережа" };
-    const char *en_tabs[4] = { "Routing", "Devices", "Stage", "Network" };
+    /* Centered 4-tab segmented pill: Маршрути | Пристрої | Сцена | Мережа */
+    const float tab_w = 70.f, tab_gap = 2.f;
+    const float tx0 = 172.f;
+    const char *ua_tabs[4] = { "Маршрути", "Пристрої", "Сервер", "Мережа" };
+    const char *en_tabs[4] = { "Routing", "Devices", "Server", "Network" };
     const char *tab_ids[4] = { "tab.routing", "tab.devices", "tab.server", "tab.transport" };
     for (int i = 0; i < 4; ++i) {
         add(tab_ids[i], tr(ua_tabs[i], en_tabs[i]), Kind::Segment, 1,
@@ -241,9 +240,34 @@ void StudioUi::build_topbar() {
             [this, i]() { return tab_ == static_cast<StudioTab>(i); }, nullptr, 7.0f);
     }
 
-    /* Right utilities matching web prototype: + Вікно | Блок. макет | - + | Авто | UA | Upd | СТАРТ/СТОП */
+    /* Visible Scene / File Menu dropdown right next to tabs */
+    const float sc_x = tx0 + 4.f * (tab_w + tab_gap) + 6.f;
+    const float sc_w = 74.f;
+    add("topbar.scene", tr("Сцена", "Scene"), Kind::Dropdown, 1, { sc_x, y, sc_w, h }, [this, sc_x, y, h]() {
+        std::vector<std::string> items{
+            tr("Нова / Очистити матрицю (Ctrl+N)", "New / Clear Matrix (Ctrl+N)"),
+            tr("Відкрити сцену… (Ctrl+O)", "Open Scene… (Ctrl+O)"),
+            tr("Зберегти сцену (Ctrl+S)", "Save Scene (Ctrl+S)"),
+            tr("Зберегти сцену як… (Ctrl+Shift+S)", "Save Scene As… (Ctrl+Shift+S)"),
+            tr("Відкрити папку сцен у Провіднику", "Open Scenes Folder in Explorer")
+        };
+        open_dropdown("topbar.scene", { sc_x, y + h + 4.f, 260.f, 28.f }, items, 0, [this](int idx) {
+            if (idx == 0) action_scene_new();
+            else if (idx == 1) action_scene_open();
+            else if (idx == 2) action_scene_save(false);
+            else if (idx == 3) action_scene_save(true);
+            else if (idx == 4) {
+                const std::string dir = lanvid::fs::user_documents_dir("CrossLink/Scenes");
+                if (open_explorer_) open_explorer_(dir);
+                say(std::string(tr("Папка сцен: ", "Scenes folder: ")) + dir);
+            }
+        });
+    }, nullptr, nullptr, 7.0f);
+    topbar_scene_end_x_ = sc_x + sc_w + 6.f;
+
+    /* Right utilities: Вихід ПК | M | Вікно | Блок. макет | - + | Авто | UA | Upd | СТАРТ/СТОП */
     float rx = w_ - 12.f;
-    const float cta_w = 78.f; rx -= cta_w;
+    const float cta_w = 74.f; rx -= cta_w;
     add("session.startstop", e_.running() ? tr("СТОП", "STOP") : tr("СТАРТ", "START"), Kind::Cta, 1, { rx, y, cta_w, h }, [this]() {
         if (e_.running()) { e_.stop(); say(tr("Зупинено", "Stopped")); }
         else {
@@ -253,8 +277,8 @@ void StudioUi::build_topbar() {
         }
     }, [this]() { return e_.running(); });
 
-    rx -= 4.f + 40.f;
-    add("suite.update.check", "Upd", Kind::Button, 1, { rx, y, 40.f, h }, [this]() {
+    rx -= 4.f + 38.f;
+    add("suite.update.check", "Upd", Kind::Button, 1, { rx, y, 38.f, h }, [this]() {
         const auto st = suite_upd_.status();
         ++ui_op_epoch_;
         if (e_.server().session().on_air_locked) say(tr("Режим ефіру ON AIR: оновлення на паузі", "Quiet Show Mode: paused while ON AIR"));
@@ -262,15 +286,15 @@ void StudioUi::build_topbar() {
         else say("Suite v" + st.current_version + " OK");
     });
 
-    rx -= 4.f + 30.f;
-    add("ui.lang.toggle", lang_ == UiLang::UA ? "UA" : "EN", Kind::Button, 1, { rx, y, 30.f, h }, [this]() {
+    rx -= 4.f + 28.f;
+    add("ui.lang.toggle", lang_ == UiLang::UA ? "UA" : "EN", Kind::Button, 1, { rx, y, 28.f, h }, [this]() {
         set_lang(lang_ == UiLang::UA ? UiLang::EN : UiLang::UA);
         say(lang_ == UiLang::UA ? "Мова: Українська" : "Language: English");
     });
 
-    rx -= 4.f + 44.f;
+    rx -= 4.f + 42.f;
     const char *th_lbl = theme_mode_ == ThemeMode::Auto ? tr("Авто", "Auto") : (theme_mode_ == ThemeMode::Light ? tr("Світл", "Light") : tr("Темн", "Dark"));
-    add("ui.theme.cycle", th_lbl, Kind::Button, 1, { rx, y, 44.f, h }, [this]() {
+    add("ui.theme.cycle", th_lbl, Kind::Button, 1, { rx, y, 42.f, h }, [this]() {
         theme_mode_ = static_cast<ThemeMode>((static_cast<int>(theme_mode_) + 1) % 3);
         build();
         ++ui_op_epoch_;
@@ -282,8 +306,8 @@ void StudioUi::build_topbar() {
     rx -= 2.f + 22.f;
     add("ui.scale.minus", "-", Kind::Button, 1, { rx, y, 22.f, h }, [this]() { set_ui_scale(ui_scale_ - 0.125f); });
 
-    rx -= 4.f + 92.f;
-    add("ui.layout.lock", layout_locked_ ? tr("Блок.", "Locked") : tr("Блок. макет", "Lock UI"), Kind::Toggle, 1, { rx, y, 92.f, h }, [this]() {
+    rx -= 4.f + 78.f;
+    add("ui.layout.lock", layout_locked_ ? tr("Блок.", "Locked") : tr("Блок. макет", "Lock UI"), Kind::Toggle, 1, { rx, y, 78.f, h }, [this]() {
         layout_locked_ = !layout_locked_;
         ++ui_op_epoch_;
         say(layout_locked_ ? tr("Макет заблоковано від випадкового зсуву", "UI Layout Locked")
@@ -291,8 +315,8 @@ void StudioUi::build_topbar() {
     }, [this]() { return layout_locked_; });
     controls_.back().icon = layout_locked_ ? Icon::Lock : Icon::Unlock;
 
-    rx -= 4.f + 72.f;
-    add("ui.monitor.detach", tr("Вікно", "Window"), Kind::Button, 1, { rx, y, 72.f, h }, [this]() {
+    rx -= 4.f + 64.f;
+    add("ui.monitor.detach", tr("Вікно", "Window"), Kind::Button, 1, { rx, y, 64.f, h }, [this]() {
         ++ui_op_epoch_;
         if (on_detach_window_) {
             on_detach_window_(tab_);
@@ -304,15 +328,16 @@ void StudioUi::build_topbar() {
     controls_.back().icon = Icon::Detach;
 
     /* Monitor Output Dropdown + Mute neatly placed in Topbar left of utility buttons */
-    rx -= 6.f + 26.f;
+    rx -= 5.f + 26.f;
     add("topbar.mon_mute", "M", Kind::Toggle, 1, { rx, y, 26.f, h }, [this]() {
         mon_muted_ = !mon_muted_;
         ++ui_op_epoch_;
         say(mon_muted_ ? tr("Монітор вимкнено", "Monitor muted") : tr("Монітор увімкнено", "Monitor active"));
     }, [this]() { return mon_muted_; });
 
-    const float out_w = 114.f;
+    const float out_w = 104.f;
     rx -= 3.f + out_w;
+    topbar_right_start_x_ = rx;
     add("topbar.primary_out", tr("Вихід ПК", "PC Output"), Kind::Dropdown, 1, { rx, y, out_w, h }, [this, rx, y, h]() {
         devices_ = AudioIo::list_devices();
         if (devices_.empty()) devices_.push_back("System default");
@@ -1576,7 +1601,7 @@ void StudioUi::draw_topbar(Canvas &c, const ThemePalette &p) {
     c.text(stag, tr("Студія", "Studio"), Font::Small, p.text_secondary, Align::Center);
 
     /* Dark segmented capsule track + 60 FPS sliding active tab pill */
-    const Rect tab_track{ 171.f, 9.f, 4.f * 83.f + 4.f, 34.f };
+    const Rect tab_track{ 169.f, 9.f, 4.f * 72.f + 4.f, 34.f };
     c.fill_rounded(tab_track, 9.f, p.bg_pill_track);
     c.stroke_rounded(tab_track, 9.f, { 1.0f, 1.0f, 1.0f, 0.06f }, 1.0f);
     if (tab_pill_w_ > 10.f) {
@@ -1584,6 +1609,18 @@ void StudioUi::draw_topbar(Canvas &c, const ThemePalette &p) {
         c.fill_gradient_v(pill, 7.f, { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.28f },
                           { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.16f });
         c.stroke_rounded(pill, 7.f, { p.accent_blue.r, p.accent_blue.g, p.accent_blue.b, 0.45f }, 1.0f);
+    }
+
+    /* Active scene badge (<Name>.clscene[*]) when topbar has room */
+    const float gap_w = topbar_right_start_x_ - topbar_scene_end_x_ - 6.f;
+    if (gap_w >= 100.f) {
+        const float bw = std::min(gap_w, 210.f);
+        const Rect sr{ topbar_scene_end_x_, 12.f, bw, 28.f };
+        c.fill_rounded(sr, 7.f, p.bg_pill_track);
+        c.stroke_rounded(sr, 7.f, scene_dirty_ ? p.amber : p.border, 0.9f);
+        const std::string lbl = scene_name_ + ".clscene" + (scene_dirty_ ? "*" : "");
+        c.text({ sr.x + 8.f, sr.y, sr.w - 16.f, sr.h }, lbl, Font::Small,
+               scene_dirty_ ? p.amber : p.text_secondary, Align::Center);
     }
 
     for (const auto &k : controls_) if (k.zone == 1) draw_control(c, p, k);
@@ -1902,6 +1939,321 @@ void StudioUi::draw(Canvas &c) {
         c.fill({ trc.x + 4.f, trc.y + trc.h - 3.f, (trc.w - 8.f) * frac, 2.5f }, p.accent_blue);
     }
     draw_popup(c, p);
+}
+
+/* ============================ SCENE FILE MANAGEMENT (.clscene) ============================ */
+std::string StudioUi::window_title_utf8() const {
+    return "CrossLink Studio — " + scene_name_ + (scene_dirty_ ? "*" : "");
+}
+
+bool StudioUi::key_shortcut(char ch, bool cmd_or_ctrl, bool shift) {
+    if (!cmd_or_ctrl || !focus_.empty()) return false;
+    const char up = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    if (up == 'N') { action_scene_new(); return true; }
+    if (up == 'O') { action_scene_open(); return true; }
+    if (up == 'S') { action_scene_save(shift); return true; }
+    return false;
+}
+
+void StudioUi::new_scene_reset() {
+    e_.tx_patch().clear();
+    e_.rx_patch().clear();
+    e_.rack().patchbay().clear();
+    if (matrix_pro_) matrix_pro_->clear_routes();
+    for (int i = 0; i < 6; ++i) {
+        slot_order_[i] = i;
+        slot_collapsed_[i] = false;
+    }
+    scene_name_ = tr("Без назви", "Untitled");
+    scene_path_.clear();
+    scene_dirty_ = false;
+    demo_mode_ = false;
+    if (matrix_pro_) matrix_pro_->set_demo_mode(false);
+    ++ui_op_epoch_;
+    say(tr("Нова чиста сцена (матрицю очищено)", "New clean scene (matrix cleared)"));
+    build();
+}
+
+bool StudioUi::save_scene_to(const std::string &utf8_path, std::string &err) {
+    namespace fs = std::filesystem;
+    if (utf8_path.empty()) { err = "empty scene path"; return false; }
+    const fs::path dst = lanvid::fs::utf8_to_path(utf8_path);
+    std::error_code ec;
+    if (!dst.parent_path().empty()) fs::create_directories(dst.parent_path(), ec);
+
+    std::ostringstream o;
+    o << std::setprecision(7);
+    o << "# CrossLink Scene v2 (.clscene)\n";
+    o << "MASTER_CLOCK\t" << static_cast<uint32_t>(e_.rack().master_clock_slot()) << "\n";
+    o << "LOOP_GUARD\t" << (e_.rack().patchbay().loop_guard_enabled() ? 1 : 0) << "\n";
+    o << "SLOTS_ORDER";
+    for (int i = 0; i < 6; ++i) o << "\t" << slot_order_[i];
+    o << "\nSLOTS_COLLAPSED";
+    for (int i = 0; i < 6; ++i) o << "\t" << (slot_collapsed_[i] ? 1 : 0);
+    o << "\n";
+
+    /* Full 256-ch TX & RX PatchMaps */
+    const auto tx = e_.tx_patch().snapshot();
+    const auto rx = e_.rx_patch().snapshot();
+    for (uint32_t d = 0u; d < kPatchCh; ++d) {
+        if (tx.src[d] != -1) o << "TX_PATCH\t" << d << "\t" << tx.src[d] << "\n";
+        if (rx.src[d] != -1) o << "RX_PATCH\t" << d << "\t" << rx.src[d] << "\n";
+    }
+    for (uint32_t w = 0u; w < kPatchCh / 64u; ++w) {
+        if (tx.mute[w] != 0u) o << "TX_MUTE\t" << w << "\t" << tx.mute[w] << "\n";
+        if (tx.solo[w] != 0u) o << "TX_SOLO\t" << w << "\t" << tx.solo[w] << "\n";
+        if (rx.mute[w] != 0u) o << "RX_MUTE\t" << w << "\t" << rx.mute[w] << "\n";
+        if (rx.solo[w] != 0u) o << "RX_SOLO\t" << w << "\t" << rx.solo[w] << "\n";
+    }
+
+    /* LocalPatchbay routes (with trim dB & flags/phase) */
+    const auto pb = e_.rack().patchbay().snapshot();
+    for (uint32_t i = 0u; i < pb.count; ++i) {
+        const auto &rt = pb.routes[i];
+        o << "PB_ROUTE\t" << static_cast<uint32_t>(rt.src_dev_id)
+          << "\t" << rt.src_ch
+          << "\t" << static_cast<uint32_t>(rt.dst_dev_id)
+          << "\t" << rt.dst_ch
+          << "\t" << static_cast<int>(rt.gain_db_x10)
+          << "\t" << static_cast<uint32_t>(rt.flags) << "\n";
+    }
+
+    /* ClMatrixCanvas 256x256 routes & channel names */
+    if (matrix_pro_) {
+        for (const auto &r : matrix_pro_->routes()) {
+            if (!r.active) continue;
+            o << "MX_ROUTE\t" << r.src_ch
+              << "\t" << r.dst_ch
+              << "\t" << r.gain_db
+              << "\t" << (r.muted ? 1 : 0)
+              << "\t" << (r.phase_invert ? 1 : 0) << "\n";
+        }
+        const auto &sn = matrix_pro_->src_names();
+        for (size_t i = 0u; i < sn.size(); ++i) {
+            if (!sn[i].empty()) o << "SRC_NAME\t" << i << "\t" << sn[i] << "\n";
+        }
+        const auto &dn = matrix_pro_->dst_names();
+        for (size_t i = 0u; i < dn.size(); ++i) {
+            if (!dn[i].empty()) o << "DST_NAME\t" << i << "\t" << dn[i] << "\n";
+        }
+    }
+
+    /* Embedded EngineConfig section */
+    o << "BEGIN_PRESET\n" << preset_to_text(e_.config(), tx, rx) << "END_PRESET\n";
+
+    const fs::path tmp = lanvid::fs::utf8_to_path(utf8_path + ".tmp");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) { err = "cannot write scene file: " + utf8_path; return false; }
+        const std::string data = o.str();
+        f.write(data.data(), static_cast<std::streamsize>(data.size()));
+        f.flush();
+        if (!f.good()) { err = "flush failed"; return false; }
+    }
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        fs::remove(dst, ec);
+        ec.clear();
+        fs::rename(tmp, dst, ec);
+        if (ec) { err = "atomic rename failed: " + ec.message(); return false; }
+    }
+
+    scene_path_ = utf8_path;
+    const std::string stem = lanvid::fs::path_to_utf8(dst.stem());
+    scene_name_ = stem.empty() ? "Scene" : stem;
+    scene_dirty_ = false;
+    ++ui_op_epoch_;
+    return true;
+}
+
+bool StudioUi::load_scene_from(const std::string &utf8_path, std::string &err) {
+    namespace fs = std::filesystem;
+    if (utf8_path.empty()) { err = "empty scene path"; return false; }
+    auto f = lanvid::fs::open_ifstream_utf8(utf8_path, std::ios::binary);
+    if (!f) { err = "cannot open scene: " + utf8_path; return false; }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    const std::string raw = ss.str();
+
+    /* Support legacy .clnk preset files transparently */
+    if (raw.rfind("# CrossLink preset v2", 0) == 0) {
+        EngineConfig nc = e_.config();
+        PatchMap tx{}, rx{};
+        if (!preset_from_text(raw, nc, tx, rx, err)) return false;
+        e_.set_config(nc);
+        cfg_ = e_.config();
+        e_.tx_patch().load(tx);
+        e_.rx_patch().load(rx);
+        scene_path_ = utf8_path;
+        scene_name_ = lanvid::fs::path_to_utf8(lanvid::fs::utf8_to_path(utf8_path).stem());
+        scene_dirty_ = false;
+        demo_mode_ = false;
+        if (matrix_pro_) matrix_pro_->set_demo_mode(false);
+        ++ui_op_epoch_;
+        build();
+        return true;
+    }
+
+    if (raw.rfind("# CrossLink Scene v2", 0) != 0) {
+        err = "unrecognized scene format";
+        return false;
+    }
+
+    auto split_t = [](const std::string &ln) {
+        std::vector<std::string> cols;
+        size_t s = 0u;
+        while (s <= ln.size()) {
+            const size_t t = ln.find('\t', s);
+            if (t == std::string::npos) { cols.push_back(ln.substr(s)); break; }
+            cols.push_back(ln.substr(s, t - s));
+            s = t + 1u;
+        }
+        return cols;
+    };
+
+    PatchMap tx{}, rx{};
+    for (uint32_t d = 0u; d < kPatchCh; ++d) { tx.src[d] = -1; rx.src[d] = -1; }
+    e_.rack().patchbay().clear();
+    if (matrix_pro_) matrix_pro_->clear_routes();
+
+    std::istringstream iss(raw);
+    std::string line;
+    bool in_preset = false;
+    std::ostringstream preset_buf;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line == "BEGIN_PRESET") { in_preset = true; continue; }
+        if (line == "END_PRESET") { in_preset = false; continue; }
+        if (in_preset) { preset_buf << line << "\n"; continue; }
+        if (line.empty() || line[0] == '#') continue;
+        const auto cols = split_t(line);
+        if (cols[0] == "MASTER_CLOCK" && cols.size() >= 2u) {
+            e_.rack().set_master_clock_slot(static_cast<uint8_t>(std::strtoul(cols[1].c_str(), nullptr, 10)));
+        } else if (cols[0] == "LOOP_GUARD" && cols.size() >= 2u) {
+            const bool lg = (std::strtoul(cols[1].c_str(), nullptr, 10) != 0u);
+            e_.rack().patchbay().set_loop_guard(lg);
+            if (matrix_pro_) matrix_pro_->set_loop_guard(lg);
+        } else if (cols[0] == "SLOTS_ORDER" && cols.size() >= 7u) {
+            for (int i = 0; i < 6; ++i) slot_order_[i] = std::clamp(std::atoi(cols[static_cast<size_t>(i + 1)].c_str()), 0, 5);
+        } else if (cols[0] == "SLOTS_COLLAPSED" && cols.size() >= 7u) {
+            for (int i = 0; i < 6; ++i) slot_collapsed_[i] = (std::atoi(cols[static_cast<size_t>(i + 1)].c_str()) != 0);
+        } else if (cols[0] == "TX_PATCH" && cols.size() >= 3u) {
+            const uint32_t d = static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10));
+            if (d < kPatchCh) tx.src[d] = static_cast<int16_t>(std::strtol(cols[2].c_str(), nullptr, 10));
+        } else if (cols[0] == "RX_PATCH" && cols.size() >= 3u) {
+            const uint32_t d = static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10));
+            if (d < kPatchCh) rx.src[d] = static_cast<int16_t>(std::strtol(cols[2].c_str(), nullptr, 10));
+        } else if (cols[0] == "TX_MUTE" && cols.size() >= 3u) {
+            const uint32_t w = static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10));
+            if (w < kPatchCh / 64u) tx.mute[w] = std::strtoull(cols[2].c_str(), nullptr, 10);
+        } else if (cols[0] == "TX_SOLO" && cols.size() >= 3u) {
+            const uint32_t w = static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10));
+            if (w < kPatchCh / 64u) tx.solo[w] = std::strtoull(cols[2].c_str(), nullptr, 10);
+        } else if (cols[0] == "RX_MUTE" && cols.size() >= 3u) {
+            const uint32_t w = static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10));
+            if (w < kPatchCh / 64u) rx.mute[w] = std::strtoull(cols[2].c_str(), nullptr, 10);
+        } else if (cols[0] == "RX_SOLO" && cols.size() >= 3u) {
+            const uint32_t w = static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10));
+            if (w < kPatchCh / 64u) rx.solo[w] = std::strtoull(cols[2].c_str(), nullptr, 10);
+        } else if (cols[0] == "PB_ROUTE" && cols.size() >= 7u) {
+            LocalRouteEntry ent{};
+            ent.src_dev_id  = static_cast<uint8_t>(std::strtoul(cols[1].c_str(), nullptr, 10));
+            ent.src_ch      = static_cast<uint16_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+            ent.dst_dev_id  = static_cast<uint8_t>(std::strtoul(cols[3].c_str(), nullptr, 10));
+            ent.dst_ch      = static_cast<uint16_t>(std::strtoul(cols[4].c_str(), nullptr, 10));
+            ent.gain_db_x10 = static_cast<int16_t>(std::strtol(cols[5].c_str(), nullptr, 10));
+            ent.flags       = static_cast<uint8_t>(std::strtoul(cols[6].c_str(), nullptr, 10));
+            (void)e_.rack().patchbay().add_route(ent, true);
+        } else if (cols[0] == "MX_ROUTE" && cols.size() >= 6u && matrix_pro_) {
+            const uint32_t s = static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10));
+            const uint32_t d = static_cast<uint32_t>(std::strtoul(cols[2].c_str(), nullptr, 10));
+            const float g = std::strtof(cols[3].c_str(), nullptr);
+            const bool m = (std::strtoul(cols[4].c_str(), nullptr, 10) != 0u);
+            const bool ph = (std::strtoul(cols[5].c_str(), nullptr, 10) != 0u);
+            (void)matrix_pro_->set_route(s, d, true, g, ph, m);
+        } else if (cols[0] == "SRC_NAME" && cols.size() >= 3u && matrix_pro_) {
+            matrix_pro_->set_src_name(static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10)), cols[2]);
+        } else if (cols[0] == "DST_NAME" && cols.size() >= 3u && matrix_pro_) {
+            matrix_pro_->set_dst_name(static_cast<uint32_t>(std::strtoul(cols[1].c_str(), nullptr, 10)), cols[2]);
+        }
+    }
+
+    e_.tx_patch().load(tx);
+    e_.rx_patch().load(rx);
+    const std::string ptxt = preset_buf.str();
+    if (!ptxt.empty()) {
+        EngineConfig nc = e_.config();
+        PatchMap dummy_tx{}, dummy_rx{};
+        std::string perr;
+        if (preset_from_text(ptxt, nc, dummy_tx, dummy_rx, perr)) {
+            if (nc.source == AudioSource::TestGenerator) nc.source = AudioSource::VirtualDriver;
+            e_.set_config(nc);
+            cfg_ = e_.config();
+        }
+    }
+
+    scene_path_ = utf8_path;
+    const std::string stem = lanvid::fs::path_to_utf8(lanvid::fs::utf8_to_path(utf8_path).stem());
+    scene_name_ = stem.empty() ? "Scene" : stem;
+    scene_dirty_ = false;
+    demo_mode_ = false;
+    if (matrix_pro_) matrix_pro_->set_demo_mode(false);
+    ++ui_op_epoch_;
+    build();
+    return true;
+}
+
+void StudioUi::handle_dropped_files(const std::vector<std::string> &utf8_paths) {
+    for (const auto &p : utf8_paths) {
+        if (p.empty()) continue;
+        std::string ext = lanvid::fs::path_to_utf8(lanvid::fs::utf8_to_path(p).extension());
+        for (char &ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (ext == ".clscene" || ext == ".json" || ext == ".clnk") {
+            std::string err;
+            if (load_scene_from(p, err)) {
+                say(std::string(tr("Сцену завантажено: ", "Loaded scene: ")) + scene_name_);
+                return;
+            }
+            say(std::string(tr("Помилка сцени: ", "Scene error: ")) + err);
+        }
+    }
+}
+
+void StudioUi::action_scene_new() {
+    close_dropdown();
+    new_scene_reset();
+}
+
+void StudioUi::action_scene_open() {
+    close_dropdown();
+    if (!open_file_picker_) return;
+    const std::string init_dir = lanvid::fs::user_documents_dir("CrossLink/Scenes");
+    const std::string chosen = open_file_picker_(
+        tr("Відкрити сцену CrossLink", "Open CrossLink Scene"),
+        "CrossLink Scene (*.clscene;*.json;*.clnk)", "*.clscene;*.json;*.clnk", init_dir.c_str());
+    if (!chosen.empty()) {
+        std::string err;
+        if (load_scene_from(chosen, err)) say(std::string(tr("Сцену відкрито: ", "Opened scene: ")) + scene_name_);
+        else say(std::string(tr("Помилка відкриття: ", "Open failed: ")) + err);
+    }
+}
+
+void StudioUi::action_scene_save(bool force_save_as) {
+    close_dropdown();
+    std::string dst = (!force_save_as && !scene_path_.empty()) ? scene_path_ : std::string{};
+    if (dst.empty() && save_file_picker_) {
+        const std::string init_dir = lanvid::fs::user_documents_dir("CrossLink/Scenes");
+        const std::string def_name = (scene_name_.empty() || scene_name_ == "Без назви" || scene_name_ == "Untitled")
+            ? "StudioScene.clscene" : (scene_name_ + ".clscene");
+        dst = save_file_picker_(
+            tr("Зберегти сцену CrossLink", "Save CrossLink Scene"), def_name.c_str(),
+            "CrossLink Scene (*.clscene;*.json)", "*.clscene;*.json", "clscene", init_dir.c_str());
+    }
+    if (!dst.empty()) {
+        std::string err;
+        if (save_scene_to(dst, err)) say(std::string(tr("Сцену збережено: ", "Saved scene: ")) + scene_name_ + ".clscene");
+        else say(std::string(tr("Помилка збереження: ", "Save failed: ")) + err);
+    }
 }
 
 } /* namespace crosslink::ui */

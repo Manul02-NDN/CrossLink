@@ -13,12 +13,15 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#include <shellapi.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <shellscalingapi.h>
 
 #include "cl_ui.hpp"
 #include "cl_fabric_agent.hpp"
+#include <lanvid/fs_utf8.hpp>
+#include <lanvid/native_dialogs.hpp>
 
 #include <atomic>
 #include <cstdio>
@@ -259,6 +262,18 @@ struct WindowState {
     bool hovering_ctl = false;
     bool tracking_leave = false;
     bool is_main = false;
+    std::string last_title;
+
+    void sync_title() {
+        if (is_main && ui && hwnd) {
+            const std::string t = ui->window_title_utf8();
+            if (t != last_title) {
+                last_title = t;
+                const std::wstring wt = lanvid::fs::utf8_to_wide(t);
+                SetWindowTextW(hwnd, wt.c_str());
+            }
+        }
+    }
 
     bool make_target(ID2D1Factory *d2d, IDWriteFactory *dw) {
         if (rt != nullptr) return true;
@@ -364,6 +379,17 @@ void App::spawn_detached_window(StudioTab tab) {
     ws->ui->set_system_light(detect_windows_light_theme());
     ws->ui->set_tab(tab);
     ws->ui->set_detach_handler([this](StudioTab t) { this->spawn_detached_window(t); });
+    WindowState *raw_ws = ws.get();
+    ws->ui->set_open_file_picker([raw_ws](const char *t, const char *fl, const char *fp, const char *id) {
+        return lanvid::fs::native_open_file_dialog(raw_ws->hwnd, t ? t : "", id ? id : "", { { fl ? fl : "All Files", fp ? fp : "*.*" } });
+    });
+    ws->ui->set_save_file_picker([raw_ws](const char *t, const char *dn, const char *fl, const char *fp, const char *de, const char *id) {
+        return lanvid::fs::native_save_file_dialog(raw_ws->hwnd, t ? t : "", id ? id : "", dn ? dn : "", { { fl ? fl : "All Files", fp ? fp : "*.*" } }, de ? de : "");
+    });
+    ws->ui->set_explorer_opener([raw_ws](const std::string &dir) {
+        const std::wstring wdir = lanvid::fs::utf8_to_wide(dir);
+        ShellExecuteW(raw_ws->hwnd, L"open", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    });
 
     const UINT sys_dpi = GetDpiForSystem();
     ws->dpi = static_cast<float>(sys_dpi);
@@ -395,6 +421,7 @@ void App::spawn_detached_window(StudioTab tab) {
 
     ws->hwnd = CreateWindowExW(0, wnd_class, tab_title, WS_OVERLAPPEDWINDOW, x, y, w, h,
                                nullptr, nullptr, hinst, ws.get());
+    if (ws->hwnd) DragAcceptFiles(ws->hwnd, TRUE);
     if (ws->hwnd == nullptr) {
         ws->canvas.release_text();
         return;
@@ -420,6 +447,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_APP:
         if (ws != nullptr && ws->ui) {
             ws->ui->tick();
+            ws->sync_title();
             InvalidateRect(h, nullptr, FALSE);
         }
         if (ws != nullptr && ws->is_main && a != nullptr) {
@@ -527,6 +555,42 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
+    case WM_DROPFILES: {
+        HDROP hd = reinterpret_cast<HDROP>(wp);
+        if (ws != nullptr && ws->ui && hd != nullptr) {
+            const UINT n = DragQueryFileW(hd, 0xFFFFFFFFu, nullptr, 0u);
+            std::vector<std::string> paths;
+            paths.reserve(n);
+            for (UINT i = 0u; i < n; ++i) {
+                const UINT len = DragQueryFileW(hd, i, nullptr, 0u);
+                if (len > 0u) {
+                    std::wstring wbuf(len + 1u, L'\0');
+                    DragQueryFileW(hd, i, wbuf.data(), len + 1u);
+                    wbuf.resize(len);
+                    paths.push_back(lanvid::fs::wide_to_utf8(wbuf));
+                }
+            }
+            DragFinish(hd);
+            ws->ui->handle_dropped_files(paths);
+            ws->sync_title();
+            InvalidateRect(h, nullptr, FALSE);
+        } else if (hd != nullptr) {
+            DragFinish(hd);
+        }
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (ws != nullptr && ws->ui && (GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (wp == 'N' || wp == 'O' || wp == 'S') {
+                if (ws->ui->key_shortcut(static_cast<char>(wp), true, shift)) {
+                    ws->sync_title();
+                    InvalidateRect(h, nullptr, FALSE);
+                    return 0;
+                }
+            }
+        }
+        break;
     case WM_CHAR:
         if (ws != nullptr && ws->ui) {
             const wchar_t ch = static_cast<wchar_t>(wp);
@@ -574,7 +638,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 
 /* 32-bit top-down BMP writer for --snapshot (no WIC / GDI+ dependency) */
 bool write_bmp(const char *path, const void *bgra, int w, int h) {
-    FILE *f = std::fopen(path, "wb");
+    FILE *f = lanvid::fs::wfopen_utf8(path, "wb");
     if (f == nullptr) return false;
     BITMAPFILEHEADER fh{};
     BITMAPINFOHEADER ih{};
@@ -687,6 +751,16 @@ int main(int argc, char **argv) {
     app.main_win.ui = std::make_unique<StudioUi>(*app.engine);
     app.main_win.ui->set_system_light(detect_windows_light_theme());
     app.main_win.ui->set_detach_handler([&app](StudioTab tab) { app.spawn_detached_window(tab); });
+    app.main_win.ui->set_open_file_picker([&app](const char *t, const char *fl, const char *fp, const char *id) {
+        return lanvid::fs::native_open_file_dialog(app.main_win.hwnd, t ? t : "", id ? id : "", { { fl ? fl : "All Files", fp ? fp : "*.*" } });
+    });
+    app.main_win.ui->set_save_file_picker([&app](const char *t, const char *dn, const char *fl, const char *fp, const char *de, const char *id) {
+        return lanvid::fs::native_save_file_dialog(app.main_win.hwnd, t ? t : "", id ? id : "", dn ? dn : "", { { fl ? fl : "All Files", fp ? fp : "*.*" } }, de ? de : "");
+    });
+    app.main_win.ui->set_explorer_opener([&app](const std::string &dir) {
+        const std::wstring wdir = lanvid::fs::utf8_to_wide(dir);
+        ShellExecuteW(app.main_win.hwnd, L"open", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    });
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -707,6 +781,8 @@ int main(int argc, char **argv) {
     if (app.main_win.hwnd == nullptr) return 1;
     if (h_icon_big) SendMessageW(app.main_win.hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(h_icon_big));
     if (h_icon_sm)  SendMessageW(app.main_win.hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(h_icon_sm));
+    DragAcceptFiles(app.main_win.hwnd, TRUE);
+    app.main_win.sync_title();
     app.main_win.dpi = static_cast<float>(GetDpiForWindow(app.main_win.hwnd));
     app.apply_dark_titlebar(app.main_win.hwnd);
     ShowWindow(app.main_win.hwnd, SW_SHOWDEFAULT);

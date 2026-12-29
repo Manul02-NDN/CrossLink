@@ -78,12 +78,12 @@ add_library(crosslink_engine STATIC
 )
 if(WIN32)
     target_sources(crosslink_engine PRIVATE src/engine/cl_wasapi_loopback.cpp)
-    target_link_libraries(crosslink_engine PUBLIC iphlpapi ole32 advapi32 avrt winmm ws2_32)
+    target_link_libraries(crosslink_engine PUBLIC iphlpapi ole32 shell32 advapi32 avrt winmm ws2_32)
 elseif(APPLE)
     target_link_libraries(crosslink_engine PUBLIC "-framework CoreMIDI" "-framework CoreFoundation")
 endif()
 target_include_directories(crosslink_engine
-    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/engine
+    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/../sdk-win64/include
     PRIVATE ${ULAC256_DIR}/tests)
 target_link_libraries(crosslink_engine PUBLIC ulac_net_hal)
 target_compile_options(crosslink_engine PRIVATE ${CL_WARN})

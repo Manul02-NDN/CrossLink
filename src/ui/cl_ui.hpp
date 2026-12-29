@@ -133,9 +133,25 @@ public:
     ~StudioUi();
 
     void set_detach_handler(std::function<void(StudioTab)> fn) { on_detach_window_ = std::move(fn); }
+    void set_open_file_picker(std::function<std::string(const char *title, const char *filter_lbl, const char *filter_pat, const char *initial_dir)> f) { open_file_picker_ = std::move(f); }
+    void set_save_file_picker(std::function<std::string(const char *title, const char *default_name, const char *filter_lbl, const char *filter_pat, const char *default_ext, const char *initial_dir)> f) { save_file_picker_ = std::move(f); }
+    void set_explorer_opener(std::function<void(const std::string &utf8_dir)> f) { open_explorer_ = std::move(f); }
     void set_tab(StudioTab t) { tab_ = t; build(); ++ui_op_epoch_; }
     bool layout_locked() const noexcept { return layout_locked_; }
     CursorShape cursor_shape() const noexcept { return cursor_shape_; }
+
+    /* Scene File Management (.clscene) & Drag-and-Drop */
+    std::string window_title_utf8() const;
+    const std::string &scene_name() const noexcept { return scene_name_; }
+    const std::string &scene_path() const noexcept { return scene_path_; }
+    bool scene_dirty() const noexcept { return scene_dirty_; }
+    void mark_scene_dirty() noexcept { scene_dirty_ = true; ++ui_op_epoch_; }
+    bool save_scene_to(const std::string &utf8_path, std::string &err);
+    bool load_scene_from(const std::string &utf8_path, std::string &err);
+    void new_scene_reset();
+    void handle_dropped_files(const std::vector<std::string> &utf8_paths);
+    bool key_shortcut(char ch, bool cmd_or_ctrl, bool shift = false);
+    ClMatrixCanvas *matrix_canvas() noexcept { return matrix_pro_.get(); }
 
     void layout(float w, float h);
     void draw(Canvas &c);
@@ -296,6 +312,19 @@ private:
     bool dragging_splitter_ = false;
     bool pointer_is_down_ = false;
     std::function<void(StudioTab)> on_detach_window_;
+    std::function<std::string(const char *, const char *, const char *, const char *)> open_file_picker_;
+    std::function<std::string(const char *, const char *, const char *, const char *, const char *, const char *)> save_file_picker_;
+    std::function<void(const std::string &)> open_explorer_;
+
+    /* Scene File State (.clscene) */
+    void action_scene_new();
+    void action_scene_open();
+    void action_scene_save(bool force_save_as);
+    std::string scene_name_ = "Без назви";
+    std::string scene_path_;
+    bool scene_dirty_ = false;
+    float topbar_scene_end_x_ = 540.f;
+    float topbar_right_start_x_ = 576.f;
     struct UiRipple { float x = 0.f, y = 0.f, age = 0.f, max_r = 28.f; };
     std::vector<UiRipple> ripples_;
     std::unordered_map<std::string, float> anim_hover_;
