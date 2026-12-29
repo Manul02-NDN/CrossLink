@@ -16,7 +16,7 @@ if(APPLE)
         MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION}
         MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION})
 elseif(WIN32)
-    add_executable(CrossLinkStudio WIN32 win/cl_win_app.cpp)
+    add_executable(CrossLinkStudio WIN32 win/cl_win_app.cpp ${CMAKE_SOURCE_DIR}/assets/icons/CrossLinkStudio.rc)
     target_link_libraries(CrossLinkStudio PRIVATE crosslink_ui_core d2d1 dwrite user32 gdi32 shcore)
     target_link_options(CrossLinkStudio PRIVATE /ENTRY:mainCRTStartup)
     target_compile_options(CrossLinkStudio PRIVATE ${CL_WARN})

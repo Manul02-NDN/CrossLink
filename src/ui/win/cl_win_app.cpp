@@ -694,7 +694,10 @@ int main(int argc, char **argv) {
     wc.hInstance = app.hinst;
     wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
     wc.lpszClassName = app.wnd_class;
-    wc.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
+    HICON h_icon_big = static_cast<HICON>(LoadImageW(app.hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON h_icon_sm  = static_cast<HICON>(LoadImageW(app.hinst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    wc.hIcon   = h_icon_big ? h_icon_big : LoadIconA(nullptr, IDI_APPLICATION);
+    wc.hIconSm = h_icon_sm  ? h_icon_sm  : wc.hIcon;
     RegisterClassExW(&wc);
     const UINT sys_dpi = GetDpiForSystem();
     app.main_win.dpi = static_cast<float>(sys_dpi);
@@ -702,6 +705,8 @@ int main(int argc, char **argv) {
     app.main_win.hwnd = CreateWindowExW(0, wc.lpszClassName, L"CrossLink Studio — ULAC-256 Edition", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, w, h,
                                         nullptr, nullptr, wc.hInstance, &app.main_win);
     if (app.main_win.hwnd == nullptr) return 1;
+    if (h_icon_big) SendMessageW(app.main_win.hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(h_icon_big));
+    if (h_icon_sm)  SendMessageW(app.main_win.hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(h_icon_sm));
     app.main_win.dpi = static_cast<float>(GetDpiForWindow(app.main_win.hwnd));
     app.apply_dark_titlebar(app.main_win.hwnd);
     ShowWindow(app.main_win.hwnd, SW_SHOWDEFAULT);
