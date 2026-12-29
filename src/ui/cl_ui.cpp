@@ -103,8 +103,14 @@ ThemePalette light_studio_palette() noexcept {
 StudioUi::StudioUi(Engine &e) : e_(e), matrix_pro_(std::make_unique<ClMatrixCanvas>()) {
     matrix_pro_->set_show_toolbar(false);
     matrix_pro_->set_lan_fabric_mode(true);
+    matrix_pro_->set_demo_mode(false);
     routing_fabric_scope_ = true;
+    demo_mode_ = false;
     cfg_ = e_.config();
+    if (cfg_.source == AudioSource::TestGenerator) {
+        cfg_.source = AudioSource::VirtualDriver;
+        e_.set_config(cfg_);
+    }
     peer_text_ = cfg_.peer_ip.empty() ? std::string() : cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
     name_text_ = cfg_.node_name;
     refresh_lists();
@@ -1082,6 +1088,14 @@ void StudioUi::build_tab_transport() {
     add("meters.side.TX", "TX", Kind::Segment, 2, { pad + 340.f, my + 8.f, 50.f, 22.f }, [this]() { meters_tx_ = true; ++ui_op_epoch_; }, [this]() { return meters_tx_; });
     add("meters.side.RX", "RX", Kind::Segment, 2, { pad + 394.f, my + 8.f, 50.f, 22.f }, [this]() { meters_tx_ = false; ++ui_op_epoch_; }, [this]() { return !meters_tx_; });
     add("meters.peakreset", tr("Скинути піки", "Peak Reset"), Kind::Button, 2, { pad + 454.f, my + 8.f, 108.f, 22.f }, [this]() { e_.reset_peaks(); say("Peaks reset"); });
+    add("meters.demo", tr("Демо", "Demo"), Kind::Toggle, 2, { pad + 572.f, my + 8.f, 78.f, 22.f },
+        [this]() {
+            set_demo_mode(!demo_mode_);
+            ++ui_op_epoch_;
+            say(demo_mode_ ? tr("Демо-індикація: УВІМК", "Demo meters: ON")
+                           : tr("Демо-індикація: ВИМК (живий сигнал)", "Demo meters: OFF (live signal)"));
+        },
+        [this]() { return demo_mode_; });
 }
 
 /* ============================ INPUT & FINGERPRINT ============================ */
@@ -1383,8 +1397,14 @@ std::string StudioUi::fingerprint() const {
          " avls " + std::to_string(cfg_.auto_av_lipsync ? 1 : 0) +
          " afv " + std::to_string(cfg_.afv_auto_mix ? 1 : 0) +
          " rt " + std::to_string(auth_req_tab_ ? 1 : 0) +
+         " dm " + std::to_string(demo_mode_ ? 1 : 0) +
          " au " + auth_user_text_ + " as " + auth_server_text_ + " ap " + std::to_string(auth_pass_text_.size());
     return f;
+}
+
+void StudioUi::set_demo_mode(bool on) noexcept {
+    demo_mode_ = on;
+    if (matrix_pro_) matrix_pro_->set_demo_mode(on);
 }
 
 void StudioUi::tick() {
@@ -1395,8 +1415,12 @@ void StudioUi::tick() {
     st_ = e_.status();
     e_.meters(meters_, meters_tx_);
     if (matrix_pro_) {
+        matrix_pro_->set_demo_mode(demo_mode_);
         matrix_pro_->tick_visuals(1.0f / 60.0f);
-        if (meters_.channels > 0u) matrix_pro_->set_meter_levels(meters_.peak_db10, meters_.channels);
+        if (!demo_mode_) {
+            if (meters_.channels > 0u) matrix_pro_->set_meter_levels(meters_.peak_db10, meters_.channels);
+            else matrix_pro_->clear_meter_levels();
+        }
     }
     for (auto &rp : ripples_) rp.age += 1.0f / 22.0f;
     ripples_.erase(std::remove_if(ripples_.begin(), ripples_.end(),
@@ -1683,7 +1707,7 @@ void StudioUi::draw_tab_routing(Canvas &c, const ThemePalette &p) {
             const int si = std::atoi(k.id.c_str() + 8);
             if (si >= 0 && si < 6) {
                 static const char *kTitles[6] = { "Карта 1", "Система", "ASIO 256", "DAW", "OBS Tap", "Сцена" };
-                static const char *kSubs[6]   = { "RME Fireface ASIO", "Звук програм Windows", "CrossLink ASIO (DAW)", "Міст у CrossLink DAW", "Трансляція OBS Studio", "Мікрофони сцени (LAN)" };
+                static const char *kSubs[6]   = { "Аудіопристрій ОС", "Звук програм Windows", "CrossLink ASIO (DAW)", "Міст у CrossLink DAW", "Трансляція OBS Studio", "Мікрофони сцени (LAN)" };
                 static const char *kFmts[6]   = { "ST 16", "ST 2", "ST 256", "ST 256", "ST 256", "M 256" };
                 const Rect &r = k.rect;
                 const std::string t = std::string(slot_collapsed_[si] ? "[+] " : "[-] ") + kTitles[si];
@@ -1691,12 +1715,26 @@ void StudioUi::draw_tab_routing(Canvas &c, const ThemePalette &p) {
                 const Rect fbg{ r.x + r.w - 50.f, r.y + 6.f, 42.f, 16.f };
                 c.fill_rounded(fbg, 4.f, p.accent_blue_soft);
                 c.text(fbg, kFmts[si], Font::Small, p.accent_blue_txt, Align::Center);
-                c.text({ r.x + 10.f, r.y + 26.f, r.w - 20.f, 15.f }, kSubs[si], Font::Small, p.text_muted, Align::Left);
-                /* Live horizontal green VU bar at bottom of slot card */
+                const std::string sub = (si == 0 && !cfg_.physical_device.empty())
+                                            ? cfg_.physical_device
+                                            : ((si == 0 && !devices_.empty()) ? devices_[0] : std::string(kSubs[si]));
+                c.text({ r.x + 10.f, r.y + 26.f, r.w - 20.f, 15.f }, sub, Font::Small, p.text_muted, Align::Left);
+                /* Live horizontal green VU bar at bottom of slot card (honest real meters when demo_mode_ == false) */
                 const Rect vu_bg{ r.x + 10.f, r.y + r.h - 8.f, r.w - 20.f, 3.5f };
                 c.fill_rounded(vu_bg, 1.5f, p.bg_inset);
-                const float vu_fr = 0.25f + 0.35f * (0.5f + 0.5f * std::sin(static_cast<float>(frames_) * 0.08f + static_cast<float>(si) * 1.1f));
-                c.fill_rounded({ vu_bg.x, vu_bg.y, vu_bg.w * vu_fr, vu_bg.h }, 1.5f, p.green);
+                float vu_fr = 0.0f;
+                if (demo_mode_) {
+                    vu_fr = 0.25f + 0.35f * (0.5f + 0.5f * std::sin(static_cast<float>(frames_) * 0.08f + static_cast<float>(si) * 1.1f));
+                } else if (meters_.channels > 0u) {
+                    const uint32_t ch_idx = static_cast<uint32_t>(si) * 2u;
+                    int16_t pk10 = -600;
+                    if (ch_idx < meters_.channels) pk10 = std::max(pk10, meters_.peak_db10[ch_idx]);
+                    if (ch_idx + 1u < meters_.channels) pk10 = std::max(pk10, meters_.peak_db10[ch_idx + 1u]);
+                    vu_fr = std::clamp((static_cast<float>(pk10) + 600.0f) / 600.0f, 0.0f, 1.0f);
+                }
+                if (vu_fr > 0.005f) {
+                    c.fill_rounded({ vu_bg.x, vu_bg.y, vu_bg.w * vu_fr, vu_bg.h }, 1.5f, p.green);
+                }
             }
         }
     }

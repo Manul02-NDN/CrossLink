@@ -80,8 +80,11 @@ public:
     void set_density(ClMatrixDensity d) noexcept { density_ = d; }
     void set_loop_guard(bool on) noexcept { loop_guard_ = on; }
     void set_show_toolbar(bool show) noexcept { show_toolbar_ = show; }
+    void set_demo_mode(bool on) noexcept;
+    bool demo_mode() const noexcept { return demo_mode_; }
     void tick_visuals(float dt_sec = 1.0f / 60.0f);
     void set_meter_levels(const int16_t *db10, size_t count);
+    void clear_meter_levels() noexcept;
 
     bool active_only() const noexcept { return active_only_; }
     bool stereo_pairs() const noexcept { return stereo_pairs_; }
@@ -182,6 +185,7 @@ private:
     };
     std::vector<PulseRing> pulses_;
     std::vector<float>     meter_db_;
+    bool                   demo_mode_ = false;
 
     std::vector<ClMatrixGroup> src_groups_;
     std::vector<ClMatrixGroup> dst_groups_;

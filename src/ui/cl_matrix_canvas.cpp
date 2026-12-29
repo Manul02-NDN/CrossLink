@@ -32,11 +32,25 @@ uint64_t fnv_mix(uint64_t h, uint64_t v) noexcept {
 } /* namespace */
 
 ClMatrixCanvas::ClMatrixCanvas() {
-    meter_db_.assign(256u, -48.0f);
+    meter_db_.assign(256u, -60.0f);
     populate_topology();
     rebuild_route_index();
     rebuild_axes();
     update_status(0, 0);
+}
+
+void ClMatrixCanvas::set_demo_mode(bool on) noexcept {
+    if (demo_mode_ == on) return;
+    demo_mode_ = on;
+    if (!demo_mode_) {
+        std::fill(meter_db_.begin(), meter_db_.end(), -60.0f);
+    }
+}
+
+void ClMatrixCanvas::clear_meter_levels() noexcept {
+    for (float &v : meter_db_) {
+        v = std::max(-60.0f, v - 1.5f);
+    }
 }
 
 void ClMatrixCanvas::tick_visuals(float dt_sec) {
@@ -45,10 +59,16 @@ void ClMatrixCanvas::tick_visuals(float dt_sec) {
     pulses_.erase(std::remove_if(pulses_.begin(), pulses_.end(),
                                  [](const PulseRing &pl) { return pl.age >= 1.0f; }),
                   pulses_.end());
-    for (size_t i = 0; i < meter_db_.size(); ++i) {
-        const float target = -28.0f + 16.0f * std::sin(anim_phase_ + static_cast<float>(i) * 0.65f);
-        meter_db_[i] = (target > meter_db_[i]) ? (meter_db_[i] * 0.35f + target * 0.65f)
-                                               : std::max(target, meter_db_[i] - 0.65f);
+    if (demo_mode_) {
+        for (size_t i = 0; i < meter_db_.size(); ++i) {
+            const float target = -28.0f + 16.0f * std::sin(anim_phase_ + static_cast<float>(i) * 0.65f);
+            meter_db_[i] = (target > meter_db_[i]) ? (meter_db_[i] * 0.35f + target * 0.65f)
+                                                   : std::max(target, meter_db_[i] - 0.65f);
+        }
+    } else {
+        for (float &v : meter_db_) {
+            v = std::max(-60.0f, v - 0.65f);
+        }
     }
     /* Smooth 60 FPS inertial matrix scrolling */
     const float cp = cell_px();
@@ -65,13 +85,16 @@ void ClMatrixCanvas::tick_visuals(float dt_sec) {
 void ClMatrixCanvas::set_meter_levels(const int16_t *db10, size_t count) {
     if (!db10) return;
     if (count > meter_db_.size()) {
-        meter_db_.resize(count, -48.0f);
+        meter_db_.resize(count, -60.0f);
     }
     const size_t n = std::min(count, meter_db_.size());
     for (size_t i = 0; i < n; ++i) {
         const float tgt = std::clamp(static_cast<float>(db10[i]) * 0.1f, -60.0f, 0.0f);
         meter_db_[i] = (tgt > meter_db_[i]) ? (meter_db_[i] * 0.35f + tgt * 0.65f)
                                             : std::max(tgt, meter_db_[i] - 0.65f);
+    }
+    for (size_t i = n; i < meter_db_.size(); ++i) {
+        meter_db_[i] = std::max(-60.0f, meter_db_[i] - 0.65f);
     }
 }
 
@@ -108,7 +131,7 @@ void ClMatrixCanvas::set_topology(std::vector<ClMatrixGroup> src_groups,
     src_muted_.assign(src_names_.size(), false);
     src_pfl_.assign(src_names_.size(), false);
     const size_t msz = std::max<size_t>(256u, src_names_.size());
-    if (meter_db_.size() < msz) meter_db_.resize(msz, -48.0f);
+    if (meter_db_.size() < msz) meter_db_.resize(msz, -60.0f);
     rebuild_route_index();
     rebuild_axes();
     scroll_x_ = target_scroll_x_ = 0.0f;

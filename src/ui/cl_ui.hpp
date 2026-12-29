@@ -162,6 +162,8 @@ public:
     float ui_scale() const noexcept { return ui_scale_; }
     void set_lang(UiLang l);
     UiLang lang() const noexcept { return lang_; }
+    void set_demo_mode(bool on) noexcept;
+    bool demo_mode() const noexcept { return demo_mode_; }
     StudioTab current_tab() const noexcept { return tab_; }
 
     /* Introspection (tests) */
@@ -234,6 +236,7 @@ private:
     double insp_trim_db_ = 0.0;
     bool insp_phase_inv_ = false;
     bool mon_muted_ = false;
+    bool demo_mode_ = false;
     int meter_view_ = 0;
     std::string label_edit_text_;
     std::string hover_id_;
