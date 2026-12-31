@@ -9,10 +9,10 @@
 | Машина | Адреса | Конфігурація |
 |---|---|---|
 | Mac M1 Pro | .142, en11 | macOS, arm64, Release та ASan+UBSan |
-| studio-pc | .226 | Windows, MSVC 19.x x64 `/arch:AVX2`, Ninja |
+| studio-node | .226 | Windows, MSVC 19.x x64 `/arch:AVX2`, Ninja |
 
 **Бібліотека:** `libulac256` — `LanVid/ulac256/`, `main` @ `927b5b3` (код = тег `v1.8.1-eth-certified`, `24b7518`).
-Підключена як піддерево CMake, **не змінювалась**. На studio-pc зібрана з `git archive HEAD` того ж коміту.
+Підключена як піддерево CMake, **не змінювалась**. На studio-node зібрана з `git archive HEAD` того ж коміту.
 
 Значення CPU % у звіті — відсоток одного ядра (може перевищувати 100 %). RAM — робочий набір процесу.
 
@@ -29,7 +29,7 @@
 | `test_engine_loopback` | PASS | PASS | PASS |
 | `check_license_compliance` | PASS: 12 бінарників, 0 маркерів, 0 сторонніх | PASS | PASS: 16 бінарників, 196 залежностей, 0 маркерів |
 
-**Живий тест Mac .142 ↔ studio-pc .226:**
+**Живий тест Mac .142 ↔ studio-node .226:**
 
 - взаємне виявлення;
 - 256 каналів, L0 v3, RAID-6, LOCKED 12 мс — в обидва боки біт-у-біт через шину SHM і емулятор драйверної
@@ -54,7 +54,7 @@
 | `CrossLink_mac_installed_20261214.tgz` | 3 442 196 | `bf5d28b7f3cbbc46` |
 | `lanvid_crosslink_core_20261214.tgz` | 255 829 | `790b2a4caf2fdaf2` |
 
-**studio-pc** — `crosslink-backups\`:
+**studio-node** — `crosslink-backups\`:
 
 | Файл | Розмір, B |
 |---|---|
@@ -183,7 +183,7 @@ SPDX GPL, `QWidget`) дав 3 маркери → FAIL, як і має бути.
 
 `THIRD_PARTY_NOTICES.md`: 0 сторонніх компонентів.
 
-## 6. Живий тест Mac .142 ↔ studio-pc .226
+## 6. Живий тест Mac .142 ↔ studio-node .226
 
 **Схема.** Драйвери в ОС не встановлювались (вимога директиви). Драйверну сторону шини на обох машинах грає
 `tests/cl_shm_host`:
@@ -199,12 +199,12 @@ SPDX GPL, `QWidget`) дав 3 маркери → FAIL, як і має бути.
 
 ```
 PC  CL_PEER name=mac-node ip=<LAN>.142 port=50211 mode=RX ch=256    CL_DISCOVERY peers=1
-MAC CL_PEER name=studio-pc-node ip=<LAN>.226 port=50210 mode=RX ch=256    CL_DISCOVERY peers=1
+MAC CL_PEER name=studio-node-node ip=<LAN>.226 port=50210 mode=RX ch=256    CL_DISCOVERY peers=1
 ```
 
 Windows-UI теж показує Mac у списку пірів (знімок, розд. 6.5).
 
-### 6.2 Mac → studio-pc, 60 с (фінальні бінарники)
+### 6.2 Mac → studio-node, 60 с (фінальні бінарники)
 
 ```
 Mac  cl_shm_host out: sent_frames=2784000 tx_overruns_after_engine=0 worst_late=0.015 ms result=PASS
@@ -219,7 +219,7 @@ PC   cl_shm_host in: compared_frames=2767824 x 255 ch max_err=0 mismatched_sampl
 
 Попередній прогін №2 з тією ж конфігурацією: `compared_frames=2784000` = `sent_frames=2784000`, max_err 0.
 
-### 6.3 studio-pc → Mac, 30 с
+### 6.3 studio-node → Mac, 30 с
 
 ```
 PC   cl_shm_host out: sent_frames=1344000 result=PASS
@@ -273,7 +273,7 @@ Duplex loopback на Windows: «LIVE L0 BIT-EXACT», Wire 167.31 Mbps.
 
 Знімки містять ім'я хоста й IP Mac, тому в репозиторій **не комітяться**.
 
-### 6.6 WASAPI Loopback (studio-pc)
+### 6.6 WASAPI Loopback (studio-node)
 
 20 с, 2 ch, без жодних змін системного звуку (лише читання міксу):
 
@@ -341,7 +341,7 @@ tx_frames=20009, xruns=0, cpu_avg=1.03 %, ram_max=13.3 MB
 ## 9. Середовище — нічого не порушено
 
 - **REAPER на Mac:** PID 21302 до і після всіх прогонів (перевірка за іменем процесу).
-- **studio-pc:** процесів `reaper*` / `obs64` не було ні до, ні після жодного прогону. Частота й буфер
+- **studio-node:** процесів `reaper*` / `obs64` не було ні до, ні після жодного прогону. Частота й буфер
   `ASIO Fireface USB` не чіпались.
 - **Системні зміни:**
   - `coreaudiod` / `Audiosrv` не перезапускались;
@@ -349,7 +349,7 @@ tx_frames=20009, xruns=0, cpu_avg=1.03 %, ram_max=13.3 MB
   - брандмауер лише прочитано (усі профілі вимкнені);
   - мережа й NIC не змінювались;
   - en11 не вимикався.
-- **Розміщення:** на studio-pc усе лише в `crosslink\v4\` і `crosslink-backups\` усередині `claude-audit`.
+- **Розміщення:** на studio-node усе лише в `crosslink\v4\` і `crosslink-backups\` усередині `claude-audit`.
   `lanvid-audit` і `obs-sdk` не чіпались.
 - **Порти:** 50210 (RX), 50211 (discovery Mac), 50217 (loopback), 50298 (dummy), 50300 (маяки); 5005 / 5006 не
   використовувались.

@@ -1664,7 +1664,7 @@ void StudioUi::draw_tab_routing(Canvas &c, const ThemePalette &p) {
         if (avail_w > 416.f) {
             c.fill_rounded({ lan_bar.x + 224.f, lan_bar.y + 7.f, 7.f, 7.f }, 3.5f, p.accent_blue);
             c.text({ lan_bar.x + 234.f, lan_bar.y + 2.f, std::min(180.f, avail_w - 236.f), 18.f },
-                   tr("studio-pc (.local) · 4 прис", "studio-pc (.local) · 4 dev"), Font::Small, p.text_secondary);
+                   tr("studio-node (.local) · 4 прис", "studio-node (.local) · 4 dev"), Font::Small, p.text_secondary);
         }
         if (avail_w > 608.f) {
             c.fill_rounded({ lan_bar.x + 420.f, lan_bar.y + 7.f, 7.f, 7.f }, 3.5f, p.amber);

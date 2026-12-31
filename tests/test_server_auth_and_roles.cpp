@@ -266,7 +266,7 @@ int main() {
 
     /* 4. RBAC Enforcement: Observer blocked 403 Forbidden, Engineer allowed 200 OK */
     FabricRouteView rv{};
-    rv.src_node = "studio-pc"; rv.dst_node = "ManulPC"; rv.label = "MixL";
+    rv.src_node = "studio-node"; rv.dst_node = "workstation-node"; rv.label = "MixL";
     if (obs_c.set_fabric_route(rv, false, err) || err.find("403") == std::string::npos) {
         std::printf("FAIL observer was not blocked with 403 (err=%s)\n", err.c_str()); ++fails;
     }

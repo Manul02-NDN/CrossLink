@@ -182,13 +182,13 @@ void ClMatrixCanvas::populate_topology() {
         paint_diagonal(16u, 16u, 2u, true);
         paint_diagonal(8u, 24u, 8u, true);
     } else {
-        /* Global LAN Fabric Matrix (ChronoFabric v2.3.0): Xeon Stagebox + ChronoIEM Phone 1..16 + Studio-PC + OBS-PC */
+        /* Global LAN Fabric Matrix (ChronoFabric v2.3.0): Xeon Stagebox + ChronoIEM Phone 1..16 + Studio-Node + OBS-PC */
         src_groups_.push_back({ "chrono-xeon", "Stagebox ALSA Direct",        0u,  16u, c_green, false });
-        src_groups_.push_back({ "studio-pc",   "RME Fireface / BroadcastDAW", 16u,  8u, c_cyan,  false });
+        src_groups_.push_back({ "studio-node",   "RME Fireface / BroadcastDAW", 16u,  8u, c_cyan,  false });
         src_groups_.push_back({ "obs-video",   "CrossLink Studio / OBS",      24u,  8u, c_gold,  false });
 
         dst_groups_.push_back({ "chrono-xeon", "Stage PA & ChronoIEM 1..16",   0u, 16u, c_green, false });
-        dst_groups_.push_back({ "studio-pc",   "BroadcastDAW Direct RX",      16u,  8u, c_cyan,  false });
+        dst_groups_.push_back({ "studio-node",   "BroadcastDAW Direct RX",      16u,  8u, c_cyan,  false });
         dst_groups_.push_back({ "obs-video",   "OBS Studio Broadcast Tap",    24u,  8u, c_gold,  false });
 
         src_names_.resize(32u);
@@ -212,7 +212,7 @@ void ClMatrixCanvas::populate_topology() {
         }
         src_muted_.assign(32u, false);
         src_pfl_.assign(32u, false);
-        /* Stage Xeon -> Studio-PC (Cyan), Studio-PC -> OBS-PC transit (Gold), Local (Green) */
+        /* Stage Xeon -> Studio-Node (Cyan), Studio-Node -> OBS-PC transit (Gold), Local (Green) */
         paint_diagonal(0u, 16u, 8u, true);
         paint_diagonal(16u, 24u, 2u, true);
         paint_diagonal(24u, 24u, 2u, true);

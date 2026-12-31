@@ -3,7 +3,7 @@
 Дата: 2026-12-15. Гілка `ulac256-edition` злита в `main`, тег `v1.0.0-ulac`. Ядро libulac256 (репозиторій
 `ulac256`, коміт `927b5b3`) не змінювалося (0 змінених файлів; `ulac_no_fp_check` — PASS у всіх трьох збірках).
 
-Адреси в LAN позначено як `<LAN>.142` (Mac, Ethernet), `<LAN>.109` (Mac, Wi-Fi), `<LAN>.226` (studio-pc).
+Адреси в LAN позначено як `<LAN>.142` (Mac, Ethernet), `<LAN>.109` (Mac, Wi-Fi), `<LAN>.226` (studio-node).
 
 ## 1. Що змінено
 
@@ -71,7 +71,7 @@ WaveRT не зібраний, бо на жодній машині немає WDK
 |---|---|
 | macOS ARM64 Release | 15/15 |
 | macOS ARM64 ASan + UBSan | 15/15, 0 звітів санітайзерів |
-| Windows MSVC AVX2 (studio-pc) | 15/15 |
+| Windows MSVC AVX2 (studio-node) | 15/15 |
 
 Нові тести:
 
@@ -134,13 +134,13 @@ WASAPI Exclusive на `1 - LU28R55 (AMD High Definition Audio)`, IAudioClock п�
 стабільно за 30 с. Стара межа серво ±1000 ppm давала дефіцит 857 ppm, тобто xrun приблизно кожні 5 с. Межу
 піднято до ±5000 ppm, як у `PiPll::set_dac_ppm`.
 
-## 4. Живі перевірки (studio-pc REAPER і Fireface не зачіпалися)
+## 4. Живі перевірки (studio-node REAPER і Fireface не зачіпалися)
 
-REAPER на Mac працював усі тести (той самий PID). На studio-pc REAPER і OBS не були запущені; це перевірено за
+REAPER на Mac працював усі тести (той самий PID). На studio-node REAPER і OBS не були запущені; це перевірено за
 іменами процесів до і після кожного тесту. Частоту й буфер ASIO Fireface не змінювали. Драйвери в ОС не
 встановлювалися.
 
-### 4.1. WASAPI Exclusive, вільний HDMI studio-pc
+### 4.1. WASAPI Exclusive, вільний HDMI studio-node
 
 Сигнал — цифрова тиша, тож динаміки монітора мовчать. Duplex loopback, 64 канали, Auto PLL, 30 с.
 
@@ -154,7 +154,7 @@ REAPER на Mac працював усі тести (той самий PID). На
 | PLL | +3.3 … +3.7 ppm (залишок оцінки IAudioClock) |
 | CPU / RAM | 48 % / 16.3 МБ |
 
-### 4.2. Mac → studio-pc, Ethernet 1472, 256 каналів, ASRC Bypass, IO 256, 40 с (критерій b)
+### 4.2. Mac → studio-node, Ethernet 1472, 256 каналів, ASRC Bypass, IO 256, 40 с (критерій b)
 
 | Параметр | Значення |
 |---|---|
@@ -165,9 +165,9 @@ REAPER на Mac працював усі тести (той самий PID). На
 | first_index | 784 (D17 по живій мережі: 7 440 / 16 176) |
 | underruns / link_gaps / raw_lost | 0 / 0 / 0 |
 
-### 4.3. Duplex 256 TX + 256 RX (512 каналів на дроті), Mac `<LAN>.142` ↔ studio-pc `<LAN>.226`, 20 с
+### 4.3. Duplex 256 TX + 256 RX (512 каналів на дроті), Mac `<LAN>.142` ↔ studio-node `<LAN>.226`, 20 с
 
-| | Mac | studio-pc |
+| | Mac | studio-node |
 |---|---|---|
 | TX / RX | 170.9 / 170.8 Мбіт/с | 171.0 Мбіт/с RX |
 | CPU (сер.) | 72.5 % | 71.7 % |
@@ -179,16 +179,16 @@ REAPER на Mac працював усі тести (той самий PID). На
 `first_index` хоста на Mac у цьому тесті 23 200. Це не pre-warm: хост на PC почав писати рампу раніше, ніж
 стартував вузол Mac, бо машини запускаються послідовно через SSH.
 
-### 4.4. Dual-Path, Mac Ethernet `<LAN>.142` + Wi-Fi `<LAN>.109` → studio-pc, 64 канали, 30 с
+### 4.4. Dual-Path, Mac Ethernet `<LAN>.142` + Wi-Fi `<LAN>.109` → studio-node, 64 канали, 30 с
 
 | Параметр | Значення |
 |---|---|
 | Вихід en11 (Ethernet) / en0 (Wi-Fi) | 159 МБ / 155 МБ — дві повні копії |
-| RX studio-pc | 85 Мбіт/с (обидві копії) |
+| RX studio-node | 85 Мбіт/с (обидві копії) |
 | Кадри | 30 000 / 30 000 бітно точні, max_err 0 |
 | link_gaps / raw_lost | 0 / 0 |
 
-### 4.5. Лише Wi-Fi 1200, Mac → studio-pc, 256 каналів, 30 с
+### 4.5. Лише Wi-Fi 1200, Mac → studio-node, 256 каналів, 30 с
 
 Негативний результат. На цьому Wi-Fi ~1.6 LINK_GAP/с, raw_lost 1 586, PLC 108 кадрів, overruns 2 684. Хост на PC:
 FAIL. 557 436 розбіжних семплів відповідають кадрам маскування PLC (108 × 48 × 255 ≈ 1.3 М). Пошкоджених даних
