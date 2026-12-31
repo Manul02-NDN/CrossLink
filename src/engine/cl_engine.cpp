@@ -110,6 +110,8 @@ int sanitize(EngineConfig &c) {
     if (static_cast<uint8_t>(c.midi_mode) > 1u) { c.midi_mode = MidiBridgeMode::Direct; ++n; }
     if (c.iem_bus > 16u) { c.iem_bus = 0u; ++n; }
     if (c.iem_port == 0u) { c.iem_port = CHRONO_PORT_ULAC_IEM; ++n; }
+    fix(c.daw_return_ch_l, 0, 255);
+    fix(c.daw_return_ch_r, 0, 255);
     {
         char nm[64];
         if (!c.shm_name.empty() && !shm_platform_name(c.shm_name.c_str(), nm, sizeof(nm))) { c.shm_name.clear(); ++n; }
@@ -270,6 +272,12 @@ uint8_t fec_pct_of(Fec f) {
     }
 }
 
+int16_t peak_i32_to_db10(int32_t max_abs) noexcept {
+    if (max_abs <= 8) return -1200;
+    const double db = 20.0 * std::log10(static_cast<double>(max_abs) / 8388608.0);
+    return static_cast<int16_t>(std::clamp(std::lround(db * 10.0), -1200L, 60L));
+}
+
 template <size_t K>
 void set_msg(char (&d)[K], const char *fmt, ...) {
     va_list ap;
@@ -418,6 +426,7 @@ struct Engine::Impl {
     mutable std::mutex cfg_m;
     EngineConfig cfg;
     std::atomic<bool> stop{false};
+    std::atomic<bool> passive_disc{false};
     std::atomic<bool> calib_req{false};
     std::thread tx_th, rx_th, disc_th;
     int64_t t_start = 0;
@@ -472,6 +481,18 @@ struct Engine::Impl {
     std::atomic<const LvIntercomIemShm *>   intercom_shm_override{nullptr};
     lanvid::audio::AfvTallyController       afv_tally;
 
+    /* Simple On-Air 3-Step Workflow State (0 RT allocations) */
+    std::atomic<uint16_t> simple_ret_l{0u};
+    std::atomic<uint16_t> simple_ret_r{1u};
+    std::atomic<bool>     simple_direct_preview{false};
+    std::atomic<bool>     simple_mon_mute{false};
+    std::atomic<bool>     simple_daw_ret_active{false};
+    std::atomic<int16_t>  simple_daw_pk_l{-1200};
+    std::atomic<int16_t>  simple_daw_pk_r{-1200};
+    std::atomic<int16_t>  simple_phys_pk_l{-1200};
+    std::atomic<int16_t>  simple_phys_pk_r{-1200};
+    LocalRing             simple_mon_tap;
+
     struct PodRuntimeCfg {
         uint16_t    listen_port = 50210u;
         Mode        mode = Mode::TX;
@@ -481,6 +502,8 @@ struct Engine::Impl {
         BufferMode  buffer = BufferMode::Locked;
         bool        tx_on = false;
         bool        rx_on = false;
+        bool        simple_on_air = false;
+        bool        is_loopback_peer = false;
         char        node_name[64]{};
         char        shm_name[40]{};
     };
@@ -501,6 +524,8 @@ struct Engine::Impl {
         p.buffer = cfg.buffer;
         p.tx_on = cfg.tx_active();
         p.rx_on = cfg.rx_active();
+        p.simple_on_air = cfg.simple_on_air;
+        p.is_loopback_peer = (cfg.peer_ip == "127.0.0.1");
         std::snprintf(p.node_name, sizeof(p.node_name), "%s", cfg.node_name.c_str());
         std::snprintf(p.shm_name, sizeof(p.shm_name), "%s", cfg.shm_name.c_str());
         return p;
@@ -1268,18 +1293,27 @@ void Engine::Impl::rx_main() {
     uint64_t lifetime_gaps = 0u;
 
     /* Sinks: Slot 1 (primary), Slot 2 (DAW Direct), Slot 3 (Broadcast Tap), Legacy Mirror, or Physical */
-    ClShmHeader *shm_h = (c.sink == AudioSink::VirtualDriver && shm_ok) ? shm.header() : nullptr;
-    ClShmHeader *shm_daw_h = (c.sink == AudioSink::VirtualDriver && shm_daw_ok) ? shm_daw.header() : nullptr;
+    ClShmHeader *shm_h = ((c.sink == AudioSink::VirtualDriver || c.simple_on_air) && shm_ok) ? shm.header() : nullptr;
+    ClShmHeader *shm_daw_h = ((c.sink == AudioSink::VirtualDriver || c.simple_on_air) && shm_daw_ok) ? shm_daw.header() : nullptr;
     const uint64_t sink_ovr0 = (shm_h != nullptr ? shm_h->rx.overruns.load() : 0u) +
                                (shm_daw_h != nullptr ? shm_daw_h->rx.overruns.load() : 0u);
-    LocalRing *play = c.sink == AudioSink::Physical ? &io.playback() : nullptr;
-    const uint16_t sink_ch = c.sink == AudioSink::Physical ? io.channels() : static_cast<uint16_t>(CL_SHM_MAX_CH);
+    LocalRing *play = ((c.sink == AudioSink::Physical || c.simple_on_air) && io.is_open()) ? &io.playback() : nullptr;
+    const uint16_t sink_ch = (c.sink == AudioSink::Physical && !c.simple_on_air) ? io.channels() : static_cast<uint16_t>(CL_SHM_MAX_CH);
     RingServo servo;
     servo.producer = true;
-    BurstMeter sink_burst, sink_burst_daw;
+    BurstMeter sink_burst, sink_burst_daw, ret_burst_sys, ret_burst_daw;
     Meter meter;
     MeterSnapshot msnap{};
     uint64_t sink_xruns = 0u;
+
+    /* Pre-allocated Simple On-Air DAW Return -> Physical Output buffers (0 RT heap allocations!) */
+    std::vector<int32_t> ret_daw_planar(c.simple_on_air ? static_cast<size_t>(CL_SHM_MAX_CH) * 192u : 1u, 0);
+    std::vector<int32_t> ret_sys_planar(c.simple_on_air ? static_cast<size_t>(CL_SHM_MAX_CH) * 192u : 1u, 0);
+    std::vector<int32_t> ret_l_buf(196u, 0), ret_r_buf(196u, 0);
+    std::vector<int32_t> phys_l_buf(196u, 0), phys_r_buf(196u, 0);
+    int32_t prev_phys_l = 0, prev_phys_r = 0;
+    RingGateState ret_gate_daw, ret_gate_sys;
+    int64_t next_idle_ret_t = monotonic_time_ns() + c.frame_ns();
 
     auto setup = [&](const proto::Session &s, const UdpEndpoint &peer, const UdpDest &peer_dst_in) {
         /* Preserve pre-allocated heap arenas across session / Auto-Calibrate reconfigurations */
@@ -1456,7 +1490,7 @@ void Engine::Impl::rx_main() {
 
         void reset() { primed = false; seen = false; }
     };
-    SinkPrimingState sink_sys, sink_daw_st;
+    SinkPrimingState sink_sys, sink_daw_st, sink_phys_st;
     std::vector<int32_t> zero_frame(192u, 0);
     double sink_fill_min = 1e18;
     uint64_t sink_primes = 0u, sink_align_skips = 0u;
@@ -1523,6 +1557,166 @@ void Engine::Impl::rx_main() {
         sink_meas = meas;
     };
 
+    auto pump_simple_return = [&](uint32_t fn, const int32_t *srv_planar, uint32_t srv_ch, int64_t now) {
+        if (!c.simple_on_air || fn == 0u || fn > 192u) return;
+        const uint16_t ch_l = std::min<uint16_t>(simple_ret_l.load(std::memory_order_relaxed), 255u);
+        const uint16_t ch_r = std::min<uint16_t>(simple_ret_r.load(std::memory_order_relaxed), 255u);
+        const bool preview  = simple_direct_preview.load(std::memory_order_relaxed);
+        const bool muted    = simple_mon_mute.load(std::memory_order_relaxed);
+
+        const bool sys_alive = (shm_h != nullptr) && driver_alive(*shm_h, now);
+        const bool daw_alive = (shm_daw_h != nullptr) && driver_alive(*shm_daw_h, now);
+        simple_daw_ret_active.store(sys_alive || daw_alive, std::memory_order_relaxed);
+
+        std::memset(ret_l_buf.data(), 0, fn * sizeof(int32_t));
+        std::memset(ret_r_buf.data(), 0, fn * sizeof(int32_t));
+
+        auto drain_tx_pair = [&](ClShmHeader *h, RingGateState &gs, BurstMeter &bm, int32_t *planar) {
+            const uint64_t wpos = h->tx.write_pos.load(std::memory_order_acquire);
+            bm.observe(wpos, now);
+            const uint64_t io_n = std::max<uint64_t>(
+                h->driver_io_frames.load(std::memory_order_relaxed),
+                std::max<uint64_t>(static_cast<uint64_t>(bm.burst), static_cast<uint64_t>(fn) * 4u));
+            /* Prevent ring growth if DAW clock runs slightly faster than RX stream */
+            uint64_t rd = h->tx.read_pos.load(std::memory_order_acquire);
+            const uint64_t max_keep = RingGateState::start_level(io_n, fn) + 4u * io_n;
+            if (wpos > rd + max_keep) {
+                const uint64_t target_rd = wpos - RingGateState::start_level(io_n, fn);
+                h->tx.read_pos.store(target_rd, std::memory_order_release);
+            }
+            if (!gs.gate(h->tx, io_n, fn)) return;
+            const uint32_t drv_ch = std::min<uint32_t>(std::max<uint32_t>(h->driver_channels.load(std::memory_order_acquire), 2u), CL_SHM_MAX_CH);
+            const uint32_t got = ring_read(h, h->tx, drv_ch, fn, [planar, fn](uint32_t k) {
+                return planar + static_cast<size_t>(k) * fn;
+            });
+            if (got == 0u) return;
+            const bool mask_on = (h->daw_mask_valid.load(std::memory_order_acquire) != 0u);
+            auto ch_allowed = [&](uint16_t ch_idx) -> bool {
+                if (ch_idx >= drv_ch) return false;
+                if (!mask_on) return true;
+                return ((h->daw_active_tx_mask[ch_idx >> 6u].load(std::memory_order_relaxed) >> (ch_idx & 63u)) & 1ULL) != 0ULL;
+            };
+            if (ch_allowed(ch_l)) {
+                const int32_t *sl = planar + static_cast<size_t>(ch_l) * fn;
+                for (uint32_t i = 0u; i < got; ++i) {
+                    ret_l_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(ret_l_buf[i]) + sl[i], -8388608, 8388607));
+                }
+            }
+            if (ch_allowed(ch_r)) {
+                const int32_t *sr = planar + static_cast<size_t>(ch_r) * fn;
+                for (uint32_t i = 0u; i < got; ++i) {
+                    ret_r_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(ret_r_buf[i]) + sr[i], -8388608, 8388607));
+                }
+            }
+        };
+
+        if (daw_alive) drain_tx_pair(shm_daw_h, ret_gate_daw, ret_burst_daw, ret_daw_planar.data());
+        else ret_gate_daw.reset_for_idle();
+        if (sys_alive) drain_tx_pair(shm_h, ret_gate_sys, ret_burst_sys, ret_sys_planar.data());
+        else ret_gate_sys.reset_for_idle();
+
+        int32_t daw_max_l = 0, daw_max_r = 0;
+        for (uint32_t i = 0u; i < fn; ++i) {
+            daw_max_l = std::max(daw_max_l, std::abs(ret_l_buf[i]));
+            daw_max_r = std::max(daw_max_r, std::abs(ret_r_buf[i]));
+        }
+        simple_daw_pk_l.store(peak_i32_to_db10(daw_max_l), std::memory_order_relaxed);
+        simple_daw_pk_r.store(peak_i32_to_db10(daw_max_r), std::memory_order_relaxed);
+
+        if (preview) {
+            std::memset(ret_l_buf.data(), 0, fn * sizeof(int32_t));
+            std::memset(ret_r_buf.data(), 0, fn * sizeof(int32_t));
+            if (srv_planar != nullptr && srv_ch > 0u) {
+                if (srv_ch <= 2u || ch_l >= 2u || ch_r >= 2u) {
+                    if (ch_l < srv_ch) std::memcpy(ret_l_buf.data(), srv_planar + static_cast<size_t>(ch_l) * fn, fn * sizeof(int32_t));
+                    if (ch_r < srv_ch) std::memcpy(ret_r_buf.data(), srv_planar + static_cast<size_t>(ch_r) * fn, fn * sizeof(int32_t));
+                } else {
+                    const uint32_t fold_n = std::min<uint32_t>(srv_ch, 64u);
+                    for (uint32_t ch = 0u; ch < fold_n; ++ch) {
+                        const int32_t *sc = srv_planar + static_cast<size_t>(ch) * fn;
+                        const int32_t wl = ((ch & 1u) == 0u) ? 72 : 40; /* subtle stereo spread, ~-13 dB headroom */
+                        const int32_t wr = ((ch & 1u) == 0u) ? 40 : 72;
+                        for (uint32_t i = 0u; i < fn; ++i) {
+                            ret_l_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(ret_l_buf[i] + ((static_cast<int64_t>(sc[i]) * wl) >> 9), -8388608, 8388607));
+                            ret_r_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(ret_r_buf[i] + ((static_cast<int64_t>(sc[i]) * wr) >> 9), -8388608, 8388607));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (muted) {
+            std::memset(ret_l_buf.data(), 0, fn * sizeof(int32_t));
+            std::memset(ret_r_buf.data(), 0, fn * sizeof(int32_t));
+        }
+
+        int32_t phys_max_l = 0, phys_max_r = 0;
+        for (uint32_t i = 0u; i < fn; ++i) {
+            phys_max_l = std::max(phys_max_l, std::abs(ret_l_buf[i]));
+            phys_max_r = std::max(phys_max_r, std::abs(ret_r_buf[i]));
+        }
+        simple_phys_pk_l.store(peak_i32_to_db10(phys_max_l), std::memory_order_relaxed);
+        simple_phys_pk_r.store(peak_i32_to_db10(phys_max_r), std::memory_order_relaxed);
+
+        if (simple_mon_tap.ready()) {
+            ClShmRing &tr = simple_mon_tap.ring();
+            if (ring_available(tr) + fn >= tr.frames) {
+                tr.read_pos.fetch_add(fn, std::memory_order_acq_rel);
+            }
+            ring_write(simple_mon_tap.base(), tr, 2u, fn, [&](uint32_t k) -> const int32_t * {
+                return k == 0u ? ret_l_buf.data() : ret_r_buf.data();
+            });
+        }
+
+        if (play != nullptr && play->ready()) {
+            const uint32_t pch = std::max<uint32_t>(1u, io.channels());
+            const uint64_t want = std::max<uint64_t>(6u * static_cast<uint64_t>(fn),
+                                                     3u * static_cast<uint64_t>(io.burst_frames()) + 4u * static_cast<uint64_t>(fn));
+            if (!io.is_playback_armed()) {
+                uint64_t have = ring_available(play->ring());
+                while (have + fn <= want) {
+                    ring_write(play->base(), play->ring(), pch, fn, [&](uint32_t) -> const int32_t * { return zero_frame.data(); });
+                    have += fn;
+                    ++sink_primes;
+                }
+                ring_write(play->base(), play->ring(), pch, fn, [&](uint32_t k) -> const int32_t * {
+                    return k == 0u ? ret_l_buf.data() : (k == 1u ? ret_r_buf.data() : zero_frame.data());
+                });
+                (void)io.arm_playback();
+            } else {
+                /* Drift-tracking linear micro-ASRC (fn-1 / fn / fn+1 samples) keeping play->ring() centered at want */
+                const uint64_t have = ring_available(play->ring());
+                uint32_t out_n = fn;
+                if (have < (want > 2u * fn ? want - 2u * fn : fn)) out_n = fn + 1u;
+                else if (have > want + 3u * fn && fn > 2u) out_n = fn - 1u;
+
+                if (out_n == fn) {
+                    std::memcpy(phys_l_buf.data(), ret_l_buf.data(), fn * sizeof(int32_t));
+                    std::memcpy(phys_r_buf.data(), ret_r_buf.data(), fn * sizeof(int32_t));
+                } else {
+                    for (uint32_t i = 0u; i < out_n; ++i) {
+                        const uint32_t num = i * fn;
+                        const uint32_t idx = num / out_n;
+                        const int64_t frac = static_cast<int64_t>(num % out_n);
+                        const int32_t l0 = (idx == 0u) ? prev_phys_l : ret_l_buf[idx - 1u];
+                        const int32_t r0 = (idx == 0u) ? prev_phys_r : ret_r_buf[idx - 1u];
+                        const int32_t l1 = ret_l_buf[std::min<uint32_t>(idx, fn - 1u)];
+                        const int32_t r1 = ret_r_buf[std::min<uint32_t>(idx, fn - 1u)];
+                        phys_l_buf[i] = static_cast<int32_t>(l0 + ((static_cast<int64_t>(l1 - l0) * frac) / static_cast<int64_t>(out_n)));
+                        phys_r_buf[i] = static_cast<int32_t>(r0 + ((static_cast<int64_t>(r1 - r0) * frac) / static_cast<int64_t>(out_n)));
+                    }
+                }
+                if (have + out_n < play->ring().frames) {
+                    ring_write(play->base(), play->ring(), pch, out_n, [&](uint32_t k) -> const int32_t * {
+                        return k == 0u ? phys_l_buf.data() : (k == 1u ? phys_r_buf.data() : zero_frame.data());
+                    });
+                }
+            }
+            prev_phys_l = ret_l_buf[fn - 1u];
+            prev_phys_r = ret_r_buf[fn - 1u];
+        }
+    };
+
     auto sink_write = [&](int64_t pull_anchor_ns) {
         const PatchMap pm = owner->rx_patch().snapshot();
         const uint32_t oc = std::min<uint32_t>(sink_ch, kPatchCh);
@@ -1578,7 +1772,9 @@ void Engine::Impl::rx_main() {
                 sink_daw_st.reset();
             }
         }
-        if (play != nullptr && play->ready()) {
+        if (c.simple_on_air) {
+            pump_simple_return(S.N, S.out.data(), oc, now);
+        } else if (play != nullptr && play->ready()) {
             /* ARCH-05A: Apply Intercom -> IEM smooth -14 dB ducking + director talkback STRICTLY ONLY
              * to the physical IEM monitor output bus AFTER Broadcast Tap and DAW/RF64 have been published
              * (guarantees bit-exact 0.0f bleed into CrossLink_Broadcast_Tap, PGM, and RF64!). */
@@ -1605,12 +1801,12 @@ void Engine::Impl::rx_main() {
                 }
                 ring_write(play->base(), play->ring(), oc, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
                 (void)io.arm_playback();
-                sink_sys.primed = true;
-                sink_sys.seen = true;
-                sink_sys.rd_seen = play->ring().read_pos.load(std::memory_order_acquire);
-                sink_sys.under_seen = play->ring().underruns.load(std::memory_order_relaxed);
+                sink_phys_st.primed = true;
+                sink_phys_st.seen = true;
+                sink_phys_st.rd_seen = play->ring().read_pos.load(std::memory_order_acquire);
+                sink_phys_st.under_seen = play->ring().underruns.load(std::memory_order_relaxed);
                 servo.reset();
-            } else if (sink_prepare_slot(play->base(), play->ring(), oc, sink_sys, sink_io_for(nullptr, std::max<double>(sink_burst.burst, io.burst_frames())), true)) {
+            } else if (sink_prepare_slot(play->base(), play->ring(), oc, sink_phys_st, sink_io_for(nullptr, std::max<double>(sink_burst.burst, io.burst_frames())), true)) {
                 ring_write(play->base(), play->ring(), oc, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
             }
         }
@@ -1703,6 +1899,9 @@ void Engine::Impl::rx_main() {
 
     /* Zero-string hot-path packet processor (src_ip_be & src_port are plain integers!) */
     auto process = [&](const uint8_t *buf, size_t len, uint32_t src_ip_be, uint16_t src_port, int64_t rx_ns) {
+        if (configured_peer_dst.valid && src_ip_be != configured_peer_dst.ip_be) {
+            return;
+        }
         bytes += len;
         ++dgrams;
         pump_dac(rx_ns);
@@ -1847,6 +2046,15 @@ void Engine::Impl::rx_main() {
             st.sink_ppm = sink_meas;
         }
         pump_dac(now);
+        if (c.simple_on_air && (!S.on || !S.dac_on)) {
+            if (now - next_idle_ret_t > 20 * c.frame_ns()) next_idle_ret_t = now;
+            while (now >= next_idle_ret_t) {
+                pump_simple_return(c.frame_size(), nullptr, 0u, next_idle_ret_t);
+                next_idle_ret_t += c.frame_ns();
+            }
+        } else if (c.simple_on_air) {
+            next_idle_ret_t = now + c.frame_ns();
+        }
         int64_t next_pull = now + 1000000LL;
         if (S.on && S.start_pending) next_pull = std::min(next_pull, S.dac0);
         else if (S.on && S.dac_on) next_pull = std::min(next_pull, next_pull_t);
@@ -1870,13 +2078,15 @@ void Engine::Impl::rx_main() {
         }
         const int64_t t = monotonic_time_ns();
         beat();
-        if (S.on && S.peer_dst.valid && t >= next_probe) {
+        const bool allow_pre_probe = (c.simple_on_air || c.direct_stagebox) && !c.tx_active();
+        const UdpDest probe_dst = (S.on && S.peer_dst.valid) ? S.peer_dst : (allow_pre_probe ? configured_peer_dst : UdpDest{});
+        if (probe_dst.valid && t >= next_probe) {
             ulac::net::PtpLitePacket q{};
             q.magic = ulac::net::kPtpMagic; q.type = 1u; q.seq = probe_seq++; q.t1_ns = t;
             uint8_t b[ulac::net::kPtpBytes];
             ulac::net::serialize_ptp_packet(q, b);
             TxIov iov{ b, static_cast<uint16_t>(sizeof(b)), nullptr, 0u };
-            (void)udp.send_batch_iov(S.peer_dst, &iov, 1u);
+            (void)udp.send_batch_iov(probe_dst, &iov, 1u);
             next_probe = t + 250000000LL;
         }
         if (S.on && S.s.profile == 0xFFu && S.started && t >= S.next_fb) send_feedback(t);
@@ -1962,6 +2172,15 @@ void Engine::Impl::rx_main() {
             next_stat = t + 250000000LL;
         }
     }
+    if ((c.simple_on_air || c.direct_stagebox) && !c.tx_active()) {
+        const UdpDest bye_dst = (S.on && S.peer_dst.valid) ? S.peer_dst : configured_peer_dst;
+        if (bye_dst.valid) {
+            uint8_t bye_pkt[16]{};
+            const size_t blen = proto::write_bye(bye_pkt, S.on ? S.s.session_id : 0u);
+            TxIov iov{ bye_pkt, static_cast<uint16_t>(blen), nullptr, 0u };
+            (void)udp.send_batch_iov(bye_dst, &iov, 1u);
+        }
+    }
     snap_counters();
     pool.stop();
     udp.close();
@@ -1990,7 +2209,8 @@ void Engine::Impl::disc_main() {
     while (!stop.load(std::memory_order_acquire)) {
         const int64_t now = monotonic_time_ns();
         const PodRuntimeCfg c = snap_pod();
-        if (ok && now >= next_beacon) {
+        const bool is_running = (owner != nullptr) && owner->running();
+        if (ok && is_running && !c.is_loopback_peer && now >= next_beacon) {
             proto::Beacon b{};
             std::snprintf(b.name, sizeof(b.name), "%s", c.node_name[0] != '\0' ? c.node_name : host_nm);
             b.port = c.listen_port;
@@ -2018,19 +2238,30 @@ void Engine::Impl::disc_main() {
                 bool found = false;
                 for (auto &p : peers) {
                     if (p.ip == rx_ip && p.port == b.port) {
-                        p.name.assign(b.name); p.mode = b.mode; p.channels = b.channels; p.last_seen_ns = monotonic_time_ns(); found = true;
+                        p.name.assign(b.name);
+                        p.mode = b.mode;
+                        p.channels = b.channels;
+                        p.last_seen_ns = monotonic_time_ns();
+                        p.on_air_streaming = (b.on_air_streaming != 0u);
+                        p.source_kind = b.source_kind;
+                        p.source_title.assign(b.source_title);
+                        found = true;
                     }
                 }
                 if (!found && peers.size() < peers.capacity()) {
                     PeerInfo pi{};
                     pi.name.reserve(32u);
                     pi.ip.reserve(32u);
+                    pi.source_title.reserve(48u);
                     pi.name.assign(b.name);
                     pi.ip.assign(rx_ip);
                     pi.port = b.port;
                     pi.mode = b.mode;
                     pi.channels = b.channels;
                     pi.last_seen_ns = monotonic_time_ns();
+                    pi.on_air_streaming = (b.on_air_streaming != 0u);
+                    pi.source_kind = b.source_kind;
+                    pi.source_title.assign(b.source_title);
                     peers.push_back(std::move(pi));
                 }
             }
@@ -2078,7 +2309,8 @@ void Engine::Impl::publish_telemetry(const PodRuntimeCfg &c) {
         std::lock_guard<std::mutex> g(peers_m);
         v.peer_count = static_cast<uint32_t>(peers.size());
     }
-    v.flags = (c.tx_on ? CL_TELEM_TX : 0u) | (c.rx_on ? CL_TELEM_RX : 0u) | (c.tx_on && c.source == AudioSource::VirtualDriver ? CL_TELEM_MASK_APPLIED : 0u);
+    const bool accept_daw_tx = c.tx_on || c.simple_on_air;
+    v.flags = (accept_daw_tx ? CL_TELEM_TX : 0u) | (c.rx_on ? CL_TELEM_RX : 0u) | (c.tx_on && c.source == AudioSource::VirtualDriver ? CL_TELEM_MASK_APPLIED : 0u);
     if (shm_ok) telemetry_publish(*shm.header(), v);
     if (shm_daw_ok) telemetry_publish(*shm_daw.header(), v);
 }
@@ -2093,7 +2325,19 @@ Engine::Engine() : impl_(std::make_unique<Impl>()) {
     impl_->test_signal.store(static_cast<uint8_t>(impl_->cfg.test_signal));
 }
 
-Engine::~Engine() { stop(); }
+Engine::~Engine() {
+    impl_->passive_disc.store(false, std::memory_order_release);
+    stop();
+}
+
+void Engine::start_passive_discovery() {
+    Impl &I = *impl_;
+    I.passive_disc.store(true, std::memory_order_release);
+    if (!I.disc_th.joinable()) {
+        I.stop.store(false, std::memory_order_release);
+        I.disc_th = std::thread([&I]() { I.disc_main(); });
+    }
+}
 
 bool Engine::virtual_driver_installed() {
 #if defined(__APPLE__)
@@ -2188,12 +2432,24 @@ bool Engine::start(const EngineConfig &cfg_in) {
     I.midi_rx_cnt.store(0u, std::memory_order_relaxed);
     I.midi_dedup_cnt.store(0u, std::memory_order_relaxed);
     I.midi_auth_fail_cnt.store(0u, std::memory_order_relaxed);
+    I.simple_ret_l.store(c.daw_return_ch_l, std::memory_order_relaxed);
+    I.simple_ret_r.store(c.daw_return_ch_r, std::memory_order_relaxed);
+    I.simple_direct_preview.store(c.direct_server_preview, std::memory_order_relaxed);
+    I.simple_daw_ret_active.store(false, std::memory_order_relaxed);
+    I.simple_daw_pk_l.store(-1200, std::memory_order_relaxed);
+    I.simple_daw_pk_r.store(-1200, std::memory_order_relaxed);
+    I.simple_phys_pk_l.store(-1200, std::memory_order_relaxed);
+    I.simple_phys_pk_r.store(-1200, std::memory_order_relaxed);
+    if (c.simple_on_air) {
+        I.simple_mon_tap.init(2u, 16384u);
+    }
 
     const uint32_t pid = static_cast<uint32_t>(current_pid());
     const int64_t now = monotonic_time_ns();
 
     /* Slot 1 (System or custom named slot) + Slot 2 (parallel CrossLink_DAW_Direct when using System slot) */
-    const bool want_shm = (c.tx_active() && c.source == AudioSource::VirtualDriver) || (c.rx_active() && c.sink == AudioSink::VirtualDriver);
+    const bool want_shm = (c.tx_active() && c.source == AudioSource::VirtualDriver) ||
+                          (c.rx_active() && (c.sink == AudioSink::VirtualDriver || c.simple_on_air));
     I.shm_ok = false;
     I.shm_daw_ok = false;
     if (want_shm) {
@@ -2204,7 +2460,10 @@ bool Engine::start(const EngineConfig &cfg_in) {
             h->active_channels.store(c.channels, std::memory_order_release);
             h->engine_pid.store(pid, std::memory_order_release);
             h->engine_heartbeat_ns.store(now, std::memory_order_release);
-            if (c.tx_active()) h->tx.read_pos.store(h->tx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+            if (c.tx_active() || c.simple_on_air) {
+                h->tx.read_pos.store(h->tx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+                h->sys_tx.read_pos.store(h->sys_tx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+            }
         }
         const bool is_system_slot = c.shm_name.empty() || c.shm_name == CL_SHM_VIRTUAL_SYSTEM;
         if (is_system_slot && c.enable_daw_direct_slot) {
@@ -2215,7 +2474,10 @@ bool Engine::start(const EngineConfig &cfg_in) {
                 hd->active_channels.store(c.channels, std::memory_order_release);
                 hd->engine_pid.store(pid, std::memory_order_release);
                 hd->engine_heartbeat_ns.store(now, std::memory_order_release);
-                if (c.tx_active()) hd->tx.read_pos.store(hd->tx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+                if (c.tx_active() || c.simple_on_air) {
+                    hd->tx.read_pos.store(hd->tx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+                    hd->sys_tx.read_pos.store(hd->sys_tx.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+                }
             }
         }
     }
@@ -2250,32 +2512,42 @@ bool Engine::start(const EngineConfig &cfg_in) {
 
     /* physical device */
     const bool iem_only_phys = (!c.rx_active() && c.iem_bus > 0u && c.sink == AudioSink::Physical);
+    const bool simple_phys   = (c.simple_on_air && c.rx_active() && c.sink != AudioSink::None);
     const bool want_io = (c.tx_active() && (c.source == AudioSource::Physical || c.source == AudioSource::Loopback)) ||
-                         (c.rx_active() && c.sink == AudioSink::Physical) || iem_only_phys;
+                         (c.rx_active() && c.sink == AudioSink::Physical) || iem_only_phys || simple_phys;
     if (want_io) {
         AudioIoConfig a{};
         a.sample_rate = c.sample_rate;
-        a.channels = iem_only_phys ? std::max<uint16_t>(2u, c.physical_channels) : c.physical_channels;
+        a.channels = (iem_only_phys || simple_phys) ? std::max<uint16_t>(2u, c.physical_channels) : c.physical_channels;
+        if (simple_phys) a.channels = 2u;
         a.frames_per_callback = iem_only_phys ? 24u : c.frame_size();
-        a.input = c.tx_active() && c.source == AudioSource::Physical;
+        a.input = !simple_phys && c.tx_active() && c.source == AudioSource::Physical;
         /* Feedback Loop Guard: in Duplex mode, capturing Windows default render Loopback while simultaneously
            playing RX into the same default render device causes instant 0 dBFS digital feedback screech! */
-        const bool loopback_self_loop = (c.tx_active() && c.source == AudioSource::Loopback &&
+        const bool loopback_self_loop = (!simple_phys && c.tx_active() && c.source == AudioSource::Loopback &&
                                          c.rx_active() && c.sink == AudioSink::Physical && !iem_only_phys &&
                                          c.physical_device.empty());
-        a.output = ((c.rx_active() && c.sink == AudioSink::Physical) || iem_only_phys) && !loopback_self_loop;
-        a.loopback = c.tx_active() && c.source == AudioSource::Loopback;
+        a.output = ((c.rx_active() && c.sink == AudioSink::Physical) || iem_only_phys || simple_phys) && !loopback_self_loop;
+        a.loopback = !simple_phys && c.tx_active() && c.source == AudioSource::Loopback;
         a.defer_output_dma = true;
         a.backend = c.physical_backend;
         a.device = c.physical_device;
         std::string err;
-        if (!I.io.open(a, err)) {
+        bool io_ok = I.io.open(a, err);
+        if (!io_ok && simple_phys && a.backend == "wasapi-exclusive") {
+            a.backend = "wasapi-shared";
+            io_ok = I.io.open(a, err);
+        }
+        if (!io_ok && !simple_phys) {
             I.last_error = err;
             RxStat r{};
             r.state = static_cast<uint8_t>(EngineState::Error);
             set_msg(r.msg, "%s", err.c_str());
             I.rx_stat.store(r);
             return false;
+        }
+        if (!io_ok && simple_phys) {
+            I.last_error = err;
         }
     }
 
@@ -2396,6 +2668,10 @@ void Engine::stop() {
     }
     running_.store(false, std::memory_order_release);
     control_epoch_.fetch_add(1u);
+    if (I.passive_disc.load(std::memory_order_acquire)) {
+        I.stop.store(false, std::memory_order_release);
+        I.disc_th = std::thread([&I]() { I.disc_main(); });
+    }
 }
 
 EngineConfig Engine::config() const { return impl_->snap(); }
@@ -2409,7 +2685,11 @@ void Engine::set_config(const EngineConfig &in) {
     impl_->broadcast_lipsync.set_auto_enabled(c.auto_av_lipsync);
     impl_->afv_tally.set_master_enabled(c.afv_auto_mix);
     impl_->test_signal.store(static_cast<uint8_t>(c.test_signal));
+    impl_->simple_ret_l.store(c.daw_return_ch_l, std::memory_order_relaxed);
+    impl_->simple_ret_r.store(c.daw_return_ch_r, std::memory_order_relaxed);
+    impl_->simple_direct_preview.store(c.direct_server_preview, std::memory_order_relaxed);
     const bool same = old.mode == c.mode && old.channels == c.channels && old.sample_rate == c.sample_rate && old.bit_depth == c.bit_depth &&
+                      old.simple_on_air == c.simple_on_air &&
                       old.quality == c.quality && old.transport == c.transport && old.fec == c.fec && old.buffer == c.buffer &&
                       old.buffer_ms == c.buffer_ms && old.asrc == c.asrc && old.tx_threads == c.tx_threads && old.rx_threads == c.rx_threads &&
                       old.peer_ip == c.peer_ip && old.peer_port == c.peer_port && old.listen_port == c.listen_port &&
@@ -2459,6 +2739,12 @@ EngineStatus Engine::status() const {
     s.lipsync = I.broadcast_lipsync.status();
     s.intercom_iem = I.intercom_ducker.status();
     s.afv_tally = I.afv_tally.status();
+    s.simple_on_air_active   = s.running && c.simple_on_air;
+    s.daw_return_active      = I.simple_daw_ret_active.load(std::memory_order_relaxed);
+    s.daw_return_peak_l_db10 = I.simple_daw_pk_l.load(std::memory_order_relaxed);
+    s.daw_return_peak_r_db10 = I.simple_daw_pk_r.load(std::memory_order_relaxed);
+    s.phys_out_peak_l_db10   = I.simple_phys_pk_l.load(std::memory_order_relaxed);
+    s.phys_out_peak_r_db10   = I.simple_phys_pk_r.load(std::memory_order_relaxed);
 
     ClShmHeader *h = I.shm_ok ? I.shm.header() : nullptr;
     if (h == nullptr) {
@@ -2547,6 +2833,28 @@ bool Engine::connect_peer(size_t index) {
     std::lock_guard<std::mutex> g(impl_->cfg_m);
     impl_->cfg = c;
     return true;
+}
+
+void Engine::set_simple_return_routing(uint16_t ch_l, uint16_t ch_r, bool direct_preview, bool muted) noexcept {
+    const uint16_t cl = std::min<uint16_t>(ch_l, 255u);
+    const uint16_t cr = std::min<uint16_t>(ch_r, 255u);
+    impl_->simple_ret_l.store(cl, std::memory_order_relaxed);
+    impl_->simple_ret_r.store(cr, std::memory_order_relaxed);
+    impl_->simple_direct_preview.store(direct_preview, std::memory_order_relaxed);
+    impl_->simple_mon_mute.store(muted, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> g(impl_->cfg_m);
+        impl_->cfg.daw_return_ch_l = cl;
+        impl_->cfg.daw_return_ch_r = cr;
+        impl_->cfg.direct_server_preview = direct_preview;
+    }
+    control_epoch_.fetch_add(1u, std::memory_order_relaxed);
+}
+
+uint32_t Engine::pull_simple_monitor_tap(int32_t *out_l, int32_t *out_r, uint32_t max_frames) noexcept {
+    if (!impl_->simple_mon_tap.ready() || max_frames == 0u) return 0u;
+    return ring_read(impl_->simple_mon_tap.base(), impl_->simple_mon_tap.ring(), 2u, max_frames,
+                     [out_l, out_r](uint32_t k) { return k == 0u ? out_l : out_r; });
 }
 
 void Engine::set_auto_av_lipsync(bool on) noexcept {

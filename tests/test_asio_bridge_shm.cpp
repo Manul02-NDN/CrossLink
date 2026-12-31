@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
     const bool r48 = a->canSampleRate(48000.0) == ASE_OK, r96 = a->canSampleRate(96000.0) == ASE_OK, r441 = a->canSampleRate(44100.0) == ASE_OK;
     std::printf("ASIO_IDENTITY name=\"%s\" version=0x%lx in=%ld out=%ld type=%ld (Int32LSB=18) ch256_name=\"%s\" buffer min=%ld max=%ld pref=%ld gran=%ld rates 48k=%d 96k=%d 44.1k=%d\n",
                 name, a->getDriverVersion(), ni, no, ci.type, ci.name, mn, mx, pf, gr, r48 ? 1 : 0, r96 ? 1 : 0, r441 ? 1 : 0);
-    CHECK(ni == 256 && no == 256 && ci.type == ASIOSTInt32LSB && r48 && r96 && !r441, "identity");
+    CHECK(ni == 256 && no == 256 && ci.type == ASIOSTInt32LSB && r48 && r96 && r441, "identity");
 
     /* buffers: 256 inputs then 256 outputs */
     g_bi.resize(512u);

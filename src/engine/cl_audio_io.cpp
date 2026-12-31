@@ -169,4 +169,69 @@ std::vector<std::string> AudioIo::list_devices() {
     return v;
 }
 
+std::vector<PhysicalOutputOption> AudioIo::list_physical_outputs() {
+    std::vector<PhysicalOutputOption> out;
+#if defined(_WIN32)
+    const std::string inv = ulac::hal::win32_audio_inventory();
+    std::string def_render_name;
+    std::vector<std::pair<std::string, bool>> renders;
+    std::vector<std::string> asios;
+
+    size_t a = 0u;
+    while (a < inv.size()) {
+        size_t b = inv.find('\n', a);
+        if (b == std::string::npos) b = inv.size();
+        std::string line = inv.substr(a, b - a);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        a = b + 1u;
+        if (line.rfind("RENDER  ", 0) == 0) {
+            const bool is_def = (line.find("[DEFAULT]") != std::string::npos);
+            std::string nm = line.substr(8);
+            const size_t bar = nm.find(" | ");
+            if (bar != std::string::npos) nm = nm.substr(0, bar);
+            else if (is_def) {
+                const size_t df = nm.find(" [DEFAULT]");
+                if (df != std::string::npos) nm = nm.substr(0, df);
+            }
+            if (!nm.empty() && nm.find("CrossLink") == std::string::npos) {
+                renders.emplace_back(nm, is_def);
+                if (is_def && def_render_name.empty()) def_render_name = nm;
+            }
+        } else if (line.rfind("ASIO    ", 0) == 0) {
+            std::string nm = line.substr(8);
+            if (!nm.empty() && nm.find("CrossLink") == std::string::npos) {
+                asios.push_back(nm);
+            }
+        }
+    }
+
+    const std::string def_lbl = def_render_name.empty()
+        ? "Системний вихід за замовчуванням (WASAPI Shared)"
+        : ("За замовч.: " + def_render_name + " (WASAPI Shared)");
+    out.push_back(PhysicalOutputOption{ def_lbl, "wasapi-shared", "", true });
+
+    for (const auto &r : renders) {
+        out.push_back(PhysicalOutputOption{
+            std::string(r.second ? "★ " : "") + r.first + " (WASAPI Shared)",
+            "wasapi-shared", r.first, r.second
+        });
+        out.push_back(PhysicalOutputOption{
+            r.first + " (WASAPI Exclusive)",
+            "wasapi-exclusive", r.first, false
+        });
+    }
+    for (const auto &d : asios) {
+        out.push_back(PhysicalOutputOption{
+            d + " (ASIO)",
+            "asio", d, false
+        });
+    }
+#elif defined(__APPLE__)
+    out.push_back(PhysicalOutputOption{ "Системний вихід macOS (CoreAudio)", "", "", true });
+#else
+    out.push_back(PhysicalOutputOption{ "Системний аудіовихід ОС", "", "", true });
+#endif
+    return out;
+}
+
 } /* namespace crosslink */

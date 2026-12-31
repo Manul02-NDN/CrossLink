@@ -7,6 +7,7 @@
 #ifndef CROSSLINK_UI_HPP
 #define CROSSLINK_UI_HPP
 
+#include "cl_audio_io.hpp"
 #include "cl_engine.hpp"
 #include "lanvid/suite_auto_updater.hpp"
 
@@ -41,7 +42,7 @@ enum class Icon : uint8_t { None = 0, Headphones, Lock, Unlock, Grip, Detach, Mo
 enum class CursorShape : uint8_t { Arrow = 0, Hand = 1, SizeWE = 2 };
 enum class ThemeMode : uint8_t { Auto = 0, Light = 1, Dark = 2 };
 enum class UiLang : uint8_t { UA = 0, EN = 1 };
-enum class StudioTab : uint8_t { Routing = 0, Devices = 1, Server = 2, Transport = 3 };
+enum class StudioTab : uint8_t { SimpleAir = 0, Routing = 1, Devices = 2, Server = 3, Transport = 4 };
 
 struct ThemePalette {
     Color bg_canvas;
@@ -119,11 +120,13 @@ struct Control {
 };
 
 struct DropdownPopup {
+    static constexpr int     kMaxVisible = 10;
     bool                     open = false;
     std::string              owner_id;
     Rect                     anchor{};
     std::vector<std::string> items;
     int                      selected_index = 0;
+    int                      scroll_offset = 0;
     std::function<void(int)> on_select;
 };
 
@@ -196,6 +199,7 @@ public:
 private:
     void build();
     void build_topbar();
+    void build_tab_simple();
     void build_tab_routing();
     void build_tab_devices();
     void build_tab_server();
@@ -213,6 +217,7 @@ private:
     ThemePalette pal() const noexcept { return is_light_active() ? light_studio_palette() : dark_studio_palette(); }
 
     void draw_topbar(Canvas &c, const ThemePalette &p);
+    void draw_tab_simple(Canvas &c, const ThemePalette &p);
     void draw_tab_routing(Canvas &c, const ThemePalette &p);
     void draw_tab_devices(Canvas &c, const ThemePalette &p);
     void draw_tab_server(Canvas &c, const ThemePalette &p);
@@ -236,7 +241,21 @@ private:
     ThemeMode theme_mode_ = ThemeMode::Auto;
     bool system_light_ = false;
     UiLang lang_ = UiLang::UA;
-    StudioTab tab_ = StudioTab::Routing;
+    StudioTab tab_ = StudioTab::SimpleAir;
+
+    /* Simple On-Air 3-Step Workflow UI & Persistence State */
+    void load_simple_air_prefs();
+    void save_simple_air_prefs() const;
+    void refresh_physical_outputs();
+    void start_simple_on_air();
+    std::vector<PhysicalOutputOption> phys_outputs_;
+    size_t      simple_phys_idx_ = 0u;
+    uint16_t    simple_ret_l_ = 0u;
+    uint16_t    simple_ret_r_ = 1u;
+    bool        simple_direct_preview_ = false;
+    bool        simple_auto_server_ = true;
+    std::string simple_ip_text_;
+    float       topbar_tabs_w_ = 340.f;
 
     /* Routing & VB-Grid state */
     bool routing_fabric_scope_ = false;

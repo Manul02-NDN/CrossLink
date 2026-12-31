@@ -56,6 +56,13 @@ struct AudioIoConfig {
     std::string device;
 };
 
+struct PhysicalOutputOption {
+    std::string label;
+    std::string backend;
+    std::string device;
+    bool        is_default = false;
+};
+
 class AudioIo {
 public:
     AudioIo();
@@ -80,6 +87,7 @@ public:
 
     /* listing for the UI (best effort, no side effects) */
     static std::vector<std::string> list_devices();
+    static std::vector<PhysicalOutputOption> list_physical_outputs();
 
 private:
     struct Impl;

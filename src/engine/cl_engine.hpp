@@ -120,6 +120,12 @@ struct EngineConfig {
     uint16_t       iem_port          = CHRONO_PORT_ULAC_IEM; /* 50212 */
     std::string    tandem_key_hex    = ""; /* optional 64-hex shared HMAC-SHA256-64 key */
 
+    /* Simple On-Air 3-Step Workflow: Split Loop-Free 256 RX->DAW + DAW Return Pair X-Y -> Physical Out */
+    bool           simple_on_air         = false;
+    uint16_t       daw_return_ch_l       = 0u;    /* 0..255 (default 0 = Ch 1) */
+    uint16_t       daw_return_ch_r       = 1u;    /* 0..255 (default 1 = Ch 2) */
+    bool           direct_server_preview = false; /* Quick soundcard check before opening DAW */
+
     uint16_t frame_size() const {
         if (frame_samples == 24u || frame_samples == 32u || frame_samples == 48u || frame_samples == 96u || frame_samples == 192u)
             return frame_samples;
@@ -141,6 +147,9 @@ struct PeerInfo {
     uint8_t     mode = 0u;
     uint16_t    channels = 0u;
     int64_t     last_seen_ns = 0;
+    bool        on_air_streaming = false;
+    uint8_t     source_kind = 0u;
+    std::string source_title;
 };
 
 struct EngineStatus {
@@ -193,6 +202,13 @@ struct EngineStatus {
     /* ARCH-05A Intercom -> IEM Ducker & AFV Tally Controller telemetry */
     lanvid::audio::IntercomIemStatus intercom_iem{};
     lanvid::audio::AfvTallyStatus    afv_tally{};
+    /* Simple On-Air 3-Step Workflow Telemetry */
+    bool     simple_on_air_active   = false;
+    bool     daw_return_active      = false;
+    int16_t  daw_return_peak_l_db10 = -1200;
+    int16_t  daw_return_peak_r_db10 = -1200;
+    int16_t  phys_out_peak_l_db10   = -1200;
+    int16_t  phys_out_peak_r_db10   = -1200;
     /* process */
     double   cpu_pct = 0.0;
     double   ram_mb = 0.0;
@@ -209,6 +225,7 @@ public:
 
     bool start(const EngineConfig &cfg);
     void stop();
+    void start_passive_discovery();
     bool running() const { return running_.load(std::memory_order_acquire); }
 
     EngineConfig config() const;
@@ -270,6 +287,10 @@ public:
 
     std::vector<PeerInfo> peers() const;
     bool connect_peer(size_t index);
+
+    /* Simple On-Air live return pair / preview hot-update (0 stream restarts) & lock-free monitor tap */
+    void set_simple_return_routing(uint16_t ch_l, uint16_t ch_r, bool direct_preview, bool muted) noexcept;
+    uint32_t pull_simple_monitor_tap(int32_t *out_l, int32_t *out_r, uint32_t max_frames) noexcept;
 
     static bool virtual_driver_installed();
 

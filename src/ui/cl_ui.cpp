@@ -111,12 +111,137 @@ StudioUi::StudioUi(Engine &e) : e_(e), matrix_pro_(std::make_unique<ClMatrixCanv
         e_.set_config(cfg_);
     }
     peer_text_ = cfg_.peer_ip.empty() ? std::string() : cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+    simple_ip_text_ = cfg_.peer_ip;
     name_text_ = cfg_.node_name;
     refresh_lists();
+    refresh_physical_outputs();
+    if (cfg_.listen_port != 50298u) {
+        load_simple_air_prefs();
+    }
     layout(raw_w_, raw_h_);
 }
 
 StudioUi::~StudioUi() = default;
+
+void StudioUi::refresh_physical_outputs() {
+    phys_outputs_ = AudioIo::list_physical_outputs();
+    if (phys_outputs_.empty()) {
+        phys_outputs_.push_back(PhysicalOutputOption{ "Системний вихід за замовчуванням", "wasapi-shared", "", true });
+    }
+    /* Match current cfg_.physical_device / physical_backend if already chosen */
+    size_t matched = 0u;
+    for (size_t i = 0u; i < phys_outputs_.size(); ++i) {
+        if (phys_outputs_[i].device == cfg_.physical_device &&
+            (cfg_.physical_backend.empty() || phys_outputs_[i].backend == cfg_.physical_backend)) {
+            matched = i;
+            break;
+        }
+    }
+    simple_phys_idx_ = matched;
+}
+
+void StudioUi::load_simple_air_prefs() {
+    const std::string dir = lanvid::fs::user_appdata_dir("LanVid/CrossLink");
+    auto f = lanvid::fs::open_ifstream_utf8(dir + "/simple_air.cfg", std::ios::binary);
+    if (!f) return;
+    std::string line;
+    std::string want_dev, want_be, want_ip;
+    while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq);
+        const std::string v = line.substr(eq + 1u);
+        if (k == "physical_device") want_dev = v;
+        else if (k == "physical_backend") want_be = v;
+        else if (k == "daw_return_ch_l") simple_ret_l_ = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 0, 255));
+        else if (k == "daw_return_ch_r") simple_ret_r_ = static_cast<uint16_t>(std::clamp(std::atoi(v.c_str()), 0, 255));
+        else if (k == "last_server_ip") want_ip = v;
+    }
+    for (size_t i = 0u; i < phys_outputs_.size(); ++i) {
+        if (phys_outputs_[i].device == want_dev && (want_be.empty() || phys_outputs_[i].backend == want_be)) {
+            simple_phys_idx_ = i;
+            cfg_.physical_device  = phys_outputs_[i].device;
+            cfg_.physical_backend = phys_outputs_[i].backend;
+            break;
+        }
+    }
+    cfg_.daw_return_ch_l = simple_ret_l_;
+    cfg_.daw_return_ch_r = simple_ret_r_;
+    if (!want_ip.empty() && cfg_.peer_ip.empty()) {
+        simple_ip_text_ = want_ip;
+        cfg_.peer_ip = want_ip;
+        peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+    }
+    e_.set_config(cfg_);
+    e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
+}
+
+void StudioUi::save_simple_air_prefs() const {
+    if (cfg_.listen_port == 50298u) return; /* Do not touch user prefs from unit tests */
+    const std::string dir = lanvid::fs::user_appdata_dir("LanVid/CrossLink");
+    auto f = lanvid::fs::open_ofstream_utf8(dir + "/simple_air.cfg", std::ios::binary | std::ios::trunc);
+    if (!f) return;
+    const std::string dev = (simple_phys_idx_ < phys_outputs_.size()) ? phys_outputs_[simple_phys_idx_].device : cfg_.physical_device;
+    const std::string be  = (simple_phys_idx_ < phys_outputs_.size()) ? phys_outputs_[simple_phys_idx_].backend : cfg_.physical_backend;
+    f << "physical_device=" << dev << "\n";
+    f << "physical_backend=" << be << "\n";
+    f << "daw_return_ch_l=" << simple_ret_l_ << "\n";
+    f << "daw_return_ch_r=" << simple_ret_r_ << "\n";
+    f << "last_server_ip=" << cfg_.peer_ip << "\n";
+}
+
+void StudioUi::start_simple_on_air() {
+    /* Auto-pick discovered ChronoOS server if peer_ip is empty */
+    if (cfg_.peer_ip.empty() || simple_auto_server_) {
+        peers_ = e_.peers();
+        const PeerInfo *best = nullptr;
+        for (const auto &p : peers_) {
+            if (p.on_air_streaming) { best = &p; break; }
+            if (!best && (p.mode == 2u || p.channels >= 8u)) best = &p;
+        }
+        if (best != nullptr && cfg_.listen_port != 50298u) {
+            cfg_.peer_ip   = best->ip;
+            cfg_.peer_port = best->port != 0u ? best->port : 50210u;
+            simple_ip_text_ = cfg_.peer_ip;
+            peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+        }
+    }
+    if (!simple_ip_text_.empty() && cfg_.peer_ip.empty()) {
+        cfg_.peer_ip = simple_ip_text_;
+    }
+    if (simple_phys_idx_ < phys_outputs_.size()) {
+        cfg_.physical_device  = phys_outputs_[simple_phys_idx_].device;
+        cfg_.physical_backend = phys_outputs_[simple_phys_idx_].backend;
+    }
+    cfg_.simple_on_air         = true;
+    cfg_.mode                  = Mode::RX;
+    cfg_.channels              = 256u;
+    cfg_.sink                  = (cfg_.listen_port == 50298u) ? AudioSink::None : AudioSink::VirtualDriver;
+    cfg_.shm_name.clear();
+    cfg_.direct_stagebox       = true;
+    cfg_.cspl2_sync            = true;
+    cfg_.enable_daw_direct_slot = true;
+    cfg_.enable_broadcast_tap  = true;
+    cfg_.daw_return_ch_l       = simple_ret_l_;
+    cfg_.daw_return_ch_r       = simple_ret_r_;
+    cfg_.direct_server_preview = simple_direct_preview_;
+
+    /* Guarantee 1:1 clean RX patch map 0..255 into DAW inputs */
+    PatchMap id_rx{};
+    for (uint32_t d = 0u; d < kPatchCh; ++d) id_rx.src[d] = static_cast<int16_t>(d);
+    e_.rx_patch().load(id_rx);
+
+    save_simple_air_prefs();
+    if (!e_.start(cfg_)) {
+        say(std::string(tr("Помилка запуску: ", "Start failed: ")) + e_.status().message);
+    } else {
+        e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
+        say(tr("Простий Ефір запущено (256 кан. у DAW + Майстер на звукову карту)",
+               "Simple On-Air active (256 ch to DAW + Master return to soundcard)"));
+    }
+    ++ui_op_epoch_;
+}
 
 void StudioUi::refresh_lists() {
     peers_ = e_.peers();
@@ -188,9 +313,20 @@ void StudioUi::open_dropdown(const std::string &owner_id, Rect anchor, std::vect
     if (popup_.open && popup_.owner_id == owner_id) { close_dropdown(); return; }
     popup_.open = true;
     popup_.owner_id = owner_id;
-    popup_.anchor = anchor;
     popup_.items = std::move(items);
-    popup_.selected_index = selected;
+    popup_.selected_index = std::clamp(selected, 0, std::max(0, static_cast<int>(popup_.items.size()) - 1));
+    const int max_sc = std::max(0, static_cast<int>(popup_.items.size()) - DropdownPopup::kMaxVisible);
+    popup_.scroll_offset = std::clamp(popup_.selected_index - DropdownPopup::kMaxVisible / 2, 0, max_sc);
+    const float ih = anchor.h > 10.f ? anchor.h : 26.f;
+    const int vis = std::min<int>(static_cast<int>(popup_.items.size()), DropdownPopup::kMaxVisible);
+    const float box_h = ih * static_cast<float>(vis) + 8.f;
+    if (anchor.y + box_h > h_ - 38.f) {
+        anchor.y = std::max(56.f, h_ - 38.f - box_h);
+    }
+    if (anchor.x + anchor.w > w_ - 10.f) {
+        anchor.x = std::max(10.f, w_ - 10.f - anchor.w);
+    }
+    popup_.anchor = anchor;
     popup_.on_select = std::move(on_select);
     ++ui_op_epoch_;
 }
@@ -216,6 +352,7 @@ void StudioUi::build() {
     controls_.clear();
     build_topbar();
     switch (tab_) {
+    case StudioTab::SimpleAir: build_tab_simple(); break;
     case StudioTab::Routing:   build_tab_routing(); break;
     case StudioTab::Devices:   build_tab_devices(); break;
     case StudioTab::Server:    build_tab_server(); break;
@@ -227,22 +364,26 @@ void StudioUi::build() {
 void StudioUi::build_topbar() {
     const float y = 11.f, h = 30.f;
 
-    /* Centered 4-tab segmented pill: Маршрути | Пристрої | Сцена | Мережа */
-    const float tab_w = 70.f, tab_gap = 2.f;
-    const float tx0 = 172.f;
-    const char *ua_tabs[4] = { "Маршрути", "Пристрої", "Сервер", "Мережа" };
-    const char *en_tabs[4] = { "Routing", "Devices", "Server", "Network" };
-    const char *tab_ids[4] = { "tab.routing", "tab.devices", "tab.server", "tab.transport" };
-    for (int i = 0; i < 4; ++i) {
+    /* Centered 5-tab segmented pill: ⚡ Простий Ефір | Маршрути | Пристрої | Сервер | Мережа */
+    const float tab_gap = 2.f;
+    const float tx0 = 154.f;
+    const float tab_ws[5] = { 122.f, 60.f, 58.f, 52.f, 54.f };
+    const char *ua_tabs[5] = { "⚡ Простий Ефір", "Маршрути", "Пристрої", "Сервер", "Мережа" };
+    const char *en_tabs[5] = { "⚡ Simple Air", "Routing", "Devices", "Server", "Network" };
+    const char *tab_ids[5] = { "tab.simple", "tab.routing", "tab.devices", "tab.server", "tab.transport" };
+    float cur_tx = tx0;
+    for (int i = 0; i < 5; ++i) {
         add(tab_ids[i], tr(ua_tabs[i], en_tabs[i]), Kind::Segment, 1,
-            { tx0 + static_cast<float>(i) * (tab_w + tab_gap), y + 1.f, tab_w, h - 2.f },
+            { cur_tx, y + 1.f, tab_ws[i], h - 2.f },
             [this, i]() { close_dropdown(); tab_ = static_cast<StudioTab>(i); build(); ++ui_op_epoch_; },
             [this, i]() { return tab_ == static_cast<StudioTab>(i); }, nullptr, 7.0f);
+        cur_tx += tab_ws[i] + tab_gap;
     }
+    topbar_tabs_w_ = (cur_tx - tab_gap) - tx0;
 
     /* Visible Scene / File Menu dropdown right next to tabs */
-    const float sc_x = tx0 + 4.f * (tab_w + tab_gap) + 6.f;
-    const float sc_w = 74.f;
+    const float sc_x = cur_tx + 4.f;
+    const float sc_w = 62.f;
     add("topbar.scene", tr("Сцена", "Scene"), Kind::Dropdown, 1, { sc_x, y, sc_w, h }, [this, sc_x, y, h]() {
         std::vector<std::string> items{
             tr("Нова / Очистити матрицю (Ctrl+N)", "New / Clear Matrix (Ctrl+N)"),
@@ -331,6 +472,7 @@ void StudioUi::build_topbar() {
     rx -= 5.f + 26.f;
     add("topbar.mon_mute", "M", Kind::Toggle, 1, { rx, y, 26.f, h }, [this]() {
         mon_muted_ = !mon_muted_;
+        e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
         ++ui_op_epoch_;
         say(mon_muted_ ? tr("Монітор вимкнено", "Monitor muted") : tr("Монітор увімкнено", "Monitor active"));
     }, [this]() { return mon_muted_; });
@@ -676,7 +818,228 @@ void StudioUi::build_tab_routing() {
     });
 }
 
-/* ============================ TAB 2: DEVICES ============================ */
+/* ============================ TAB 0: SIMPLE ON-AIR (⚡ Простий Ефір) ============================ */
+void StudioUi::build_tab_simple() {
+    const float pad = 16.f, top = 66.f;
+    const float col_w = (w_ - pad * 3.f) * 0.5f;
+    const float lx = pad + 14.f, iw = col_w - 28.f;
+
+    /* Block 1: Server On-Air Auto-Discovery & Selection */
+    std::string srv_dd_lbl = simple_auto_server_
+        ? tr("Автопошук сервера ChronoOS у LAN", "Auto-discover ChronoOS in LAN")
+        : (cfg_.peer_ip.empty() ? tr("Виберіть сервер...", "Select server...") : cfg_.peer_ip);
+    for (const auto &pr : peers_) {
+        if (pr.ip == cfg_.peer_ip || (simple_auto_server_ && pr.on_air_streaming)) {
+            srv_dd_lbl = pr.name + " (" + pr.ip + ") • " + std::to_string(pr.channels) + tr(" кан.", " ch");
+            break;
+        }
+    }
+    const float b1_y1 = top + 114.f;
+    add("simple.server.dd", srv_dd_lbl, Kind::Dropdown, 2, { lx, b1_y1, iw - 122.f, 30.f }, [this, lx, b1_y1, iw]() {
+        peers_ = e_.peers();
+        std::vector<std::string> opts;
+        opts.push_back(tr("★ Автопошук активного сервера ChronoOS у LAN", "★ Auto-discover active ChronoOS in LAN"));
+        int sel = 0;
+        for (size_t i = 0u; i < peers_.size(); ++i) {
+            const auto &pr = peers_[i];
+            std::string item = (pr.on_air_streaming ? "● [В ЕФІРІ] " : "○ ") + pr.name + " (" + pr.ip + ") — " +
+                               std::to_string(pr.channels) + tr(" кан.", " ch");
+            if (!pr.source_title.empty()) item += " • " + pr.source_title;
+            opts.push_back(item);
+            if (!simple_auto_server_ && pr.ip == cfg_.peer_ip) sel = static_cast<int>(i + 1u);
+        }
+        open_dropdown("simple.server.dd", { lx, b1_y1 + 34.f, std::max(iw, 380.f), 28.f }, opts, sel, [this](int idx) {
+            if (idx == 0) {
+                simple_auto_server_ = true;
+                for (const auto &pr : peers_) {
+                    if (pr.on_air_streaming || pr.mode == 2u) {
+                        cfg_.peer_ip = pr.ip;
+                        cfg_.peer_port = pr.port != 0u ? pr.port : 50210u;
+                        simple_ip_text_ = cfg_.peer_ip;
+                        peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+                        break;
+                    }
+                }
+            } else if (static_cast<size_t>(idx - 1) < peers_.size()) {
+                simple_auto_server_ = false;
+                const auto &pr = peers_[static_cast<size_t>(idx - 1)];
+                cfg_.peer_ip = pr.ip;
+                cfg_.peer_port = pr.port != 0u ? pr.port : 50210u;
+                simple_ip_text_ = cfg_.peer_ip;
+                peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+            }
+            apply();
+            save_simple_air_prefs();
+            build();
+            ++ui_op_epoch_;
+        });
+    });
+    add("simple.server.scan", tr("Оновити LAN", "Scan LAN"), Kind::Button, 2, { lx + iw - 116.f, b1_y1, 116.f, 30.f }, [this]() {
+        peers_ = e_.peers();
+        for (const auto &pr : peers_) {
+            if (simple_auto_server_ && (pr.on_air_streaming || pr.mode == 2u) && cfg_.listen_port != 50298u) {
+                cfg_.peer_ip = pr.ip;
+                cfg_.peer_port = pr.port != 0u ? pr.port : 50210u;
+                simple_ip_text_ = cfg_.peer_ip;
+                peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+                break;
+            }
+        }
+        ++ui_op_epoch_;
+        build();
+        say(std::to_string(peers_.size()) + tr(" сервер(ів) знайдено в LAN", " server(s) found in LAN"));
+    });
+
+    const float b1_y2 = top + 152.f;
+    add("simple.ip.field", tr("IP сервера", "Server IP"), Kind::Field, 2, { lx, b1_y2, iw - 138.f, 28.f }, [this]() {
+        focus_ = "simple.ip.field";
+        ++ui_op_epoch_;
+    });
+    add("simple.ip.apply", tr("Задати IP", "Apply IP"), Kind::Button, 2, { lx + iw - 132.f, b1_y2, 132.f, 28.f }, [this]() {
+        if (!simple_ip_text_.empty()) {
+            simple_auto_server_ = false;
+            std::string ip = simple_ip_text_;
+            uint16_t port = cfg_.peer_port != 0u ? cfg_.peer_port : 50210u;
+            const size_t colon = ip.find(':');
+            if (colon != std::string::npos) {
+                port = static_cast<uint16_t>(std::atoi(ip.c_str() + colon + 1));
+                ip.resize(colon);
+            }
+            cfg_.peer_ip = ip;
+            cfg_.peer_port = port == 0u ? 50210u : port;
+            peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+            apply();
+            save_simple_air_prefs();
+            say(std::string(tr("Сервер задано: ", "Server set: ")) + peer_text_);
+        }
+        focus_.clear();
+        ++ui_op_epoch_;
+        build();
+    });
+
+    /* Block 2: Physical Soundcard Output & DAW Return Stereo Pair */
+    const float rx = pad * 2.f + col_w + 14.f;
+    const float b2_y1 = top + 58.f;
+    if (phys_outputs_.empty()) refresh_physical_outputs();
+    const std::string out_lbl = (simple_phys_idx_ < phys_outputs_.size())
+        ? phys_outputs_[simple_phys_idx_].label
+        : tr("Системний вихід за замовчуванням", "System default output");
+    add("simple.out_dev.dd", out_lbl, Kind::Dropdown, 2, { rx, b2_y1, iw - 98.f, 30.f }, [this, rx, b2_y1, iw]() {
+        refresh_physical_outputs();
+        std::vector<std::string> items;
+        items.reserve(phys_outputs_.size());
+        for (const auto &po : phys_outputs_) items.push_back(po.label);
+        open_dropdown("simple.out_dev.dd", { rx, b2_y1 + 34.f, std::max(iw, 400.f), 28.f }, items,
+                      static_cast<int>(simple_phys_idx_), [this](int idx) {
+            if (idx >= 0 && static_cast<size_t>(idx) < phys_outputs_.size()) {
+                simple_phys_idx_ = static_cast<size_t>(idx);
+                cfg_.physical_device  = phys_outputs_[simple_phys_idx_].device;
+                cfg_.physical_backend = phys_outputs_[simple_phys_idx_].backend;
+                apply();
+                save_simple_air_prefs();
+                say(std::string(tr("Вихід звуку: ", "Audio output: ")) + phys_outputs_[simple_phys_idx_].label);
+                build();
+            }
+            ++ui_op_epoch_;
+        });
+    });
+    add("simple.out_dev.refresh", tr("Оновити", "Refresh"), Kind::Button, 2, { rx + iw - 92.f, b2_y1, 92.f, 30.f }, [this]() {
+        refresh_physical_outputs();
+        ++ui_op_epoch_;
+        build();
+        say(std::to_string(phys_outputs_.size()) + tr(" аудіовиходів доступно", " audio outputs ready"));
+    });
+
+    const float b2_y2 = top + 122.f;
+    char pair_lbl[64];
+    std::snprintf(pair_lbl, sizeof(pair_lbl), "%s %u–%u%s",
+                  tr("Канали", "Channels"),
+                  static_cast<unsigned>(simple_ret_l_ + 1u),
+                  static_cast<unsigned>(simple_ret_r_ + 1u),
+                  (simple_ret_l_ == 0u && simple_ret_r_ == 1u) ? tr(" (Майстер за замовч.)", " (Default Master)") : "");
+    add("simple.ret_pair.dd", pair_lbl, Kind::Dropdown, 2, { rx, b2_y2, iw - 186.f, 30.f }, [this, rx, b2_y2]() {
+        std::vector<std::string> pairs;
+        pairs.reserve(128u);
+        for (uint16_t p = 0u; p < 128u; ++p) {
+            const unsigned c1 = p * 2u + 1u, c2 = p * 2u + 2u;
+            char buf[64];
+            if (p == 0u) std::snprintf(buf, sizeof(buf), "%s 1–2 (%s)", tr("Канали", "Channels"), tr("Майстер DAW за замовч.", "Default DAW Master"));
+            else std::snprintf(buf, sizeof(buf), "%s %u–%u", tr("Канали", "Channels"), c1, c2);
+            pairs.emplace_back(buf);
+        }
+        const int sel_pair = static_cast<int>(simple_ret_l_ / 2u);
+        open_dropdown("simple.ret_pair.dd", { rx, b2_y2 + 34.f, 320.f, 26.f }, pairs, sel_pair, [this](int idx) {
+            simple_ret_l_ = static_cast<uint16_t>(idx * 2);
+            simple_ret_r_ = static_cast<uint16_t>(idx * 2 + 1);
+            cfg_.daw_return_ch_l = simple_ret_l_;
+            cfg_.daw_return_ch_r = simple_ret_r_;
+            e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
+            save_simple_air_prefs();
+            ++ui_op_epoch_;
+            build();
+            say(std::string(tr("Повернення з DAW: Канали ", "DAW Return: Channels ")) +
+                std::to_string(simple_ret_l_ + 1u) + "–" + std::to_string(simple_ret_r_ + 1u));
+        });
+    });
+
+    /* Arbitrary custom L / R return channel steppers */
+    add("simple.ret_l.prev", "L-", Kind::Button, 2, { rx + iw - 180.f, b2_y2, 42.f, 30.f }, [this]() {
+        simple_ret_l_ = (simple_ret_l_ == 0u) ? 255u : static_cast<uint16_t>(simple_ret_l_ - 1u);
+        cfg_.daw_return_ch_l = simple_ret_l_;
+        e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
+        save_simple_air_prefs(); ++ui_op_epoch_; build();
+    });
+    add("simple.ret_l.next", "L+", Kind::Button, 2, { rx + iw - 134.f, b2_y2, 42.f, 30.f }, [this]() {
+        simple_ret_l_ = static_cast<uint16_t>((simple_ret_l_ + 1u) & 255u);
+        cfg_.daw_return_ch_l = simple_ret_l_;
+        e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
+        save_simple_air_prefs(); ++ui_op_epoch_; build();
+    });
+    add("simple.ret_r.prev", "R-", Kind::Button, 2, { rx + iw - 88.f, b2_y2, 42.f, 30.f }, [this]() {
+        simple_ret_r_ = (simple_ret_r_ == 0u) ? 255u : static_cast<uint16_t>(simple_ret_r_ - 1u);
+        cfg_.daw_return_ch_r = simple_ret_r_;
+        e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
+        save_simple_air_prefs(); ++ui_op_epoch_; build();
+    });
+    add("simple.ret_r.next", "R+", Kind::Button, 2, { rx + iw - 42.f, b2_y2, 42.f, 30.f }, [this]() {
+        simple_ret_r_ = static_cast<uint16_t>((simple_ret_r_ + 1u) & 255u);
+        cfg_.daw_return_ch_r = simple_ret_r_;
+        e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
+        save_simple_air_prefs(); ++ui_op_epoch_; build();
+    });
+
+    const float b2_y3 = top + 186.f;
+    add("simple.direct_preview",
+        tr("Прослухати суму/пару напряму з сервера (тест карти до відкриття DAW)",
+           "Listen to server mix directly (quick soundcard test before DAW)"),
+        Kind::Toggle, 2, { rx, b2_y3, iw, 32.f }, [this]() {
+        simple_direct_preview_ = !simple_direct_preview_;
+        cfg_.direct_server_preview = simple_direct_preview_;
+        e_.set_simple_return_routing(simple_ret_l_, simple_ret_r_, simple_direct_preview_, mon_muted_);
+        ++ui_op_epoch_;
+        say(simple_direct_preview_
+                ? tr("Пряме прослуховування сервера УВІМК (для тесту звукової карти)", "Direct server preview ON")
+                : tr("Пряме прослуховування ВИМК — виводиться чистий Майстер із DAW", "Direct preview OFF — playing DAW Master return"));
+    }, [this]() { return simple_direct_preview_; });
+
+    /* Block 3: Big 1-Click On-Air CTA */
+    const bool live_simple = e_.running() && e_.config().simple_on_air;
+    add("simple.startstop",
+        live_simple ? tr("■ ЗУПИНИТИ ЕФІР", "■ STOP ON-AIR") : tr("▶ ЗАПУСТИТИ ЕФІР", "▶ START ON-AIR"),
+        Kind::Cta, 2, { pad + 16.f, top + 286.f, 286.f, 52.f }, [this]() {
+        if (e_.running() && e_.config().simple_on_air) {
+            e_.stop();
+            ++ui_op_epoch_;
+            build();
+            say(tr("Простий Ефір зупинено", "Simple On-Air stopped"));
+        } else {
+            start_simple_on_air();
+            build();
+        }
+    }, [this]() { return e_.running() && e_.config().simple_on_air; }, nullptr, 10.0f);
+}
+
+/* ============================ TAB 1: ROUTING ============================ */
 void StudioUi::build_tab_devices() {
     const float pad = 16.f, top = 68.f, col_w = (w_ - pad * 3.f) * 0.5f, bh = 28.f;
     /* Left column: Physical OS Devices */
@@ -1128,10 +1491,12 @@ bool StudioUi::click(float x, float y) {
     /* Overlay DropdownPopup intercepts clicks FIRST so clicks never leak through to matrix! */
     if (popup_.open) {
         const float item_h = popup_.anchor.h > 10.f ? popup_.anchor.h : 26.f;
-        const Rect box{ popup_.anchor.x, popup_.anchor.y, popup_.anchor.w, item_h * static_cast<float>(popup_.items.size()) + 8.f };
+        const int vis = std::min<int>(static_cast<int>(popup_.items.size()), DropdownPopup::kMaxVisible);
+        const Rect box{ popup_.anchor.x, popup_.anchor.y, popup_.anchor.w, item_h * static_cast<float>(vis) + 8.f };
         if (box.contains(x, y)) {
-            const int idx = static_cast<int>((y - box.y - 4.f) / item_h);
-            if (idx >= 0 && idx < static_cast<int>(popup_.items.size()) && popup_.on_select) {
+            const int row = static_cast<int>((y - box.y - 4.f) / item_h);
+            const int idx = popup_.scroll_offset + row;
+            if (row >= 0 && row < vis && idx >= 0 && idx < static_cast<int>(popup_.items.size()) && popup_.on_select) {
                 auto cb = popup_.on_select;
                 close_dropdown();
                 cb(idx);
@@ -1207,7 +1572,15 @@ bool StudioUi::right_click(float x, float y) {
 }
 
 bool StudioUi::scroll_wheel(float x, float y, float delta) {
-    if (tab_ != StudioTab::Routing || delta == 0.f) return false;
+    if (delta == 0.f) return false;
+    if (popup_.open && static_cast<int>(popup_.items.size()) > DropdownPopup::kMaxVisible) {
+        const int max_sc = static_cast<int>(popup_.items.size()) - DropdownPopup::kMaxVisible;
+        const int step = (delta > 0.f) ? -3 : 3;
+        popup_.scroll_offset = std::clamp(popup_.scroll_offset + step, 0, max_sc);
+        ++ui_op_epoch_;
+        return true;
+    }
+    if (tab_ != StudioTab::Routing) return false;
     if (vb_grid_mode_ && matrix_pro_ && matrix_rect_.contains(x, y)) {
 #if defined(_WIN32)
         const bool alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -1273,10 +1646,12 @@ bool StudioUi::pointer_move(float x, float y) {
     hover_id_.clear();
     if (popup_.open) {
         const float item_h = popup_.anchor.h > 10.f ? popup_.anchor.h : 26.f;
-        const Rect box{ popup_.anchor.x, popup_.anchor.y, popup_.anchor.w, item_h * static_cast<float>(popup_.items.size()) + 8.f };
+        const int vis = std::min<int>(static_cast<int>(popup_.items.size()), DropdownPopup::kMaxVisible);
+        const Rect box{ popup_.anchor.x, popup_.anchor.y, popup_.anchor.w, item_h * static_cast<float>(vis) + 8.f };
         if (box.contains(x, y)) {
-            const int idx = static_cast<int>((y - box.y - 4.f) / item_h);
-            if (idx >= 0 && idx < static_cast<int>(popup_.items.size())) popup_.selected_index = idx;
+            const int row = static_cast<int>((y - box.y - 4.f) / item_h);
+            const int idx = popup_.scroll_offset + row;
+            if (row >= 0 && row < vis && idx >= 0 && idx < static_cast<int>(popup_.items.size())) popup_.selected_index = idx;
             cursor_shape_ = CursorShape::Hand;
             return true;
         }
@@ -1362,6 +1737,7 @@ bool StudioUi::press(const std::string &id) {
 
 void StudioUi::key_text(const std::string &t) {
     if (focus_ == "peer.field") peer_text_ += t;
+    else if (focus_ == "simple.ip.field") simple_ip_text_ += t;
     else if (focus_ == "name.field") name_text_ += t;
     else if (focus_ == "auth.server.field") auth_server_text_ += t;
     else if (focus_ == "auth.user.field") auth_user_text_ += t;
@@ -1378,6 +1754,7 @@ void StudioUi::key_text(const std::string &t) {
 
 void StudioUi::key_backspace() {
     if (focus_ == "peer.field" && !peer_text_.empty()) peer_text_.pop_back();
+    else if (focus_ == "simple.ip.field" && !simple_ip_text_.empty()) simple_ip_text_.pop_back();
     else if (focus_ == "name.field" && !name_text_.empty()) name_text_.pop_back();
     else if (focus_ == "auth.server.field" && !auth_server_text_.empty()) auth_server_text_.pop_back();
     else if (focus_ == "auth.user.field" && !auth_user_text_.empty()) auth_user_text_.pop_back();
@@ -1393,6 +1770,16 @@ void StudioUi::key_enter() {
         const size_t colon = ip.find(':');
         if (colon != std::string::npos) { port = static_cast<uint16_t>(std::atoi(ip.c_str() + colon + 1)); ip.resize(colon); }
         cfg_.peer_ip = ip; cfg_.peer_port = port == 0u ? 50210u : port;
+        simple_ip_text_ = cfg_.peer_ip;
+    } else if (focus_ == "simple.ip.field") {
+        simple_auto_server_ = false;
+        std::string ip = simple_ip_text_;
+        uint16_t port = cfg_.peer_port != 0u ? cfg_.peer_port : 50210u;
+        const size_t colon = ip.find(':');
+        if (colon != std::string::npos) { port = static_cast<uint16_t>(std::atoi(ip.c_str() + colon + 1)); ip.resize(colon); }
+        cfg_.peer_ip = ip; cfg_.peer_port = port == 0u ? 50210u : port;
+        peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+        save_simple_air_prefs();
     } else if (focus_ == "name.field") {
         cfg_.node_name = name_text_;
     }
@@ -1476,7 +1863,33 @@ void StudioUi::tick() {
         }
     }
     if (toast_ticks_ > 0 && --toast_ticks_ == 0) toast_.clear();
-    if (++list_ticks_ >= 60) { list_ticks_ = 0; peers_ = e_.peers(); }
+    if (++list_ticks_ >= 20) {
+        list_ticks_ = 0;
+        const size_t prev_cnt = peers_.size();
+        bool prev_air = false;
+        uint16_t prev_ch = 0u;
+        for (const auto &p0 : peers_) { if (p0.on_air_streaming) { prev_air = true; prev_ch = p0.channels; break; } }
+        peers_ = e_.peers();
+        bool cur_air = false;
+        uint16_t cur_ch = 0u;
+        for (const auto &p1 : peers_) { if (p1.on_air_streaming) { cur_air = true; cur_ch = p1.channels; break; } }
+        bool need_rebuild = (tab_ == StudioTab::SimpleAir) && (peers_.size() != prev_cnt || cur_air != prev_air || cur_ch != prev_ch);
+        if (simple_auto_server_ && cfg_.listen_port != 50298u) {
+            for (const auto &pr : peers_) {
+                if ((pr.on_air_streaming || (cfg_.peer_ip.empty() && pr.mode == 2u)) && cfg_.peer_ip != pr.ip) {
+                    const bool was_empty = cfg_.peer_ip.empty();
+                    cfg_.peer_ip = pr.ip;
+                    cfg_.peer_port = pr.port != 0u ? pr.port : 50210u;
+                    simple_ip_text_ = cfg_.peer_ip;
+                    peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+                    if (!e_.running() || (was_empty && e_.config().simple_on_air)) e_.set_config(cfg_);
+                    need_rebuild = true;
+                    break;
+                }
+            }
+        }
+        if (need_rebuild) build();
+    }
     if (focus_.empty()) cfg_.buffer_ms = e_.config().buffer_ms;
 }
 
@@ -1499,8 +1912,9 @@ void StudioUi::draw_control(Canvas &c, const ThemePalette &p, const Control &k) 
     Color bd = (foc || prs) ? p.accent_blue : quiet_bd;
 
     if (k.kind == Kind::Cta) {
-        bg = (k.id == "session.startstop" && on) ? p.red : (hov ? p.cta_hover : p.cta_bg);
-        fg = (k.id == "session.startstop" && on) ? hex(0xFFFFFF) : p.cta_text;
+        const bool is_stop_cta = ((k.id == "session.startstop" || k.id == "simple.startstop") && on);
+        bg = is_stop_cta ? p.red : (hov ? p.cta_hover : p.cta_bg);
+        fg = is_stop_cta ? hex(0xFFFFFF) : p.cta_text;
         bd = { 0, 0, 0, 0 };
     } else if (k.kind == Kind::Segment) {
         if (is_tab) {
@@ -1560,7 +1974,10 @@ void StudioUi::draw_control(Canvas &c, const ThemePalette &p, const Control &k) 
 
     std::string lbl = k.label;
     if (k.id == "session.startstop") lbl = e_.running() ? tr("СТОП", "STOP") : tr("СТАРТ", "START");
+    else if (k.id == "simple.startstop") lbl = (e_.running() && e_.config().simple_on_air)
+        ? tr("■ ЗУПИНИТИ ЕФІР", "■ STOP ON-AIR") : tr("▶ ЗАПУСТИТИ ЕФІР", "▶ START ON-AIR");
     else if (k.id == "peer.field") lbl = peer_text_.empty() ? "IP:Port" : peer_text_;
+    else if (k.id == "simple.ip.field") lbl = simple_ip_text_.empty() ? tr("IP сервера (напр. chrono.local)", "Server IP (e.g. chrono.local)") : simple_ip_text_;
     else if (k.id == "name.field") lbl = name_text_.empty() ? host_name() : name_text_;
     else if (k.id == "net.port.field") lbl = "Port " + std::to_string(cfg_.listen_port);
     else if (k.id == "auth.server.field") lbl = auth_server_text_;
@@ -1601,7 +2018,7 @@ void StudioUi::draw_topbar(Canvas &c, const ThemePalette &p) {
     c.text(stag, tr("Студія", "Studio"), Font::Small, p.text_secondary, Align::Center);
 
     /* Dark segmented capsule track + 60 FPS sliding active tab pill */
-    const Rect tab_track{ 169.f, 9.f, 4.f * 72.f + 4.f, 34.f };
+    const Rect tab_track{ 168.f, 9.f, topbar_tabs_w_ + 4.f, 34.f };
     c.fill_rounded(tab_track, 9.f, p.bg_pill_track);
     c.stroke_rounded(tab_track, 9.f, { 1.0f, 1.0f, 1.0f, 0.06f }, 1.0f);
     if (tab_pill_w_ > 10.f) {
@@ -1624,6 +2041,225 @@ void StudioUi::draw_topbar(Canvas &c, const ThemePalette &p) {
     }
 
     for (const auto &k : controls_) if (k.zone == 1) draw_control(c, p, k);
+}
+
+void StudioUi::draw_tab_simple(Canvas &c, const ThemePalette &p) {
+    const float pad = 16.f, top = 66.f;
+    const float col_w = (w_ - pad * 3.f) * 0.5f;
+    const float card_h = 266.f;
+
+    /* ---- BLOCK 1: Server On-Air LAN Auto-Discovery ---- */
+    const Rect b1{ pad, top, col_w, card_h };
+    c.fill_shadow(b1, 12.f, 6.f, 2.f, 0.35f);
+    c.fill_rounded(b1, 12.f, p.bg_card);
+    c.stroke_rounded(b1, 12.f, p.border, 1.0f);
+    c.text({ b1.x + 14.f, b1.y + 10.f, b1.w - 140.f, 20.f },
+           tr("1. ДЖЕРЕЛО В ЕФІРІ (СЕРВЕР CHRONOOS)", "1. ON-AIR SOURCE (CHRONOOS SERVER)"),
+           Font::Bold, p.text_secondary);
+
+    /* Find best discovered server */
+    const PeerInfo *srv = nullptr;
+    for (const auto &pr : peers_) {
+        if (pr.ip == cfg_.peer_ip) { srv = &pr; break; }
+        if (!srv && pr.on_air_streaming) srv = &pr;
+        if (!srv && pr.mode == 2u) srv = &pr;
+    }
+    const bool stream_live = (e_.running() && st_.rx_channels > 0u &&
+                              (st_.state == EngineState::LiveL0BitExact || st_.state == EngineState::Live || st_.state == EngineState::Calibrating));
+    const bool srv_on_air  = stream_live || (srv != nullptr && srv->on_air_streaming);
+
+    const Rect badge{ b1.x + b1.w - 122.f, b1.y + 9.f, 108.f, 22.f };
+    c.fill_rounded(badge, 6.f, srv_on_air ? p.green_soft : p.amber_soft);
+    c.stroke_rounded(badge, 6.f, srv_on_air ? p.green : p.amber, 1.0f);
+    c.text(badge, srv_on_air ? tr("● В ЕФІРІ", "● ON AIR") : tr("○ ОЧІКУВАННЯ", "○ STANDBY"),
+           Font::Bold, srv_on_air ? p.green : p.amber, Align::Center);
+
+    /* Discovered server summary banner */
+    const Rect info_box{ b1.x + 14.f, b1.y + 38.f, b1.w - 28.f, 66.f };
+    c.fill_rounded(info_box, 8.f, p.bg_inset);
+    c.stroke_rounded(info_box, 8.f, srv_on_air ? p.green : p.border_subtle, 1.0f);
+
+    std::string srv_title = tr("Пошук сервера ChronoOS у локальній мережі...", "Searching for ChronoOS server on LAN...");
+    std::string srv_sub   = tr("Натисніть «ПУСК В ЕФІР» у вебпанелі :8080 або ChronoControl", "Press START ON-AIR in ChronoOS :8080 or ChronoControl");
+    uint32_t disp_ch = st_.rx_channels > 0u ? st_.rx_channels : (srv != nullptr && srv->channels > 0u ? srv->channels : 64u);
+    if (srv != nullptr) {
+        srv_title = srv->name + " (" + srv->ip + ")";
+        srv_sub   = (!srv->source_title.empty() ? srv->source_title : tr("Сервер готовий", "Server ready")) +
+                    "  •  " + std::to_string(disp_ch) + tr(" каналів (ULAC-256 L0 24-біт)", " channels (ULAC-256 L0 24-bit)");
+    } else if (!cfg_.peer_ip.empty()) {
+        srv_title = tr("Сервер: ", "Server: ") + cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
+        if (stream_live) {
+            srv_sub = tr("Активний прийом потоку: ", "Receiving live stream: ") + std::to_string(st_.rx_channels) +
+                      tr(" кан. • CSPL2 назв: ", " ch • CSPL2 names: ") + std::to_string(st_.stagebox.synced_names_count);
+        }
+    }
+    c.text({ info_box.x + 12.f, info_box.y + 9.f, info_box.w - 24.f, 22.f }, srv_title, Font::Bold, p.text_primary);
+    c.text({ info_box.x + 12.f, info_box.y + 34.f, info_box.w - 24.f, 20.f }, srv_sub, Font::Small, srv_on_air ? p.green : p.text_secondary);
+
+    /* Compact live 1..N incoming channel activity bar at bottom of Block 1 */
+    const Rect act_box{ b1.x + 14.f, b1.y + 190.f, b1.w - 28.f, 64.f };
+    c.fill_rounded(act_box, 8.f, p.bg_inset);
+    c.stroke_rounded(act_box, 8.f, p.border_subtle, 0.8f);
+    const uint32_t bar_n = std::clamp<uint32_t>(disp_ch, 8u, 256u);
+    char act_hdr[128];
+    std::snprintf(act_hdr, sizeof(act_hdr), "%s 1..%u  |  %s: %u",
+                  tr("Живі вхідні канали із сервера:", "Live incoming server channels:"),
+                  static_cast<unsigned>(bar_n),
+                  tr("Назви треків (CSPL2)", "Track names (CSPL2)"),
+                  static_cast<unsigned>(st_.stagebox.synced_names_count));
+    c.text({ act_box.x + 10.f, act_box.y + 4.f, act_box.w - 20.f, 16.f }, act_hdr, Font::Small, p.text_secondary);
+    const float bars_x = act_box.x + 10.f, bars_y = act_box.y + 23.f, bars_w = act_box.w - 20.f, bars_h = 33.f;
+    const uint32_t vis_bars = std::min<uint32_t>(bar_n, 64u);
+    const uint32_t group_sz = std::max<uint32_t>(1u, bar_n / vis_bars);
+    const float bw = bars_w / static_cast<float>(vis_bars);
+    for (uint32_t bi = 0u; bi < vis_bars; ++bi) {
+        const Rect bg_r{ bars_x + static_cast<float>(bi) * bw + 0.8f, bars_y, std::max(1.5f, bw - 1.6f), bars_h };
+        c.fill(bg_r, p.bg_card);
+        int16_t pk10 = -1200;
+        if (!demo_mode_ && meters_.channels > 0u) {
+            for (uint32_t g = 0u; g < group_sz; ++g) {
+                const uint32_t ch = bi * group_sz + g;
+                if (ch < meters_.channels && !(meters_.flags[ch] & kFlagGatedSilent)) {
+                    pk10 = std::max(pk10, meters_.peak_db10[ch]);
+                }
+            }
+        }
+        const float fr = std::clamp((static_cast<float>(pk10) + 600.f) / 600.f, 0.f, 1.f);
+        if (fr > 0.01f) {
+            const float fh = bars_h * fr;
+            c.fill({ bg_r.x, bars_y + bars_h - fh, bg_r.w, fh }, meter_color(pk10, p));
+        }
+    }
+
+    /* ---- BLOCK 2: Physical Soundcard Output & DAW Return Stereo Pair ---- */
+    const float rx = pad * 2.f + col_w;
+    const Rect b2{ rx, top, col_w, card_h };
+    c.fill_shadow(b2, 12.f, 6.f, 2.f, 0.35f);
+    c.fill_rounded(b2, 12.f, p.bg_card);
+    c.stroke_rounded(b2, 12.f, p.border, 1.0f);
+    c.text({ b2.x + 14.f, b2.y + 10.f, b2.w - 28.f, 20.f },
+           tr("2. ВИВІД ЗВУКУ НА КАРТУ ПК ТА ПОВЕРНЕННЯ З DAW", "2. PC SOUNDCARD OUTPUT & DAW MASTER RETURN"),
+           Font::Bold, p.text_secondary);
+    c.text({ b2.x + 14.f, b2.y + 36.f, b2.w - 28.f, 18.f },
+           tr("Пристрій фізичного виводу звуку (колонки / навушники ПК):", "Physical audio output device (PC speakers / headphones):"),
+           Font::Small, p.text_primary);
+    c.text({ b2.x + 14.f, b2.y + 100.f, b2.w - 28.f, 18.f },
+           tr("Брати звук для виводу з вихідних каналів DAW (CrossLink Out):", "Take audio for soundcard from DAW output channels (CrossLink Out):"),
+           Font::Small, p.text_primary);
+    c.text({ b2.x + 14.f, b2.y + 160.f, b2.w - 28.f, 18.f },
+           tr("Вхідні шини DAW (1..256) і вихідні шини DAW (1..256) повністю розділені — 0% петлі!",
+              "DAW Input (1..256) and DAW Output (1..256) buses are 100% split — ZERO feedback loop!"),
+           Font::Small, p.green);
+    c.text({ b2.x + 14.f, b2.y + 228.f, b2.w - 28.f, 18.f },
+           tr("Налаштування карти й пари каналів автоматично зберігаються для наступних запусків.",
+              "Selected soundcard & return channel pair are saved automatically across restarts."),
+           Font::Small, p.text_muted);
+
+    /* ---- BLOCK 3: Big CTA Banner + 3-Stage Live Signal Flow ---- */
+    const Rect cta_card{ pad, top + 276.f, w_ - pad * 2.f, 72.f };
+    c.fill_rounded(cta_card, 12.f, p.bg_card);
+    c.stroke_rounded(cta_card, 12.f, st_.simple_on_air_active ? p.green : p.border, st_.simple_on_air_active ? 1.5f : 1.0f);
+    c.text({ cta_card.x + 318.f, cta_card.y + 12.f, cta_card.w - 334.f, 22.f },
+           st_.simple_on_air_active
+               ? tr("ЕФІР АКТИВНИЙ: відкрийте BroadcastDAW -> Пристрій «CrossLink (256×256)» -> «+ Доріжки з ефіру»",
+                    "ON-AIR ACTIVE: open BroadcastDAW -> Device 'CrossLink (256x256)' -> '+ Tracks from CrossLink'")
+               : tr("Крок 2 із 3: натисніть «▶ ЗАПУСТИТИ ЕФІР», щоб прийняти всі канали в DAW і вивести Майстер на карту",
+                    "Step 2 of 3: press '▶ START ON-AIR' to feed all channels into DAW and play Master on your soundcard"),
+           Font::Bold, st_.simple_on_air_active ? p.green : p.text_primary);
+    c.text({ cta_card.x + 318.f, cta_card.y + 38.f, cta_card.w - 334.f, 20.f },
+           tr("Паралельно працює і для BroadcastDAW (Direct SHM 256×256), і для сторонніх ASIO DAW (CrossLink ASIO ULAC-256).",
+              "Feeds both BroadcastDAW (Direct SHM 256x256) and third-party ASIO DAWs (CrossLink ASIO ULAC-256) simultaneously."),
+           Font::Small, p.text_secondary);
+
+    /* Bottom 3-Stage Live Signal-Flow Diagram */
+    const float fy = top + 360.f;
+    const float fh = std::max(140.f, h_ - fy - 44.f);
+    const Rect flow_card{ pad, fy, w_ - pad * 2.f, fh };
+    c.fill_rounded(flow_card, 12.f, p.bg_card);
+    c.stroke_rounded(flow_card, 12.f, p.border, 1.0f);
+    c.text({ flow_card.x + 14.f, flow_card.y + 8.f, flow_card.w - 28.f, 20.f },
+           tr("НАСКРІЗНИЙ МОНІТОРИНГ ТРАКТУ (БЕЗ ПЕТЛІ ЗВОРОТНОГО ЗВ'ЯЗКУ)", "END-TO-END LOOP-FREE SIGNAL FLOW MONITOR"),
+           Font::Bold, p.text_secondary);
+
+    const float arrow_w = 34.f;
+    const float stg_w = (flow_card.w - 28.f - arrow_w * 2.f) / 3.f;
+    const float stg_y = flow_card.y + 34.f;
+    const float stg_h = flow_card.h - 46.f;
+
+    auto draw_lr_vu = [&](float vx, float vy, float vw, int16_t l_db10, int16_t r_db10) {
+        const char *ch_nm[2] = { "L", "R" };
+        const int16_t dbs[2] = { l_db10, r_db10 };
+        for (int i = 0; i < 2; ++i) {
+            const float ry_bar = vy + static_cast<float>(i) * 20.f;
+            c.text({ vx, ry_bar, 16.f, 16.f }, ch_nm[i], Font::Mono, p.text_secondary);
+            const Rect trk{ vx + 20.f, ry_bar + 3.f, vw - 78.f, 10.f };
+            c.fill_rounded(trk, 3.f, p.bg_card);
+            const float fr = std::clamp((static_cast<float>(dbs[i]) + 600.f) / 600.f, 0.f, 1.f);
+            if (fr > 0.005f) {
+                c.fill_rounded({ trk.x, trk.y, trk.w * fr, trk.h }, 3.f, meter_color(dbs[i], p));
+            }
+            char dbs_txt[24];
+            if (dbs[i] <= -1100) std::snprintf(dbs_txt, sizeof(dbs_txt), "-inf dB");
+            else std::snprintf(dbs_txt, sizeof(dbs_txt), "%.1f dB", static_cast<double>(dbs[i]) * 0.1);
+            c.text({ vx + vw - 54.f, ry_bar, 54.f, 16.f }, dbs_txt, Font::Mono, p.text_secondary, Align::Right);
+        }
+    };
+
+    /* Stage 1: Server -> DAW Inputs (1..N) */
+    const Rect s1{ flow_card.x + 14.f, stg_y, stg_w, stg_h };
+    c.fill_rounded(s1, 10.f, p.bg_inset);
+    c.stroke_rounded(s1, 10.f, stream_live ? p.green : p.border_subtle, 1.2f);
+    c.text({ s1.x + 12.f, s1.y + 8.f, s1.w - 24.f, 20.f },
+           tr("1. Із сервера в DAW (Входи RX)", "1. Server -> DAW Inputs (RX)"), Font::Bold, p.text_primary);
+    char s1_sub[128];
+    std::snprintf(s1_sub, sizeof(s1_sub), "%s: %u %s  |  %.2f Мбіт/с",
+                  tr("Активні", "Active"),
+                  static_cast<unsigned>(stream_live ? st_.rx_channels : 0u),
+                  tr("кан.", "ch"), st_.rx_wire_mbps);
+    c.text({ s1.x + 12.f, s1.y + 30.f, s1.w - 24.f, 18.f }, s1_sub, Font::Small, stream_live ? p.green : p.text_muted);
+    const int16_t s1_l = (!demo_mode_ && meters_.channels > 0u) ? meters_.peak_db10[0] : -1200;
+    const int16_t s1_r = (!demo_mode_ && meters_.channels > 1u) ? meters_.peak_db10[1] : s1_l;
+    draw_lr_vu(s1.x + 12.f, s1.y + stg_h - 48.f, s1.w - 24.f, s1_l, s1_r);
+
+    c.text({ s1.x + s1.w, stg_y + stg_h * 0.42f, arrow_w, 24.f }, "──►", Font::Bold, p.accent_blue_txt, Align::Center);
+
+    /* Stage 2: DAW Master Output (Channels X-Y) */
+    const Rect s2{ s1.x + s1.w + arrow_w, stg_y, stg_w, stg_h };
+    c.fill_rounded(s2, 10.f, p.bg_inset);
+    c.stroke_rounded(s2, 10.f, (st_.daw_return_active || simple_direct_preview_) ? p.accent_blue : p.border_subtle, 1.2f);
+    char s2_hdr[96];
+    std::snprintf(s2_hdr, sizeof(s2_hdr), "%s (%s %u–%u)",
+                  tr("2. Вихід Майстра з DAW", "2. DAW Master Return"),
+                  tr("Кан", "Ch"),
+                  static_cast<unsigned>(simple_ret_l_ + 1u),
+                  static_cast<unsigned>(simple_ret_r_ + 1u));
+    c.text({ s2.x + 12.f, s2.y + 8.f, s2.w - 24.f, 20.f }, s2_hdr, Font::Bold, p.text_primary);
+    const std::string s2_sub = simple_direct_preview_
+        ? tr("Режим тесту: пряме прослуховування сервера", "Test mode: direct server preview")
+        : (st_.daw_return_active
+               ? (st_.daw_direct_ready ? tr("Підключено: BroadcastDAW (256×256)", "Connected: BroadcastDAW (256x256)")
+                                       : tr("Підключено: CrossLink ASIO DAW", "Connected: CrossLink ASIO DAW"))
+               : tr("Очікування DAW (CrossLink 256×256 / ASIO)", "Waiting for DAW (CrossLink 256x256 / ASIO)"));
+    c.text({ s2.x + 12.f, s2.y + 30.f, s2.w - 24.f, 18.f }, s2_sub, Font::Small,
+           (st_.daw_return_active || simple_direct_preview_) ? p.accent_blue_txt : p.text_muted);
+    draw_lr_vu(s2.x + 12.f, s2.y + stg_h - 48.f, s2.w - 24.f, st_.daw_return_peak_l_db10, st_.daw_return_peak_r_db10);
+
+    c.text({ s2.x + s2.w, stg_y + stg_h * 0.42f, arrow_w, 24.f }, "──►", Font::Bold, p.green, Align::Center);
+
+    /* Stage 3: Physical Soundcard Output */
+    const Rect s3{ s2.x + s2.w + arrow_w, stg_y, stg_w, stg_h };
+    c.fill_rounded(s3, 10.f, p.bg_inset);
+    c.stroke_rounded(s3, 10.f, st_.simple_on_air_active ? p.green : p.border_subtle, 1.2f);
+    c.text({ s3.x + 12.f, s3.y + 8.f, s3.w - 24.f, 20.f },
+           tr("3. Фізичний вихід звукової карти", "3. Physical Soundcard Output"), Font::Bold, p.text_primary);
+    const std::string dev_desc = (st_.device_info[0] != '\0' && std::strcmp(st_.device_info, "closed") != 0)
+        ? std::string(st_.device_info)
+        : ((simple_phys_idx_ < phys_outputs_.size()) ? phys_outputs_[simple_phys_idx_].label : std::string("Default"));
+    c.text({ s3.x + 12.f, s3.y + 30.f, s3.w - 24.f, 18.f }, dev_desc, Font::Small,
+           st_.simple_on_air_active ? p.green : p.text_muted);
+    draw_lr_vu(s3.x + 12.f, s3.y + stg_h - 48.f, s3.w - 24.f, st_.phys_out_peak_l_db10, st_.phys_out_peak_r_db10);
+
+    for (const auto &k : controls_) if (k.zone == 2) draw_control(c, p, k);
 }
 
 void StudioUi::draw_tab_routing(Canvas &c, const ThemePalette &p) {
@@ -1888,13 +2524,29 @@ void StudioUi::draw_meters_card(Canvas &c, const ThemePalette &p, Rect card) {
 void StudioUi::draw_popup(Canvas &c, const ThemePalette &p) {
     if (!popup_.open || popup_.items.empty()) return;
     const float ih = popup_.anchor.h > 10.f ? popup_.anchor.h : 26.f;
-    const Rect box{ popup_.anchor.x, popup_.anchor.y, popup_.anchor.w, ih * static_cast<float>(popup_.items.size()) + 8.f };
+    const int total = static_cast<int>(popup_.items.size());
+    const int vis = std::min<int>(total, DropdownPopup::kMaxVisible);
+    const bool has_sb = total > vis;
+    const Rect box{ popup_.anchor.x, popup_.anchor.y, popup_.anchor.w, ih * static_cast<float>(vis) + 8.f };
+    c.fill_shadow(box, 10.f, 10.f, 4.f, 0.55f);
     c.fill_rounded(box, 10.f, p.bg_card);
     c.stroke_rounded(box, 10.f, p.accent_blue, 1.5f);
-    for (size_t i = 0; i < popup_.items.size(); ++i) {
-        const Rect ir{ box.x + 4.f, box.y + 4.f + static_cast<float>(i) * ih, box.w - 8.f, ih - 2.f };
-        if (static_cast<int>(i) == popup_.selected_index) c.fill_rounded(ir, 6.f, p.accent_blue_soft);
-        c.text(ir, popup_.items[i], Font::Small, static_cast<int>(i) == popup_.selected_index ? p.accent_blue_txt : p.text_primary, Align::Left);
+    const float item_w = box.w - (has_sb ? 16.f : 8.f);
+    for (int row = 0; row < vis; ++row) {
+        const int idx = popup_.scroll_offset + row;
+        if (idx < 0 || idx >= total) break;
+        const Rect ir{ box.x + 4.f, box.y + 4.f + static_cast<float>(row) * ih, item_w, ih - 2.f };
+        if (idx == popup_.selected_index) c.fill_rounded(ir, 6.f, p.accent_blue_soft);
+        c.text({ ir.x + 6.f, ir.y, ir.w - 10.f, ir.h }, popup_.items[static_cast<size_t>(idx)], Font::Small,
+               idx == popup_.selected_index ? p.accent_blue_txt : p.text_primary, Align::Left);
+    }
+    if (has_sb) {
+        const Rect sb_trk{ box.x + box.w - 9.f, box.y + 6.f, 5.f, box.h - 12.f };
+        c.fill_rounded(sb_trk, 2.5f, p.bg_inset);
+        const float th_h = std::max(18.f, sb_trk.h * static_cast<float>(vis) / static_cast<float>(total));
+        const int max_sc = std::max(1, total - vis);
+        const float th_y = sb_trk.y + (sb_trk.h - th_h) * (static_cast<float>(popup_.scroll_offset) / static_cast<float>(max_sc));
+        c.fill_rounded({ sb_trk.x, th_y, sb_trk.w, th_h }, 2.5f, p.accent_blue);
     }
 }
 
@@ -1915,6 +2567,7 @@ void StudioUi::draw(Canvas &c) {
     c.fill({ 0, 0, w_, h_ }, p.bg_canvas);
     draw_topbar(c, p);
     switch (tab_) {
+    case StudioTab::SimpleAir: draw_tab_simple(c, p); break;
     case StudioTab::Routing:   draw_tab_routing(c, p); break;
     case StudioTab::Devices:   draw_tab_devices(c, p); break;
     case StudioTab::Server:    draw_tab_server(c, p); break;

@@ -56,6 +56,7 @@ int main() {
             const uint64_t ep0 = e.control_epoch();
             if (!ui.press(id)) return -1;
             if (id == "peer.field") { ui.key_text("127.0.0.1:50298"); ui.key_enter(); }
+            if (id == "simple.ip.field") { ui.key_text("127.0.0.1:50298"); ui.key_enter(); }
             if (id == "name.field") { ui.key_text("cl-test"); ui.key_enter(); }
             if (id == "net.port.field") { ui.key_backspace(); ui.key_text("8"); ui.key_enter(); }
             if (id == "auth.server.field") { ui.key_text("0"); ui.key_enter(); }
@@ -92,8 +93,8 @@ int main() {
         }
     };
     sweep();
-    /* Sweep all 4 LanVid Studio Neutral Grey tabs */
-    for (const char *tab : { "tab.devices", "tab.server", "tab.transport", "tab.routing" }) {
+    /* Sweep all 5 LanVid Studio Neutral Grey tabs */
+    for (const char *tab : { "tab.routing", "tab.devices", "tab.server", "tab.transport", "tab.simple" }) {
         ui.press(tab);
         sweep();
         if (std::string(tab) == "tab.server") {

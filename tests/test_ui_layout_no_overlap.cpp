@@ -24,7 +24,7 @@ int main() {
         { 1440.f, 900.f, 1.25f },
         { 1440.f, 900.f, 1.50f },
     };
-    const char *tabs[4] = { "tab.routing", "tab.devices", "tab.server", "tab.transport" };
+    const char *tabs[5] = { "tab.simple", "tab.routing", "tab.devices", "tab.server", "tab.transport" };
 
     int overlaps = 0;
     int checked_pairs = 0;
@@ -50,7 +50,7 @@ int main() {
         }
     }
 
-    std::printf("UI_LAYOUT_CHECK cases=%zu tabs=4 pairs_checked=%d overlaps=%d\n",
+    std::printf("UI_LAYOUT_CHECK cases=%zu tabs=5 pairs_checked=%d overlaps=%d\n",
                 sizeof(cases) / sizeof(cases[0]), checked_pairs, overlaps);
     std::printf("%s test_ui_layout_no_overlap failures=%d\n", overlaps == 0 ? "PASS" : "FAIL", overlaps);
     return overlaps == 0 ? 0 : 1;

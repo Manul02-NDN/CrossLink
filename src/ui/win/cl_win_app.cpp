@@ -414,7 +414,8 @@ void App::spawn_detached_window(StudioTab tab) {
     }
 
     const wchar_t *tab_title = L"CrossLink Studio — Detached Window";
-    if (tab == StudioTab::Routing) tab_title = L"CrossLink Studio — Channel Matrix Pro (Detached)";
+    if (tab == StudioTab::SimpleAir) tab_title = L"CrossLink Studio — Simple On-Air (Detached)";
+    else if (tab == StudioTab::Routing) tab_title = L"CrossLink Studio — Channel Matrix Pro (Detached)";
     else if (tab == StudioTab::Devices) tab_title = L"CrossLink Studio — Audio Devices (Detached)";
     else if (tab == StudioTab::Server) tab_title = L"CrossLink Studio — Server & Cluster (Detached)";
     else if (tab == StudioTab::Transport) tab_title = L"CrossLink Studio — Link & Transport (Detached)";
@@ -746,6 +747,7 @@ int main(int argc, char **argv) {
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown **>(&app.dw)))) return 1;
     if (!app.main_win.canvas.init_text(app.dw, app.d2d)) return 1;
     app.engine = std::make_unique<Engine>();
+    app.engine->start_passive_discovery();
     FabricDiscoveryAgent fabric_agent;
     fabric_agent.start();
     app.main_win.ui = std::make_unique<StudioUi>(*app.engine);

@@ -134,9 +134,11 @@ int main() {
     if (max_err_obs != 0) return fail("OBS Tap was altered during PFL Solo (must be bit-exact max_err == 0)");
     if (max_err_pfl != 0) return fail("Primary Out did not receive PFL Solo signal bit-exact");
 
-    /* 5. UI Gestures: slot collapse/expand, right-click ContextMenuPopup, wheel trim */
+    /* 5. UI Gestures: verify default Simple On-Air tab, then switch to Routing for VB-Matrix tests */
     StudioUi ui(e);
     ui.layout(1440.f, 900.f);
+    if (ui.current_tab() != StudioTab::SimpleAir) return fail("default tab must be SimpleAir");
+    if (!ui.press("tab.routing")) return fail("tab.routing press failed");
     if (!ui.press("vb.slot.0")) return fail("vb.slot.0 press failed");
     if (!ui.press("vb.collapse_all")) return fail("vb.collapse_all press failed");
     if (!ui.press("vb.expand_all")) return fail("vb.expand_all press failed");

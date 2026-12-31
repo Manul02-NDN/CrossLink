@@ -85,6 +85,10 @@ std::string preset_to_text(const EngineConfig &c, const PatchMap &tx, const Patc
     o << "midi_port_out = " << c.midi_port_out << "\n";
     o << "iem_bus = " << static_cast<int>(c.iem_bus) << "\n";
     o << "iem_port = " << c.iem_port << "\n";
+    o << "simple_on_air = " << (c.simple_on_air ? 1 : 0) << "\n";
+    o << "daw_return_ch_l = " << c.daw_return_ch_l << "\n";
+    o << "daw_return_ch_r = " << c.daw_return_ch_r << "\n";
+    o << "direct_server_preview = " << (c.direct_server_preview ? 1 : 0) << "\n";
     put_map(o, "tx", tx);
     put_map(o, "rx", rx);
     return o.str();
@@ -149,6 +153,10 @@ bool preset_from_text(const std::string &text, EngineConfig &out, PatchMap &tx_o
         else if (k == "midi_port_out") c.midi_port_out = v;
         else if (k == "iem_bus") c.iem_bus = static_cast<uint8_t>(iv >= 0 && iv <= 16 ? iv : 0);
         else if (k == "iem_port") c.iem_port = static_cast<uint16_t>(iv);
+        else if (k == "simple_on_air") c.simple_on_air = iv != 0;
+        else if (k == "daw_return_ch_l") c.daw_return_ch_l = static_cast<uint16_t>(iv >= 0 && iv < 256 ? iv : 0);
+        else if (k == "daw_return_ch_r") c.daw_return_ch_r = static_cast<uint16_t>(iv >= 0 && iv < 256 ? iv : 1);
+        else if (k == "direct_server_preview") c.direct_server_preview = iv != 0;
         else if (k.size() > 3u && (k.compare(0, 3, "tx.") == 0 || k.compare(0, 3, "rx.") == 0)) {
             PatchMap &m = k[0] == 't' ? tx : rx;
             const std::string rest = k.substr(3u);

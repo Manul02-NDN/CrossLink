@@ -50,8 +50,13 @@ struct Beacon {
     uint8_t  mode;
     uint16_t channels;
     uint32_t node_id;
+    /* Optional 52-byte Quick-Air extension ("QA" magic at offset 47, 99 bytes total) */
+    uint8_t  on_air_streaming = 0u;
+    uint8_t  source_kind = 0u;
+    char     source_title[48] = {};
 };
 constexpr size_t kBeaconBytes = 6 + 32 + 2 + 1 + 2 + 4;
+constexpr size_t kBeaconExtBytes = kBeaconBytes + 52u;
 
 inline void put16(uint8_t *p, uint16_t v) { p[0] = static_cast<uint8_t>(v); p[1] = static_cast<uint8_t>(v >> 8); }
 inline void put32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i)); }
@@ -110,7 +115,16 @@ inline bool read_beacon(const uint8_t *p, size_t n, Beacon &b) {
     if (!is_clnk(p, n) || type_of(p) != kBeacon || n < kBeaconBytes) return false;
     size_t o = 6;
     std::memcpy(b.name, p + o, 32); b.name[31] = '\0'; o += 32; b.port = get16(p + o); o += 2; b.mode = p[o++];
-    b.channels = get16(p + o); o += 2; b.node_id = get32(p + o);
+    b.channels = get16(p + o); o += 2; b.node_id = get32(p + o); o += 4;
+    b.on_air_streaming = 0u;
+    b.source_kind = 0u;
+    std::memset(b.source_title, 0, sizeof(b.source_title));
+    if (n >= kBeaconExtBytes && p[o] == 'Q' && p[o + 1u] == 'A') {
+        b.on_air_streaming = p[o + 2u];
+        b.source_kind = p[o + 3u];
+        std::memcpy(b.source_title, p + o + 4u, 48u);
+        b.source_title[47] = '\0';
+    }
     return true;
 }
 
