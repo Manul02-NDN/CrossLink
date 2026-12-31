@@ -1,3 +1,7 @@
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    add_compile_options(-Wno-mismatched-new-delete)
+endif()
+
 add_executable(test_shm_ring test_shm_ring.cpp)
 target_include_directories(test_shm_ring PRIVATE ${CMAKE_SOURCE_DIR}/include)
 if(WIN32)
