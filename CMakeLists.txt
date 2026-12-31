@@ -82,8 +82,19 @@ if(WIN32)
 elseif(APPLE)
     target_link_libraries(crosslink_engine PUBLIC "-framework CoreMIDI" "-framework CoreFoundation")
 endif()
+set(_LV_SDK_INC "${CMAKE_CURRENT_SOURCE_DIR}/../sdk-win64/include")
+foreach(_cand
+    "${LANVID_SDK_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../sdk-win64/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../lanvid/sdk/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../sdk/include")
+    if(NOT _cand STREQUAL "/include" AND EXISTS "${_cand}/lanvid/fs_utf8.hpp")
+        set(_LV_SDK_INC "${_cand}")
+        break()
+    endif()
+endforeach()
 target_include_directories(crosslink_engine
-    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/../sdk-win64/include
+    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${_LV_SDK_INC}
     PRIVATE ${ULAC256_DIR}/tests)
 target_link_libraries(crosslink_engine PUBLIC ulac_net_hal)
 target_compile_options(crosslink_engine PRIVATE ${CL_WARN})
