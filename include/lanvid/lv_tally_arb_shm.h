@@ -228,7 +228,7 @@ LV_TALLY_INLINE int lv_tally_arb_open(LvTallyArbHandle* h, int create_if_missing
 
     if (h->view->magic != LV_TALLY_ARB_MAGIC || h->view->version != LV_TALLY_ARB_VERSION) {
         if (create_if_missing) {
-            memset(h->view, 0, sizeof(LvTallyArbShm));
+            memset((void*)h->view, 0, sizeof(LvTallyArbShm));
             h->view->magic = LV_TALLY_ARB_MAGIC;
             h->view->version = LV_TALLY_ARB_VERSION;
             h->view->struct_size = (uint32_t)sizeof(LvTallyArbShm);

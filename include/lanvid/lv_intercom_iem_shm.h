@@ -72,7 +72,7 @@ typedef struct LvIntercomIemShm {
 
 static inline void lv_ic_iem_init(LvIntercomIemShm* shm, uint32_t sample_rate) {
     if (!shm) return;
-    memset(shm, 0, sizeof(*shm));
+    memset((void*)shm, 0, sizeof(*shm));
     shm->magic = LV_IC_IEM_MAGIC;
     shm->version = LV_IC_IEM_VERSION;
     LV_IC_STORE_RLX(&shm->meta_seq, 0u);
