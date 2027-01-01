@@ -279,6 +279,99 @@ private:
 };
 
 /* =================================================================================================== */
+/* 2b. Multi-Host ASIO Client Lease & Secondary TX Subslot Mapping ("CrossLink_ASIO_MultiTx")          */
+
+class MultiTxMapping {
+public:
+    MultiTxMapping() = default;
+    MultiTxMapping(const MultiTxMapping &) = delete;
+    MultiTxMapping &operator=(const MultiTxMapping &) = delete;
+    ~MultiTxMapping() { close(); }
+
+    bool open_slot(const char *logical = nullptr, bool create = true) {
+        close();
+        const char *slot = (logical != nullptr && logical[0] != '\0') ? logical : CL_SHM_ASIO_MULTI_TX;
+        char nm[64];
+        if (!shm_platform_name(slot, nm, sizeof(nm))) return false;
+        const uint64_t size = cl_multi_tx_total_bytes();
+#if defined(_WIN32)
+        WinPermissiveSa psa;
+        HANDLE h = create ? CreateFileMappingA(INVALID_HANDLE_VALUE, psa.ptr(), PAGE_READWRITE,
+                                               static_cast<DWORD>(size >> 32), static_cast<DWORD>(size & 0xFFFFFFFFu), nm)
+                          : OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, nm);
+        if (h == nullptr) return false;
+        const bool existed = create && GetLastError() == ERROR_ALREADY_EXISTS;
+        void *m = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(size));
+        if (m == nullptr) { CloseHandle(h); return false; }
+        handle_ = h;
+        block_ = static_cast<ClAsioMultiTxBlock *>(m);
+        size_ = size;
+        if (create && !existed) {
+            multi_tx_format(block_);
+        } else if (existed) {
+            for (int w = 0; w < 25 && block_->magic != CL_MULTI_TX_MAGIC; ++w) Sleep(1);
+            if (create && block_->magic != CL_MULTI_TX_MAGIC) multi_tx_format(block_);
+        }
+        created_ = create && !existed;
+#else
+        std::snprintf(name_, sizeof(name_), "%s", nm);
+        bool made = false;
+        int fd = -1;
+        if (create) {
+            fd = shm_open(nm, O_RDWR | O_CREAT | O_EXCL, 0666);
+            if (fd >= 0) {
+                made = true;
+                (void)fchmod(fd, 0666);
+                if (ftruncate(fd, static_cast<off_t>(size)) != 0) { ::close(fd); shm_unlink(nm); return false; }
+            }
+        }
+        if (fd < 0) fd = shm_open(nm, O_RDWR, 0666);
+        if (fd < 0) return false;
+        struct stat st {};
+        if (fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) < size) {
+            ::close(fd);
+            return false;
+        }
+        void *m = mmap(nullptr, static_cast<size_t>(size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        block_ = static_cast<ClAsioMultiTxBlock *>(m);
+        size_ = size;
+        if (made) multi_tx_format(block_);
+        created_ = made;
+#endif
+        if (!multi_tx_valid(block_, size_)) { close(); return false; }
+        return true;
+    }
+
+    void close() {
+#if defined(_WIN32)
+        if (block_ != nullptr) UnmapViewOfFile(block_);
+        if (handle_ != nullptr) CloseHandle(handle_);
+        handle_ = nullptr;
+#else
+        if (block_ != nullptr) munmap(block_, static_cast<size_t>(size_));
+#endif
+        block_ = nullptr;
+        size_ = 0u;
+    }
+
+    bool                is_open() const { return block_ != nullptr; }
+    bool                created() const { return created_; }
+    ClAsioMultiTxBlock *block() const { return block_; }
+
+private:
+    ClAsioMultiTxBlock *block_ = nullptr;
+    uint64_t            size_ = 0u;
+    bool                created_ = false;
+#if defined(_WIN32)
+    HANDLE handle_ = nullptr;
+#else
+    char name_[64] = {};
+#endif
+};
+
+/* =================================================================================================== */
 /* 3. Dormant Backward-Compatible Legacy 64-ch Bus Mirror ("CrossLinkAudioBus_v1", 0% CPU when idle)   */
 
 constexpr uint32_t kLegacyBusMagic    = 0x42414C43u; /* "CLAB" */

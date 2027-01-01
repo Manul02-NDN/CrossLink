@@ -21,6 +21,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <tlhelp32.h>
 #else
 #include <dirent.h>
 #endif
@@ -192,6 +193,34 @@ void StudioUi::save_simple_air_prefs() const {
 }
 
 void StudioUi::start_simple_on_air() {
+    /* Stop any competing local MultiDeviceRack slots or background headless crosslink_node.exe
+       so only this CrossLinkStudio.exe owns UDP :50210, CrossLink_Virtual_System, and physical DAC! */
+    for (uint8_t s = 0u; s < kMaxLocalSlots; ++s) {
+        e_.rack().detach_slot(s);
+    }
+#if defined(_WIN32)
+    if (cfg_.listen_port == 50210u) {
+        const DWORD self_pid = GetCurrentProcessId();
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (pe.th32ProcessID != self_pid && _wcsicmp(pe.szExeFile, L"crosslink_node.exe") == 0) {
+                        if (HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID)) {
+                            (void)TerminateProcess(hp, 0u);
+                            (void)WaitForSingleObject(hp, 250u);
+                            CloseHandle(hp);
+                        }
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+    }
+#endif
+
     /* Auto-pick discovered ChronoOS server if peer_ip is empty */
     if (cfg_.peer_ip.empty() || simple_auto_server_) {
         peers_ = e_.peers();
@@ -214,18 +243,23 @@ void StudioUi::start_simple_on_air() {
         cfg_.physical_device  = phys_outputs_[simple_phys_idx_].device;
         cfg_.physical_backend = phys_outputs_[simple_phys_idx_].backend;
     }
-    cfg_.simple_on_air         = true;
-    cfg_.mode                  = Mode::RX;
-    cfg_.channels              = 256u;
-    cfg_.sink                  = (cfg_.listen_port == 50298u) ? AudioSink::None : AudioSink::VirtualDriver;
+    cfg_.simple_on_air          = true;
+    cfg_.mode                   = Mode::RX;
+    cfg_.channels               = 256u;
+    cfg_.quality                = Quality::L0;
+    cfg_.fec                    = Fec::Raid6;
+    cfg_.buffer                 = BufferMode::Locked;
+    cfg_.buffer_ms              = 16.0; /* Smooth 16 ms LAN jitter cushion with PI-PLL + PolyphaseAsrc */
+    cfg_.asrc                   = AsrcMode::AutoPll;
+    cfg_.sink                   = (cfg_.listen_port == 50298u) ? AudioSink::None : AudioSink::VirtualDriver;
     cfg_.shm_name.clear();
-    cfg_.direct_stagebox       = true;
-    cfg_.cspl2_sync            = true;
+    cfg_.direct_stagebox        = true;
+    cfg_.cspl2_sync             = true;
     cfg_.enable_daw_direct_slot = true;
-    cfg_.enable_broadcast_tap  = true;
-    cfg_.daw_return_ch_l       = simple_ret_l_;
-    cfg_.daw_return_ch_r       = simple_ret_r_;
-    cfg_.direct_server_preview = simple_direct_preview_;
+    cfg_.enable_broadcast_tap   = true;
+    cfg_.daw_return_ch_l        = simple_ret_l_;
+    cfg_.daw_return_ch_r        = simple_ret_r_;
+    cfg_.direct_server_preview  = simple_direct_preview_;
 
     /* Guarantee 1:1 clean RX patch map 0..255 into DAW inputs */
     PatchMap id_rx{};
@@ -481,15 +515,24 @@ void StudioUi::build_topbar() {
     rx -= 3.f + out_w;
     topbar_right_start_x_ = rx;
     add("topbar.primary_out", tr("Вихід ПК", "PC Output"), Kind::Dropdown, 1, { rx, y, out_w, h }, [this, rx, y, h]() {
-        devices_ = AudioIo::list_devices();
+        if (devices_.empty()) devices_ = AudioIo::list_devices();
         if (devices_.empty()) devices_.push_back("System default");
         open_dropdown("topbar.primary_out", { rx, y + h + 4.f, 220.f, 28.f }, devices_,
                       static_cast<int>(primary_out_idx_), [this](int idx) {
             primary_out_idx_ = static_cast<size_t>(idx);
             const std::string dev = devices_[primary_out_idx_];
-            std::string err;
-            (void)e_.rack().set_primary_output(dev, cfg_.physical_backend, 2u, cfg_.sample_rate, err);
-            e_.rack().patchbay().set_monitor_pair(kDevIdLanTrunk, 0u, 1u, e_.rack().primary_output_slot());
+            if (tab_ == StudioTab::SimpleAir || (e_.running() && e_.config().simple_on_air)) {
+                for (size_t i = 0u; i < phys_outputs_.size(); ++i) {
+                    if (phys_outputs_[i].device == dev) { simple_phys_idx_ = i; break; }
+                }
+                cfg_.physical_device = dev;
+                apply();
+                save_simple_air_prefs();
+            } else {
+                std::string err;
+                (void)e_.rack().set_primary_output(dev, cfg_.physical_backend, 2u, cfg_.sample_rate, err);
+                e_.rack().patchbay().set_monitor_pair(kDevIdLanTrunk, 0u, 1u, e_.rack().primary_output_slot());
+            }
             ++ui_op_epoch_;
             say(std::string(tr("Вихід звуку: ", "Primary Output: ")) + dev);
         });
@@ -925,7 +968,7 @@ void StudioUi::build_tab_simple() {
         ? phys_outputs_[simple_phys_idx_].label
         : tr("Системний вихід за замовчуванням", "System default output");
     add("simple.out_dev.dd", out_lbl, Kind::Dropdown, 2, { rx, b2_y1, iw - 98.f, 30.f }, [this, rx, b2_y1, iw]() {
-        refresh_physical_outputs();
+        if (phys_outputs_.empty()) refresh_physical_outputs();
         std::vector<std::string> items;
         items.reserve(phys_outputs_.size());
         for (const auto &po : phys_outputs_) items.push_back(po.label);
@@ -1877,12 +1920,12 @@ void StudioUi::tick() {
         if (simple_auto_server_ && cfg_.listen_port != 50298u) {
             for (const auto &pr : peers_) {
                 if ((pr.on_air_streaming || (cfg_.peer_ip.empty() && pr.mode == 2u)) && cfg_.peer_ip != pr.ip) {
-                    const bool was_empty = cfg_.peer_ip.empty();
                     cfg_.peer_ip = pr.ip;
                     cfg_.peer_port = pr.port != 0u ? pr.port : 50210u;
                     simple_ip_text_ = cfg_.peer_ip;
                     peer_text_ = cfg_.peer_ip + ":" + std::to_string(cfg_.peer_port);
-                    if (!e_.running() || (was_empty && e_.config().simple_on_air)) e_.set_config(cfg_);
+                    /* Never call blocking Engine::set_config() -> start()/join() inside 60 Hz UI tick! */
+                    if (!e_.running()) e_.set_config(cfg_);
                     need_rebuild = true;
                     break;
                 }

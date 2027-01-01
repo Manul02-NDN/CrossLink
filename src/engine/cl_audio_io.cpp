@@ -106,7 +106,7 @@ bool AudioIo::arm_playback() {
 
 uint32_t AudioIo::burst_frames() const {
     if (impl_->hal) {
-        const uint32_t b = impl_->hal->telemetry().frames_per_burst;
+        const uint32_t b = impl_->hal->fast_burst_frames();
         if (b > 0u) return b;
     }
     return cfg_.frames_per_callback > 0u ? cfg_.frames_per_callback : 480u;
@@ -123,7 +123,7 @@ void AudioIo::close() {
 }
 
 double AudioIo::device_clock_ppm() const {
-    if (impl_->hal) return impl_->hal->telemetry().device_clock_ppm;
+    if (impl_->hal) return impl_->hal->fast_clock_ppm();
 #if defined(_WIN32)
     if (impl_->loop) return impl_->loop->clock_ppm();
 #endif
@@ -132,11 +132,11 @@ double AudioIo::device_clock_ppm() const {
 
 uint64_t AudioIo::xruns() const {
     uint64_t x = in_.xruns() + out_.xruns();
-    if (impl_->hal) x += impl_->hal->telemetry().xrun_count;
+    if (impl_->hal) x += impl_->hal->fast_xruns();
     return x;
 }
 
-uint64_t AudioIo::device_xruns() const { return impl_->hal ? impl_->hal->telemetry().xrun_count : 0u; }
+uint64_t AudioIo::device_xruns() const { return impl_->hal ? impl_->hal->fast_xruns() : 0u; }
 
 std::string AudioIo::describe() const {
     if (impl_->hal) {

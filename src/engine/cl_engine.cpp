@@ -46,6 +46,16 @@
 #include <random>
 #include <thread>
 #include <type_traits>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <mmsystem.h>
+#endif
 
 namespace crosslink {
 
@@ -304,24 +314,51 @@ struct BurstMeter {
 };
 
 constexpr double kMaxServoPpm = 5000.0;
+
+uint64_t elastic_shm_cushion(uint64_t io, uint32_t n, uint64_t hw_period = 0u) noexcept {
+    const uint64_t b = std::max<uint64_t>(io, 128ULL);
+    const uint64_t want = std::max<uint64_t>(2ULL * b + hw_period,
+                                             std::max<uint64_t>(960ULL, b + 6ULL * static_cast<uint64_t>(n)));
+    return std::min<uint64_t>(want, 3072ULL);
+}
+
+const std::array<int32_t, 240> &engine_cos_xfade_q15() {
+    static const std::array<int32_t, 240> tbl = [] {
+        std::array<int32_t, 240> a{};
+        constexpr double kPi = 3.14159265358979323846;
+        for (size_t i = 0u; i < 240u; ++i) {
+            const double t = (static_cast<double>(i) + 0.5) / 240.0;
+            const double w_new = 0.5 * (1.0 - std::cos(kPi * t));
+            a[i] = static_cast<int32_t>(std::clamp(std::lround(w_new * 32768.0), 0L, 32768L));
+        }
+        return a;
+    }();
+    return tbl;
+}
+
 struct RingServo {
     static constexpr double kGainPpmPerFrame = 20.0;
     static constexpr double kMaxCorrPpm = 100.0;
     bool producer = false;
+    bool elastic_broadcast = false;
     double target_frames = 2.0;
     double ppm = 0.0, corr = 0.0;
     double win_min = 1e18, last_min = -1.0;
     uint64_t win_samples = 0u;
     void reset() { ppm = 0.0; corr = 0.0; win_min = 1e18; last_min = -1.0; win_samples = 0u; }
-    double update(double measured_ppm, double fill, uint64_t io, uint32_t n) {
+    double update(double measured_ppm, double fill, uint64_t io, uint32_t n, uint64_t hw_period = 0u) {
         win_min = std::min(win_min, fill);
         win_samples += n;
         if (win_samples >= std::max<uint64_t>(2u * std::max<uint64_t>(io, 4u * static_cast<uint64_t>(n)), 3u * io)) {
             last_min = win_min;
             win_min = 1e18;
             win_samples = 0u;
-            const double tf = (io >= 512u) ? std::max(target_frames, 4.0) : target_frames;
-            const double err = (last_min - tf * n) / n;
+            double target_min = target_frames * n;
+            if (elastic_broadcast) {
+                const uint64_t cush = elastic_shm_cushion(io, n, hw_period);
+                if (cush > io) target_min = static_cast<double>(cush - io);
+            }
+            const double err = (last_min - target_min) / std::max<uint32_t>(1u, n);
             const double e = err > 0.5 ? err - 0.5 : (err < -0.5 ? err + 0.5 : 0.0);
             corr = std::clamp((producer ? -e : e) * kGainPpmPerFrame, -kMaxCorrPpm, kMaxCorrPpm);
         }
@@ -388,8 +425,7 @@ struct RingGateState {
     }
 
     static uint64_t start_level(uint64_t io, uint32_t n) {
-        const uint64_t margin = (io >= 512u) ? 4u : 2u;
-        return io + margin * static_cast<uint64_t>(n);
+        return io + 2u * static_cast<uint64_t>(n);
     }
 
     bool gate(ClShmRing &r, uint64_t io_n, uint32_t n) {
@@ -437,15 +473,24 @@ struct Engine::Impl {
     SeqLock<MeterSnapshot> tx_meter, rx_meter;
     std::atomic<bool> peak_reset_tx{false}, peak_reset_rx{false};
 
-    /* Unified 3-Slot SHM Bus v2.1 + Dormant Legacy 64-ch Mirror */
+    /* Unified 3-Slot SHM Bus v2.1 + Multi-Host ASIO Subslot + Dormant Legacy 64-ch Mirror */
     ShmMapping      shm;          /* Slot 1: CrossLink_Virtual_System (or explicit named slot) */
     ShmMapping      shm_daw;      /* Slot 2: CrossLink_DAW_Direct (parallel when shm_name == "") */
+    MultiTxMapping  multi_tx;     /* Multi-host ASIO client lease table + isolated TX subslot 1 */
     TapMapping      tap;          /* Slot 3: CrossLink_Broadcast_Tap (SPMC 256-ch for OBS / Monitor) */
     LegacyBusMirror legacy_bus;   /* Dormant CrossLinkAudioBus_v1 64-ch float32 AVX2 mirror */
     bool shm_ok = false;
     bool shm_daw_ok = false;
+    bool multi_tx_ok = false;
     bool tap_ok = false;
     bool legacy_ok = false;
+
+    /* Throttled non-blocking UI status caches (prevents 60 Hz RegOpenKeyExA & MapViewOfFile AppHangB1!) */
+    mutable std::atomic<int64_t>  drv_inst_next_ns{0};
+    mutable std::atomic<bool>     drv_inst_cached{false};
+    mutable std::atomic<int64_t>  idle_probe_next_ns{0};
+    mutable std::atomic<bool>     idle_probe_ready{false};
+    mutable std::atomic<uint32_t> idle_probe_clients{0u};
 
     AudioIo io;
     std::string last_error;
@@ -577,16 +622,19 @@ namespace {
 
 struct Source {
     AudioSource kind = AudioSource::TestGenerator;
-    ClShmHeader *shm = nullptr;     /* Slot 1 (or explicit named slot) */
-    ClShmHeader *shm_daw = nullptr; /* Slot 2 (parallel CrossLink_DAW_Direct when Slot 1 is system) */
+    ClShmHeader *shm = nullptr;          /* Slot 1 (or explicit named slot) */
+    ClShmHeader *shm_daw = nullptr;      /* Slot 2 (parallel CrossLink_DAW_Direct when Slot 1 is system) */
+    ClAsioMultiTxBlock *multi = nullptr; /* Multi-host ASIO lease + isolated TX subslot 1 */
     LocalRing *ring = nullptr;
     AudioIo *io = nullptr;
     uint16_t ch = 0u, src_ch = 0u;
     uint32_t n = 48u;
-    std::vector<int32_t> sys;         /* Pre-allocated in init_buffers(): 0 RT heap allocs! */
-    std::vector<int32_t> daw_scratch; /* Pre-allocated in init_buffers(): 0 RT heap allocs! */
+    std::vector<int32_t> sys;          /* Pre-allocated in init_buffers(): 0 RT heap allocs! */
+    std::vector<int32_t> daw_scratch;  /* Pre-allocated in init_buffers(): 0 RT heap allocs! */
+    std::vector<int32_t> sub1_scratch; /* Pre-allocated in init_buffers(): 0 RT heap allocs! */
     RingGateState gate_primary;
     RingGateState gate_daw;
+    RingGateState gate_sub1;
     uint64_t burst_hint = 0u;
     uint64_t burst_hint_daw = 0u;
 
@@ -594,6 +642,9 @@ struct Source {
         sys.assign(static_cast<size_t>(CL_SHM_SYS_CH) * n, 0);
         if (shm_daw != nullptr) {
             daw_scratch.assign(static_cast<size_t>(CL_SHM_MAX_CH) * n, 0);
+        }
+        if (multi != nullptr) {
+            sub1_scratch.assign(static_cast<size_t>(CL_SHM_MAX_CH) * n, 0);
         }
     }
 
@@ -658,34 +709,65 @@ struct Source {
         return got;
     }
 
+    uint32_t read_sub1(int64_t now, int32_t *dst) {
+        if (multi == nullptr || sub1_scratch.empty()) return 0u;
+        const ClShmClientLease &L1 = multi->leases[1];
+        if (!client_lease_alive(L1, now)) {
+            gate_sub1.reset_for_idle();
+            return 0u;
+        }
+        const uint64_t io1 = std::max<uint64_t>(L1.io_frames.load(std::memory_order_relaxed), 128u);
+        if (!gate_sub1.gate(multi->sub1_ring, io1, n)) return 0u;
+        const uint32_t c1 = std::min<uint32_t>(std::max<uint32_t>(L1.channels.load(std::memory_order_relaxed), 1u), src_ch);
+        const uint32_t got = ring_read(multi, multi->sub1_ring, c1, n, [dst, this](uint32_t k) { return dst + static_cast<size_t>(k) * n; });
+        if (c1 < src_ch) std::memset(dst + static_cast<size_t>(c1) * n, 0, static_cast<size_t>(src_ch - c1) * n * sizeof(int32_t));
+        if (L1.mask_valid.load(std::memory_order_acquire) != 0u) {
+            for (uint32_t k = 0u; k < c1; ++k) {
+                const uint64_t bit = L1.active_tx_mask[k >> 6u].load(std::memory_order_relaxed) >> (k & 63u);
+                if ((bit & 1u) == 0u) std::memset(dst + static_cast<size_t>(k) * n, 0, static_cast<size_t>(n) * sizeof(int32_t));
+            }
+        }
+        return got;
+    }
+
     uint32_t read(int32_t *planar_src) {
         if (kind == AudioSource::VirtualDriver) {
             const int64_t now = monotonic_time_ns();
             const bool p_alive = (shm != nullptr) && driver_alive(*shm, now);
             const bool d_alive = (shm_daw != nullptr) && driver_alive(*shm_daw, now);
-            if (!p_alive) gate_primary.reset_for_idle();
+            if (!p_alive) { gate_primary.reset_for_idle(); gate_sub1.reset_for_idle(); }
             if (!d_alive) gate_daw.reset_for_idle();
             if (!p_alive && !d_alive) {
                 std::memset(planar_src, 0, static_cast<size_t>(src_ch) * n * sizeof(int32_t));
                 return 0u;
             }
-            if (p_alive && !d_alive) {
-                return read_one_shm(shm, gate_primary, burst_hint, planar_src);
+            uint32_t g_max = 0u;
+            if (p_alive) {
+                g_max = read_one_shm(shm, gate_primary, burst_hint, planar_src);
+                const uint32_t gs1 = read_sub1(now, sub1_scratch.data());
+                if (gs1 > 0u) {
+                    const size_t tot = static_cast<size_t>(src_ch) * n;
+                    for (size_t i = 0u; i < tot; ++i) {
+                        const int64_t v = static_cast<int64_t>(planar_src[i]) + sub1_scratch[i];
+                        planar_src[i] = static_cast<int32_t>(std::clamp<int64_t>(v, -8388608, 8388607));
+                    }
+                    g_max = std::max(g_max, gs1);
+                }
+            } else {
+                std::memset(planar_src, 0, static_cast<size_t>(src_ch) * n * sizeof(int32_t));
             }
-            if (!p_alive && d_alive) {
-                return read_one_shm(shm_daw, gate_daw, burst_hint_daw, planar_src);
-            }
-            /* Both Slot 1 (ASIO) and Slot 2 (BroadcastDAW Direct) active simultaneously: sum cleanly in 24-bit */
-            const uint32_t g1 = read_one_shm(shm, gate_primary, burst_hint, planar_src);
-            const uint32_t g2 = read_one_shm(shm_daw, gate_daw, burst_hint_daw, daw_scratch.data());
-            if (g2 > 0u) {
-                const size_t tot = static_cast<size_t>(src_ch) * n;
-                for (size_t i = 0u; i < tot; ++i) {
-                    const int64_t v = static_cast<int64_t>(planar_src[i]) + daw_scratch[i];
-                    planar_src[i] = static_cast<int32_t>(std::clamp<int64_t>(v, -8388608, 8388607));
+            if (d_alive) {
+                const uint32_t g2 = read_one_shm(shm_daw, gate_daw, burst_hint_daw, daw_scratch.data());
+                if (g2 > 0u) {
+                    const size_t tot = static_cast<size_t>(src_ch) * n;
+                    for (size_t i = 0u; i < tot; ++i) {
+                        const int64_t v = static_cast<int64_t>(planar_src[i]) + daw_scratch[i];
+                        planar_src[i] = static_cast<int32_t>(std::clamp<int64_t>(v, -8388608, 8388607));
+                    }
+                    g_max = std::max(g_max, g2);
                 }
             }
-            return std::max(g1, g2);
+            return g_max;
         }
         if (ring != nullptr && ring->ready()) {
             if (!gate_primary.gate(ring->ring(), io_samples_for(nullptr, burst_hint), n)) {
@@ -799,6 +881,7 @@ void Engine::Impl::tx_main() {
     if (c.source == AudioSource::VirtualDriver) {
         src.shm = shm_ok ? shm.header() : nullptr;
         src.shm_daw = shm_daw_ok ? shm_daw.header() : nullptr;
+        src.multi = multi_tx_ok ? multi_tx.block() : nullptr;
         src.src_ch = CH;
     }
     if (c.source == AudioSource::Physical || c.source == AudioSource::Loopback) {
@@ -1226,6 +1309,26 @@ void Engine::Impl::rx_main() {
     const bool dual = udp.is_dual_path();
     set_msg(st.msg, "RX listening on UDP %u%s", c.listen_port, dual ? " (dual path)" : "");
     rx_stat.store(st);
+#if defined(_WIN32)
+    struct WinRtTimerAndPowerGuard {
+        bool timer_on = false;
+        explicit WinRtTimerAndPowerGuard(bool hold_1ms_timer) : timer_on(hold_1ms_timer) {
+            if (timer_on) timeBeginPeriod(1);
+            struct LocalPowerThrottlingState {
+                 ULONG Version;
+                 ULONG ControlMask;
+                 ULONG StateMask;
+            } pts{ 1u, 0x3u /* EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION */, 0u };
+            using SetProcInfoFn = BOOL(WINAPI *)(HANDLE, int, void *, DWORD);
+            if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+                if (auto fn = reinterpret_cast<SetProcInfoFn>(reinterpret_cast<void *>(GetProcAddress(k32, "SetProcessInformation")))) {
+                    (void)fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &pts, sizeof(pts));
+                }
+            }
+        }
+        ~WinRtTimerAndPowerGuard() { if (timer_on) timeEndPeriod(1); }
+    } win_rt_guard(c.simple_on_air);
+#endif
     ulac::hal::promote_current_thread_rt(true);
     (void)ulac::hal::disable_power_throttling_current_thread();
 
@@ -1252,7 +1355,7 @@ void Engine::Impl::rx_main() {
         std::unique_ptr<ChronoRxMatrix> rx;
         std::unique_ptr<PlayoutBuffer> pb;
         uint16_t ch = 0u, N = 48u;
-        uint32_t rate = 48000u, reorder = 8u, target = 0u, start_margin = 0u, warm_frames = 300u;
+        uint32_t rate = 48000u, reorder = 8u, rx_slots = 64u, target = 0u, start_margin = 0u, warm_frames = 300u;
         int64_t frame_ns = 1000000LL;
         int64_t N_q8 = 0;
         bool locked = true, verify = false;
@@ -1292,27 +1395,63 @@ void Engine::Impl::rx_main() {
     bool had_session = false;
     uint64_t lifetime_gaps = 0u;
 
-    /* Sinks: Slot 1 (primary), Slot 2 (DAW Direct), Slot 3 (Broadcast Tap), Legacy Mirror, or Physical */
+    /* Sinks: Slot 1 (primary), Slot 2 (DAW Direct), Multi-Host ASIO Subslot, Slot 3 (Broadcast Tap), Legacy Mirror, or Physical */
     ClShmHeader *shm_h = ((c.sink == AudioSink::VirtualDriver || c.simple_on_air) && shm_ok) ? shm.header() : nullptr;
     ClShmHeader *shm_daw_h = ((c.sink == AudioSink::VirtualDriver || c.simple_on_air) && shm_daw_ok) ? shm_daw.header() : nullptr;
+    ClAsioMultiTxBlock *multi_tx_b = ((c.sink == AudioSink::VirtualDriver || c.simple_on_air) && multi_tx_ok) ? multi_tx.block() : nullptr;
     const uint64_t sink_ovr0 = (shm_h != nullptr ? shm_h->rx.overruns.load() : 0u) +
                                (shm_daw_h != nullptr ? shm_daw_h->rx.overruns.load() : 0u);
     LocalRing *play = ((c.sink == AudioSink::Physical || c.simple_on_air) && io.is_open()) ? &io.playback() : nullptr;
     const uint16_t sink_ch = (c.sink == AudioSink::Physical && !c.simple_on_air) ? io.channels() : static_cast<uint16_t>(CL_SHM_MAX_CH);
+    const uint32_t hw_period_frames = io.is_open() ? io.burst_frames() : 0u;
+    if (shm_h != nullptr) shm_h->engine_hw_period_frames.store(hw_period_frames, std::memory_order_relaxed);
+    if (shm_daw_h != nullptr) shm_daw_h->engine_hw_period_frames.store(hw_period_frames, std::memory_order_relaxed);
+    (void)engine_cos_xfade_q15(); /* materialize 5 ms cosine table before RT loop */
+
     RingServo servo;
     servo.producer = true;
-    BurstMeter sink_burst, sink_burst_daw, ret_burst_sys, ret_burst_daw;
+    servo.elastic_broadcast = c.simple_on_air;
+    BurstMeter sink_burst, sink_burst_daw;
     Meter meter;
     MeterSnapshot msnap{};
     uint64_t sink_xruns = 0u;
 
-    /* Pre-allocated Simple On-Air DAW Return -> Physical Output buffers (0 RT heap allocations!) */
-    std::vector<int32_t> ret_daw_planar(c.simple_on_air ? static_cast<size_t>(CL_SHM_MAX_CH) * 192u : 1u, 0);
-    std::vector<int32_t> ret_sys_planar(c.simple_on_air ? static_cast<size_t>(CL_SHM_MAX_CH) * 192u : 1u, 0);
+    /* Full-ring active-channel holdoff so inactive RX lanes (e.g. 65..256 on 64-ch stream) cost 0 SHM bandwidth
+       after sweeping the 8192-sample ring once! */
+    std::array<uint16_t, CL_SHM_MAX_CH> rx_lane_hold{};
+    rx_lane_hold.fill(static_cast<uint16_t>((CL_SHM_RING_FRAMES / std::max<uint32_t>(1u, c.frame_size())) + 4u));
+    uint64_t rx_mask_sweep_samples = 0u;
+
+    /* Pre-allocated Simple On-Air DAW Return -> Physical Output state & PI-PLL Clock Servo (0 RT heap allocations!) */
+    struct ReturnSubslotState {
+        bool     primed = false;
+        uint64_t xfade_old_rd = 0u;
+        uint32_t xfade_pos = 240u;
+        bool     xfade_from_ring = false;
+        int32_t  last_l = 0;
+        int32_t  last_r = 0;
+        double   fill_lp = 0.0;
+        BurstMeter bm;
+
+        void reset() {
+            primed = false;
+            xfade_pos = 240u;
+            xfade_from_ring = false;
+            last_l = 0;
+            last_r = 0;
+            fill_lp = 0.0;
+            bm = BurstMeter{};
+        }
+    };
+    ReturnSubslotState ret_sub0, ret_sub1, ret_daw_st;
     std::vector<int32_t> ret_l_buf(196u, 0), ret_r_buf(196u, 0);
     std::vector<int32_t> phys_l_buf(196u, 0), phys_r_buf(196u, 0);
     int32_t prev_phys_l = 0, prev_phys_r = 0;
-    RingGateState ret_gate_daw, ret_gate_sys;
+    uint32_t play_xfade_pos = 240u;
+    double play_fill_lp = 0.0;
+    double pi_play_int = 0.0;
+    double simple_hw_ppm = 0.0;
+    bool simple_pi_init = false;
     int64_t next_idle_ret_t = monotonic_time_ns() + c.frame_ns();
 
     auto setup = [&](const proto::Session &s, const UdpEndpoint &peer, const UdpDest &peer_dst_in) {
@@ -1354,7 +1493,9 @@ void Engine::Impl::rx_main() {
         uint32_t reorder_ms = S.locked ? std::clamp(static_cast<uint32_t>(buffer_ms), 8u, 23u) - 3u : 40u;
         if (S.locked && s.transport == static_cast<uint8_t>(Transport::Jumbo8900)) reorder_ms = std::min<uint32_t>(reorder_ms, 10u);
         S.reorder = ms_frames(reorder_ms);
-        const uint32_t slots = std::max<uint32_t>(ms_frames(S.locked ? 16u : 48u), S.reorder + 3u);
+        const uint32_t locked_slot_ms = c.simple_on_air ? 32u : 16u;
+        const uint32_t slots = std::max<uint32_t>(ms_frames(S.locked ? locked_slot_ms : 48u), S.reorder + (c.simple_on_air ? 8u : 3u));
+        S.rx_slots = slots;
         const size_t mtu = s.transport == static_cast<uint8_t>(Transport::Jumbo8900) ? 8900u : (s.transport == static_cast<uint8_t>(Transport::WiFi1200) ? 1200u : 1472u);
         const bool ghost = s.fec == static_cast<uint8_t>(Fec::Ghost) || s.profile == 0xFFu;
         S.rx->configure(S.ch, S.N, s.bit_depth, true, ghost, true, slots, 256u, fec_sym_stride_for(mtu), S.rate);
@@ -1502,7 +1643,7 @@ void Engine::Impl::rx_main() {
         return v > 0u ? v : static_cast<uint64_t>(S.N) * 10u;
     };
 
-    auto sink_prepare_slot = [&](void *base, ClShmRing &R, uint32_t chans, SinkPrimingState &ps, uint64_t iob, bool drive_servo) {
+    auto sink_prepare_slot = [&](void *base, ClShmRing &R, uint32_t chans, SinkPrimingState &ps, uint64_t iob, bool drive_servo, bool reader_self_heals) {
         const uint64_t rd = R.read_pos.load(std::memory_order_acquire), u = R.underruns.load(std::memory_order_relaxed);
         const bool consumed = ps.seen && (rd != ps.rd_seen || u != ps.under_seen);
         const bool underrun = ps.seen && u != ps.under_seen;
@@ -1510,21 +1651,35 @@ void Engine::Impl::rx_main() {
         ps.rd_seen = rd;
         ps.under_seen = u;
         if (underrun) {
-            ps.primed = false;
+            /* Only re-stuff zeros if reader does NOT self-heal its own cursorless read_seq! */
+            if (!reader_self_heals) ps.primed = false;
             LV_DIAG_RECORD(chans, LV_DIAG_DOM_AUDIO_RT, LV_DIAG_EVT_XRUN, static_cast<int64_t>(u), 0);
             LV_DIAG_COUNTER_INC(LV_DIAG_CTR_AUDIO_XRUNS);
+        }
+        /* Keep rx.read_pos bounded if all active ASIO hosts are non-primary cursorless observers */
+        const uint64_t w_now = R.write_pos.load(std::memory_order_relaxed);
+        if (reader_self_heals && w_now > rd + (R.frames - 512u)) {
+            const uint64_t safe_rd = w_now - elastic_shm_cushion(iob, S.N, hw_period_frames);
+            R.read_pos.store(safe_rd, std::memory_order_release);
         }
         const double fill = static_cast<double>(ring_available(R));
         if (ps.primed) {
             if (drive_servo) {
-                const double p = servo.update(sink_meas, fill, iob, S.N);
+                const double p = (c.simple_on_air && play != nullptr && play->ready() && io.is_playback_armed())
+                                     ? simple_hw_ppm
+                                     : servo.update(sink_meas, fill, iob, S.N, hw_period_frames);
+                if (c.simple_on_air && play != nullptr && play->ready() && io.is_playback_armed()) {
+                    servo.ppm = p;
+                }
                 sink_fill_min = std::min(sink_fill_min, fill);
                 S.pb->set_dac_ppm(static_cast<int32_t>(std::lround(p)));
             }
             return true;
         }
         if (!consumed) { if (drive_servo) ++sink_align_skips; return false; }
-        const uint64_t want = ((iob >= 512u) ? 5u : 3u) * static_cast<uint64_t>(S.N);
+        const uint64_t want = c.simple_on_air
+            ? elastic_shm_cushion(iob, S.N, hw_period_frames)
+            : (3u * static_cast<uint64_t>(S.N));
         uint64_t have = ring_available(R);
         while (have + S.N <= want) {
             ring_write(base, R, chans, S.N, [&](uint32_t) -> const int32_t * { return zero_frame.data(); });
@@ -1539,7 +1694,13 @@ void Engine::Impl::rx_main() {
     auto sink_clock_update = [&]() {
         const int64_t now = monotonic_time_ns();
         double meas = 0.0;
-        if (shm_h != nullptr && driver_alive(*shm_h, now)) {
+        if (c.simple_on_air && play != nullptr && play->ready() && io.is_playback_armed()) {
+            /* In Simple On-Air, the physical soundcard (e.g. RME Fireface UCX) is the single Master Clock! */
+            meas = simple_hw_ppm;
+            if (shm_h != nullptr && driver_alive(*shm_h, now)) {
+                sink_burst.observe(shm_h->rx.read_pos.load(std::memory_order_acquire), now);
+            }
+        } else if (shm_h != nullptr && driver_alive(*shm_h, now)) {
             uint64_t a = 0u; int64_t b = 0, q32 = 0;
             if (clock_read(shm_h->clock, a, b, q32) && q32 > 0) meas = (1e9 / S.rate / (static_cast<double>(q32) / 4294967296.0) - 1.0) * 1e6;
             sink_burst.observe(shm_h->rx.read_pos.load(std::memory_order_acquire), now);
@@ -1564,56 +1725,141 @@ void Engine::Impl::rx_main() {
         const bool preview  = simple_direct_preview.load(std::memory_order_relaxed);
         const bool muted    = simple_mon_mute.load(std::memory_order_relaxed);
 
-        const bool sys_alive = (shm_h != nullptr) && driver_alive(*shm_h, now);
-        const bool daw_alive = (shm_daw_h != nullptr) && driver_alive(*shm_daw_h, now);
-        simple_daw_ret_active.store(sys_alive || daw_alive, std::memory_order_relaxed);
+        const bool lease0_alive = (multi_tx_b != nullptr) && client_lease_alive(multi_tx_b->leases[0], now);
+        const bool lease1_alive = (multi_tx_b != nullptr) && client_lease_alive(multi_tx_b->leases[1], now);
+        const bool sys_hdr_alive = (shm_h != nullptr) && driver_alive(*shm_h, now);
+        const bool sub0_alive = (shm_h != nullptr) && (lease0_alive || (sys_hdr_alive && !lease1_alive));
+        const bool sub1_alive = (shm_h != nullptr) && (multi_tx_b != nullptr) && lease1_alive;
+        const bool daw_alive  = (shm_daw_h != nullptr) && driver_alive(*shm_daw_h, now);
+        simple_daw_ret_active.store(sub0_alive || sub1_alive || daw_alive, std::memory_order_relaxed);
 
         std::memset(ret_l_buf.data(), 0, fn * sizeof(int32_t));
         std::memset(ret_r_buf.data(), 0, fn * sizeof(int32_t));
+        const auto &ftbl = engine_cos_xfade_q15();
 
-        auto drain_tx_pair = [&](ClShmHeader *h, RingGateState &gs, BurstMeter &bm, int32_t *planar) {
-            const uint64_t wpos = h->tx.write_pos.load(std::memory_order_acquire);
-            bm.observe(wpos, now);
-            const uint64_t io_n = std::max<uint64_t>(
-                h->driver_io_frames.load(std::memory_order_relaxed),
-                std::max<uint64_t>(static_cast<uint64_t>(bm.burst), static_cast<uint64_t>(fn) * 4u));
-            /* Prevent ring growth if DAW clock runs slightly faster than RX stream */
-            uint64_t rd = h->tx.read_pos.load(std::memory_order_acquire);
-            const uint64_t max_keep = RingGateState::start_level(io_n, fn) + 4u * io_n;
-            if (wpos > rd + max_keep) {
-                const uint64_t target_rd = wpos - RingGateState::start_level(io_n, fn);
-                h->tx.read_pos.store(target_rd, std::memory_order_release);
+        /* Direct 2-lane stereo return reader with elastic cushion + 5 ms cosine crossfade (128x less SHM traffic, 0 races!) */
+        double primary_tx_err_samples = 0.0;
+        bool have_primary_tx_err = false;
+        auto drain_stereo_ring = [&](void *base,
+                                     ClShmRing &ring,
+                                     uint32_t drv_ch,
+                                     uint32_t io_frames_hint,
+                                     bool mask_on,
+                                     const CL_ATOMIC(uint64_t) *tx_mask_arr,
+                                     ReturnSubslotState &rs,
+                                     bool track_servo_err) {
+            const uint64_t wpos = ring.write_pos.load(std::memory_order_acquire);
+            rs.bm.observe(wpos, now);
+            const uint64_t io_n = std::max<uint64_t>(io_frames_hint,
+                                                     std::max<uint64_t>(static_cast<uint64_t>(rs.bm.burst), 128ULL));
+            const uint64_t target_cush = elastic_shm_cushion(io_n, fn, hw_period_frames);
+            uint64_t rd = ring.read_pos.load(std::memory_order_acquire);
+            uint64_t avail = (wpos >= rd) ? (wpos - rd) : 0ULL;
+
+            if (!rs.primed) {
+                if (avail < target_cush) return;
+                rd = wpos - target_cush;
+                ring.read_pos.store(rd, std::memory_order_release);
+                avail = target_cush;
+                rs.primed = true;
+                rs.fill_lp = static_cast<double>(avail);
+                rs.xfade_pos = 240u;
+                rs.xfade_from_ring = false;
+                rs.last_l = 0;
+                rs.last_r = 0;
             }
-            if (!gs.gate(h->tx, io_n, fn)) return;
-            const uint32_t drv_ch = std::min<uint32_t>(std::max<uint32_t>(h->driver_channels.load(std::memory_order_acquire), 2u), CL_SHM_MAX_CH);
-            const uint32_t got = ring_read(h, h->tx, drv_ch, fn, [planar, fn](uint32_t k) {
-                return planar + static_cast<size_t>(k) * fn;
-            });
-            if (got == 0u) return;
-            const bool mask_on = (h->daw_mask_valid.load(std::memory_order_acquire) != 0u);
+
+            const uint64_t max_keep = std::min<uint64_t>(static_cast<uint64_t>(ring.frames) - 256ULL,
+                                                         target_cush + 2ULL * io_n + 1024ULL);
+            if (avail < fn || avail > max_keep || wpos < rd) {
+                /* Self-healing recenter to cushion midpoint with 5 ms (240-sample) cosine crossfade! */
+                if (wpos < target_cush) {
+                    rs.primed = false;
+                    return;
+                }
+                rs.xfade_old_rd = rd;
+                rs.xfade_from_ring = (wpos >= rd) && ((wpos - rd) + 240ULL <= ring.frames) && (avail >= fn);
+                rd = wpos - target_cush;
+                ring.read_pos.store(rd, std::memory_order_release);
+                avail = target_cush;
+                rs.xfade_pos = 0u;
+            }
+
+            rs.fill_lp += 0.02 * (static_cast<double>(avail) - rs.fill_lp);
+            if (track_servo_err && !have_primary_tx_err) {
+                /* Post-burst average fill is target_cush - 0.5 * io_n */
+                const double mid_fill = static_cast<double>(target_cush) - 0.5 * static_cast<double>(io_n);
+                primary_tx_err_samples = mid_fill - rs.fill_lp;
+                have_primary_tx_err = true;
+            }
+
             auto ch_allowed = [&](uint16_t ch_idx) -> bool {
-                if (ch_idx >= drv_ch) return false;
-                if (!mask_on) return true;
-                return ((h->daw_active_tx_mask[ch_idx >> 6u].load(std::memory_order_relaxed) >> (ch_idx & 63u)) & 1ULL) != 0ULL;
+                if (ch_idx >= drv_ch || ch_idx >= ring.channels) return false;
+                if (!mask_on || tx_mask_arr == nullptr) return true;
+                return ((tx_mask_arr[ch_idx >> 6u].load(std::memory_order_relaxed) >> (ch_idx & 63u)) & 1ULL) != 0ULL;
             };
-            if (ch_allowed(ch_l)) {
-                const int32_t *sl = planar + static_cast<size_t>(ch_l) * fn;
-                for (uint32_t i = 0u; i < got; ++i) {
-                    ret_l_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(ret_l_buf[i]) + sl[i], -8388608, 8388607));
+            const bool allow_l = ch_allowed(ch_l);
+            const bool allow_r = ch_allowed(ch_r);
+            const int32_t *lane_l = allow_l ? cl_shm_lane(base, &ring, ch_l) : nullptr;
+            const int32_t *lane_r = allow_r ? cl_shm_lane(base, &ring, ch_r) : nullptr;
+            const uint32_t rmask = ring.frames - 1u;
+
+            for (uint32_t i = 0u; i < fn; ++i) {
+                int32_t vl = (lane_l != nullptr) ? lane_l[(rd + i) & rmask] : 0;
+                int32_t vr = (lane_r != nullptr) ? lane_r[(rd + i) & rmask] : 0;
+                if (rs.xfade_pos < 240u) {
+                    const int32_t w_new = ftbl[rs.xfade_pos];
+                    const int32_t ol = (rs.xfade_from_ring && lane_l != nullptr) ? lane_l[(rs.xfade_old_rd + i) & rmask] : rs.last_l;
+                    const int32_t or_ = (rs.xfade_from_ring && lane_r != nullptr) ? lane_r[(rs.xfade_old_rd + i) & rmask] : rs.last_r;
+                    vl = static_cast<int32_t>((static_cast<int64_t>(ol) * (32768 - w_new) + static_cast<int64_t>(vl) * w_new) >> 15);
+                    vr = static_cast<int32_t>((static_cast<int64_t>(or_) * (32768 - w_new) + static_cast<int64_t>(vr) * w_new) >> 15);
+                    ++rs.xfade_pos;
+                }
+                ret_l_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(ret_l_buf[i]) + vl, -8388608, 8388607));
+                ret_r_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(ret_r_buf[i]) + vr, -8388608, 8388607));
+                if (i + 1u == fn) {
+                    rs.last_l = vl;
+                    rs.last_r = vr;
                 }
             }
-            if (ch_allowed(ch_r)) {
-                const int32_t *sr = planar + static_cast<size_t>(ch_r) * fn;
-                for (uint32_t i = 0u; i < got; ++i) {
-                    ret_r_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(static_cast<int64_t>(ret_r_buf[i]) + sr[i], -8388608, 8388607));
-                }
-            }
+            ring.read_pos.store(rd + fn, std::memory_order_release);
         };
 
-        if (daw_alive) drain_tx_pair(shm_daw_h, ret_gate_daw, ret_burst_daw, ret_daw_planar.data());
-        else ret_gate_daw.reset_for_idle();
-        if (sys_alive) drain_tx_pair(shm_h, ret_gate_sys, ret_burst_sys, ret_sys_planar.data());
-        else ret_gate_sys.reset_for_idle();
+        if (daw_alive) {
+            const uint32_t dch = std::min<uint32_t>(std::max<uint32_t>(shm_daw_h->driver_channels.load(std::memory_order_acquire), 2u), CL_SHM_MAX_CH);
+            const uint32_t dio = shm_daw_h->driver_io_frames.load(std::memory_order_relaxed);
+            const bool m_on = (shm_daw_h->daw_mask_valid.load(std::memory_order_acquire) != 0u);
+            drain_stereo_ring(shm_daw_h, shm_daw_h->tx, dch, dio, m_on, shm_daw_h->daw_active_tx_mask, ret_daw_st, !sub0_alive);
+        } else {
+            ret_daw_st.reset();
+        }
+
+        if (sub0_alive) {
+            uint32_t dch = std::min<uint32_t>(std::max<uint32_t>(shm_h->driver_channels.load(std::memory_order_acquire), 2u), CL_SHM_MAX_CH);
+            uint32_t dio = shm_h->driver_io_frames.load(std::memory_order_relaxed);
+            bool m_on = (shm_h->daw_mask_valid.load(std::memory_order_acquire) != 0u);
+            const CL_ATOMIC(uint64_t) *m_ptr = shm_h->daw_active_tx_mask;
+            if (lease0_alive) {
+                const ClShmClientLease &L0 = multi_tx_b->leases[0];
+                dch = std::min<uint32_t>(std::max<uint32_t>(L0.channels.load(std::memory_order_relaxed), 2u), CL_SHM_MAX_CH);
+                dio = L0.io_frames.load(std::memory_order_relaxed);
+                m_on = (L0.mask_valid.load(std::memory_order_acquire) != 0u);
+                m_ptr = L0.active_tx_mask;
+            }
+            drain_stereo_ring(shm_h, shm_h->tx, dch, dio, m_on, m_ptr, ret_sub0, true);
+        } else {
+            ret_sub0.reset();
+        }
+
+        if (sub1_alive) {
+            const ClShmClientLease &L1 = multi_tx_b->leases[1];
+            const uint32_t dch = std::min<uint32_t>(std::max<uint32_t>(L1.channels.load(std::memory_order_relaxed), 2u), CL_SHM_MAX_CH);
+            const uint32_t dio = L1.io_frames.load(std::memory_order_relaxed);
+            const bool m_on = (L1.mask_valid.load(std::memory_order_acquire) != 0u);
+            drain_stereo_ring(multi_tx_b, multi_tx_b->sub1_ring, dch, dio, m_on, L1.active_tx_mask, ret_sub1, !sub0_alive);
+        } else {
+            ret_sub1.reset();
+        }
 
         int32_t daw_max_l = 0, daw_max_r = 0;
         for (uint32_t i = 0u; i < fn; ++i) {
@@ -1634,7 +1880,7 @@ void Engine::Impl::rx_main() {
                     const uint32_t fold_n = std::min<uint32_t>(srv_ch, 64u);
                     for (uint32_t ch = 0u; ch < fold_n; ++ch) {
                         const int32_t *sc = srv_planar + static_cast<size_t>(ch) * fn;
-                        const int32_t wl = ((ch & 1u) == 0u) ? 72 : 40; /* subtle stereo spread, ~-13 dB headroom */
+                        const int32_t wl = ((ch & 1u) == 0u) ? 72 : 40;
                         const int32_t wr = ((ch & 1u) == 0u) ? 40 : 72;
                         for (uint32_t i = 0u; i < fn; ++i) {
                             ret_l_buf[i] = static_cast<int32_t>(std::clamp<int64_t>(ret_l_buf[i] + ((static_cast<int64_t>(sc[i]) * wl) >> 9), -8388608, 8388607));
@@ -1670,8 +1916,9 @@ void Engine::Impl::rx_main() {
 
         if (play != nullptr && play->ready()) {
             const uint32_t pch = std::max<uint32_t>(1u, io.channels());
-            const uint64_t want = std::max<uint64_t>(6u * static_cast<uint64_t>(fn),
-                                                     3u * static_cast<uint64_t>(io.burst_frames()) + 4u * static_cast<uint64_t>(fn));
+            const uint32_t hw_burst = hw_period_frames > 0u ? hw_period_frames : io.burst_frames();
+            const uint64_t want = std::max<uint64_t>(960ULL,
+                                                     2ULL * static_cast<uint64_t>(hw_burst) + 6ULL * static_cast<uint64_t>(fn));
             if (!io.is_playback_armed()) {
                 uint64_t have = ring_available(play->ring());
                 while (have + fn <= want) {
@@ -1683,34 +1930,73 @@ void Engine::Impl::rx_main() {
                     return k == 0u ? ret_l_buf.data() : (k == 1u ? ret_r_buf.data() : zero_frame.data());
                 });
                 (void)io.arm_playback();
+                play_fill_lp = static_cast<double>(ring_available(play->ring()));
+                pi_play_int = 0.0;
+                simple_hw_ppm = 0.0;
+                simple_pi_init = true;
+                play_xfade_pos = 240u;
             } else {
-                /* Drift-tracking linear micro-ASRC (fn-1 / fn / fn+1 samples) keeping play->ring() centered at want */
-                const uint64_t have = ring_available(play->ring());
-                uint32_t out_n = fn;
-                if (have < (want > 2u * fn ? want - 2u * fn : fn)) out_n = fn + 1u;
-                else if (have > want + 3u * fn && fn > 2u) out_n = fn - 1u;
-
-                if (out_n == fn) {
-                    std::memcpy(phys_l_buf.data(), ret_l_buf.data(), fn * sizeof(int32_t));
-                    std::memcpy(phys_r_buf.data(), ret_r_buf.data(), fn * sizeof(int32_t));
-                } else {
-                    for (uint32_t i = 0u; i < out_n; ++i) {
-                        const uint32_t num = i * fn;
-                        const uint32_t idx = num / out_n;
-                        const int64_t frac = static_cast<int64_t>(num % out_n);
-                        const int32_t l0 = (idx == 0u) ? prev_phys_l : ret_l_buf[idx - 1u];
-                        const int32_t r0 = (idx == 0u) ? prev_phys_r : ret_r_buf[idx - 1u];
-                        const int32_t l1 = ret_l_buf[std::min<uint32_t>(idx, fn - 1u)];
-                        const int32_t r1 = ret_r_buf[std::min<uint32_t>(idx, fn - 1u)];
-                        phys_l_buf[i] = static_cast<int32_t>(l0 + ((static_cast<int64_t>(l1 - l0) * frac) / static_cast<int64_t>(out_n)));
-                        phys_r_buf[i] = static_cast<int32_t>(r0 + ((static_cast<int64_t>(r1 - r0) * frac) / static_cast<int64_t>(out_n)));
+                /* PI-PLL Clock Servo locking CrossLink RX Playout + CrossLinkAsioV2.dll directly to RME Fireface UCX!
+                   ZERO 47/48/49 step micro-ASRC jumps: every pull writes exact fn continuous samples! */
+                uint64_t have = ring_available(play->ring());
+                if (!simple_pi_init) {
+                    play_fill_lp = static_cast<double>(have);
+                    simple_pi_init = true;
+                }
+                const uint64_t max_play_keep = std::min<uint64_t>(static_cast<uint64_t>(play->ring().frames) - 256ULL,
+                                                                  want + 3ULL * std::max<uint64_t>(hw_burst, 480ULL));
+                if (have < fn) {
+                    /* Extreme OS scheduling stall underflow recovery: pad back to want with 5 ms cosine fade */
+                    while (have + fn <= want) {
+                        ring_write(play->base(), play->ring(), pch, fn, [&](uint32_t k) -> const int32_t * {
+                            if (k == 0u) { std::fill(phys_l_buf.begin(), phys_l_buf.begin() + fn, prev_phys_l); return phys_l_buf.data(); }
+                            if (k == 1u) { std::fill(phys_r_buf.begin(), phys_r_buf.begin() + fn, prev_phys_r); return phys_r_buf.data(); }
+                            return zero_frame.data();
+                        });
+                        have += fn;
                     }
+                    play_fill_lp = static_cast<double>(have);
+                    play_xfade_pos = 0u;
+                } else if (have > max_play_keep) {
+                    const uint64_t w_pl = play->ring().write_pos.load(std::memory_order_relaxed);
+                    uint64_t rd_pl = play->ring().read_pos.load(std::memory_order_acquire);
+                    const uint64_t target_rd = (w_pl > want) ? (w_pl - want) : 0ULL;
+                    while (rd_pl < target_rd && !play->ring().read_pos.compare_exchange_weak(rd_pl, target_rd, std::memory_order_acq_rel)) {}
+                    have = want;
+                    play_fill_lp = static_cast<double>(want);
+                    play_xfade_pos = 0u;
                 }
-                if (have + out_n < play->ring().frames) {
-                    ring_write(play->base(), play->ring(), pch, out_n, [&](uint32_t k) -> const int32_t * {
-                        return k == 0u ? phys_l_buf.data() : (k == 1u ? phys_r_buf.data() : zero_frame.data());
-                    });
+
+                play_fill_lp += 0.025 * (static_cast<double>(have) - play_fill_lp);
+                const double dt_s = static_cast<double>(fn) / static_cast<double>(std::max<uint32_t>(1u, S.on ? S.rate : c.sample_rate));
+                /* Post-DMA average fill is want - 0.5 * burst_frames */
+                const double target_avg = static_cast<double>(want) - 0.5 * static_cast<double>(hw_burst);
+                const double err_play = target_avg - play_fill_lp;
+                pi_play_int = std::clamp(pi_play_int + err_play * 0.018 * dt_s, -250.0, 250.0);
+                simple_hw_ppm = std::clamp(io.device_clock_ppm() + 0.055 * err_play + pi_play_int, -300.0, 300.0);
+
+                /* Fine trim (+-25 ppm) keeps DAW ASIO TX return ring centered at target cushion */
+                const double tx_fine_ppm = have_primary_tx_err ? std::clamp(primary_tx_err_samples * 0.04, -25.0, 25.0) : 0.0;
+                const double driver_trim_ppm = std::clamp(simple_hw_ppm + tx_fine_ppm, -300.0, 300.0);
+                const int32_t trim_q16 = static_cast<int32_t>(std::clamp<int64_t>(
+                    std::llround(driver_trim_ppm * 65536.0), -19660800LL, 19660800LL));
+                if (shm_h != nullptr) shm_h->clock_trim_ppm_q16.store(trim_q16, std::memory_order_relaxed);
+                if (shm_daw_h != nullptr) shm_daw_h->clock_trim_ppm_q16.store(trim_q16, std::memory_order_relaxed);
+
+                for (uint32_t i = 0u; i < fn; ++i) {
+                    int32_t vl = ret_l_buf[i];
+                    int32_t vr = ret_r_buf[i];
+                    if (play_xfade_pos < 240u) {
+                        const int32_t w_new = ftbl[play_xfade_pos++];
+                        vl = static_cast<int32_t>((static_cast<int64_t>(prev_phys_l) * (32768 - w_new) + static_cast<int64_t>(vl) * w_new) >> 15);
+                        vr = static_cast<int32_t>((static_cast<int64_t>(prev_phys_r) * (32768 - w_new) + static_cast<int64_t>(vr) * w_new) >> 15);
+                    }
+                    phys_l_buf[i] = vl;
+                    phys_r_buf[i] = vr;
                 }
+                ring_write(play->base(), play->ring(), pch, fn, [&](uint32_t k) -> const int32_t * {
+                    return k == 0u ? phys_l_buf.data() : (k == 1u ? phys_r_buf.data() : zero_frame.data());
+                });
             }
             prev_phys_l = ret_l_buf[fn - 1u];
             prev_phys_r = ret_r_buf[fn - 1u];
@@ -1753,21 +2039,65 @@ void Engine::Impl::rx_main() {
         const bool sys_live = shm_h != nullptr && shm_h->driver_io_running.load(std::memory_order_acquire) != 0u && driver_alive(*shm_h, now);
         const bool daw_live = shm_daw_h != nullptr && shm_daw_h->driver_io_running.load(std::memory_order_acquire) != 0u && driver_alive(*shm_daw_h, now);
 
+        /* Update full-ring active-channel holdoff mask for active-channel skip in CrossLinkAsioV2.dll */
+        const uint16_t hold_frames = static_cast<uint16_t>((CL_SHM_RING_FRAMES + S.N - 1u) / std::max<uint32_t>(1u, S.N) + 2u);
+        uint64_t rx_ch_mask[4] = {};
+        const uint32_t dch_max = std::min<uint32_t>(oc, CL_SHM_MAX_CH);
+        for (uint32_t k = 0u; k < dch_max; ++k) {
+            const int32_t *lane_s = S.out.data() + static_cast<size_t>(k) * S.N;
+            int32_t or_acc = 0;
+            for (uint32_t i = 0u; i < S.N; ++i) or_acc |= lane_s[i];
+            if (or_acc != 0) {
+                rx_lane_hold[k] = hold_frames;
+                rx_ch_mask[k >> 6u] |= (1ULL << (k & 63u));
+            } else if (rx_lane_hold[k] > 0u) {
+                --rx_lane_hold[k];
+                if (rx_lane_hold[k] > 0u) rx_ch_mask[k >> 6u] |= (1ULL << (k & 63u));
+            }
+        }
+
         if (shm_h != nullptr) {
-            const uint32_t dch = std::min<uint32_t>(oc, CL_SHM_MAX_CH);
+            for (uint32_t g = 0u; g < 4u; ++g) shm_h->channel_mask[g].store(rx_ch_mask[g], std::memory_order_relaxed);
             if (sys_live) {
-                if (sink_prepare_slot(shm_h, shm_h->rx, dch, sink_sys, sink_io_for(shm_h, sink_burst.burst), true))
-                    ring_write(shm_h, shm_h->rx, dch, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
+                const bool self_heal_mode = c.simple_on_air && (multi_tx_b != nullptr) && (shm_h->active_client_mask.load(std::memory_order_relaxed) != 0u);
+                if (sink_prepare_slot(shm_h, shm_h->rx, dch_max, sink_sys, sink_io_for(shm_h, sink_burst.burst), true, self_heal_mode)) {
+                    /* Write only active/holdoff lanes into the 8 MB SHM ring; already-wiped zero lanes stay untouched! */
+                    ClShmRing &R = shm_h->rx;
+                    const uint64_t w = R.write_pos.load(std::memory_order_relaxed);
+                    uint64_t rd = R.read_pos.load(std::memory_order_acquire);
+                    if (w + S.N - rd > R.frames) {
+                        const uint64_t nr = w + S.N - R.frames;
+                        while (rd < nr && !R.read_pos.compare_exchange_weak(rd, nr, std::memory_order_acq_rel)) {}
+                        R.overruns.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    const uint32_t rmask = R.frames - 1u;
+                    for (uint32_t k = 0u; k < dch_max; ++k) {
+                        if (((rx_ch_mask[k >> 6u] >> (k & 63u)) & 1ULL) == 0ULL && rx_mask_sweep_samples >= CL_SHM_RING_FRAMES) {
+                            continue;
+                        }
+                        int32_t *dst_lane = cl_shm_lane(shm_h, &R, k);
+                        const int32_t *src_lane = S.out.data() + static_cast<size_t>(k) * S.N;
+                        for (uint32_t i = 0u; i < S.N; ++i) dst_lane[(w + i) & rmask] = src_lane[i];
+                    }
+                    R.write_pos.store(w + S.N, std::memory_order_release);
+                    rx_mask_sweep_samples += S.N;
+                    if (multi_tx_b != nullptr && rx_mask_sweep_samples >= CL_SHM_RING_FRAMES) {
+                        multi_tx_b->rx_mask_ready.store(1u, std::memory_order_release);
+                    }
+                }
             } else {
                 sink_sys.reset();
-                if (!daw_live) servo.reset();
+                rx_mask_sweep_samples = 0u;
+                rx_lane_hold.fill(hold_frames);
+                if (multi_tx_b != nullptr) multi_tx_b->rx_mask_ready.store(0u, std::memory_order_relaxed);
+                if (!daw_live && !(c.simple_on_air && play != nullptr)) servo.reset();
             }
         }
         if (shm_daw_h != nullptr) {
-            const uint32_t dch = std::min<uint32_t>(oc, CL_SHM_MAX_CH);
+            for (uint32_t g = 0u; g < 4u; ++g) shm_daw_h->channel_mask[g].store(rx_ch_mask[g], std::memory_order_relaxed);
             if (daw_live) {
-                if (sink_prepare_slot(shm_daw_h, shm_daw_h->rx, dch, sink_daw_st, sink_io_for(shm_daw_h, sink_burst_daw.burst), !sys_live))
-                    ring_write(shm_daw_h, shm_daw_h->rx, dch, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
+                if (sink_prepare_slot(shm_daw_h, shm_daw_h->rx, dch_max, sink_daw_st, sink_io_for(shm_daw_h, sink_burst_daw.burst), !sys_live, false))
+                    ring_write(shm_daw_h, shm_daw_h->rx, dch_max, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
             } else {
                 sink_daw_st.reset();
             }
@@ -1806,7 +2136,7 @@ void Engine::Impl::rx_main() {
                 sink_phys_st.rd_seen = play->ring().read_pos.load(std::memory_order_acquire);
                 sink_phys_st.under_seen = play->ring().underruns.load(std::memory_order_relaxed);
                 servo.reset();
-            } else if (sink_prepare_slot(play->base(), play->ring(), oc, sink_phys_st, sink_io_for(nullptr, std::max<double>(sink_burst.burst, io.burst_frames())), true)) {
+            } else if (sink_prepare_slot(play->base(), play->ring(), oc, sink_phys_st, sink_io_for(nullptr, std::max<double>(sink_burst.burst, io.burst_frames())), true, false)) {
                 ring_write(play->base(), play->ring(), oc, S.N, [&](uint32_t k) -> const int32_t * { return S.out.data() + static_cast<size_t>(k) * S.N; });
             }
         }
@@ -2020,6 +2350,9 @@ void Engine::Impl::rx_main() {
                 S.last_first_pts = pts;
                 S.max_f = std::max(S.max_f, f);
             }
+        }
+        if (S.max_f > S.next_pop + S.rx_slots) {
+            S.next_pop = S.max_f - S.reorder;
         }
         while (S.max_f >= S.next_pop + S.reorder) pop_one();
         S.rx->ingest_packet(buf, static_cast<uint16_t>(len));
@@ -2310,7 +2643,9 @@ void Engine::Impl::publish_telemetry(const PodRuntimeCfg &c) {
         v.peer_count = static_cast<uint32_t>(peers.size());
     }
     const bool accept_daw_tx = c.tx_on || c.simple_on_air;
-    v.flags = (accept_daw_tx ? CL_TELEM_TX : 0u) | (c.rx_on ? CL_TELEM_RX : 0u) | (c.tx_on && c.source == AudioSource::VirtualDriver ? CL_TELEM_MASK_APPLIED : 0u);
+    v.flags = (accept_daw_tx ? CL_TELEM_TX : 0u) | (c.rx_on ? CL_TELEM_RX : 0u) |
+              (c.tx_on && c.source == AudioSource::VirtualDriver ? CL_TELEM_MASK_APPLIED : 0u) |
+              (c.simple_on_air ? CL_TELEM_SIMPLE_AIR : 0u);
     if (shm_ok) telemetry_publish(*shm.header(), v);
     if (shm_daw_ok) telemetry_publish(*shm_daw.header(), v);
 }
@@ -2452,12 +2787,17 @@ bool Engine::start(const EngineConfig &cfg_in) {
                           (c.rx_active() && (c.sink == AudioSink::VirtualDriver || c.simple_on_air));
     I.shm_ok = false;
     I.shm_daw_ok = false;
+    I.multi_tx_ok = false;
     if (want_shm) {
         I.shm_ok = I.shm.open_slot(c.shm_name.c_str(), true);
         if (I.shm_ok) {
             ClShmHeader *h = I.shm.header();
             h->sample_rate.store(c.sample_rate, std::memory_order_release);
             h->active_channels.store(c.channels, std::memory_order_release);
+            h->clock_trim_ppm_q16.store(0, std::memory_order_relaxed);
+            h->engine_hw_period_frames.store(0u, std::memory_order_relaxed);
+            if (c.simple_on_air) h->telem_flags.fetch_or(CL_TELEM_SIMPLE_AIR, std::memory_order_relaxed);
+            else                 h->telem_flags.fetch_and(~CL_TELEM_SIMPLE_AIR, std::memory_order_relaxed);
             h->engine_pid.store(pid, std::memory_order_release);
             h->engine_heartbeat_ns.store(now, std::memory_order_release);
             if (c.tx_active() || c.simple_on_air) {
@@ -2466,12 +2806,24 @@ bool Engine::start(const EngineConfig &cfg_in) {
             }
         }
         const bool is_system_slot = c.shm_name.empty() || c.shm_name == CL_SHM_VIRTUAL_SYSTEM;
+        if (is_system_slot) {
+            I.multi_tx_ok = I.multi_tx.open_slot(CL_SHM_ASIO_MULTI_TX, true);
+            if (I.multi_tx_ok) {
+                ClAsioMultiTxBlock *mb = I.multi_tx.block();
+                mb->rx_mask_ready.store(0u, std::memory_order_relaxed);
+                if (c.tx_active() || c.simple_on_air) {
+                    mb->sub1_ring.read_pos.store(mb->sub1_ring.write_pos.load(std::memory_order_acquire), std::memory_order_release);
+                }
+            }
+        }
         if (is_system_slot && c.enable_daw_direct_slot) {
             I.shm_daw_ok = I.shm_daw.open_slot(CL_SHM_DAW_DIRECT, true);
             if (I.shm_daw_ok) {
                 ClShmHeader *hd = I.shm_daw.header();
                 hd->sample_rate.store(c.sample_rate, std::memory_order_release);
                 hd->active_channels.store(c.channels, std::memory_order_release);
+                hd->clock_trim_ppm_q16.store(0, std::memory_order_relaxed);
+                hd->engine_hw_period_frames.store(0u, std::memory_order_relaxed);
                 hd->engine_pid.store(pid, std::memory_order_release);
                 hd->engine_heartbeat_ns.store(now, std::memory_order_release);
                 if (c.tx_active() || c.simple_on_air) {
@@ -2645,14 +2997,23 @@ void Engine::stop() {
     if (I.disc_th.joinable()) I.disc_th.join();
     I.io.close();
     if (I.shm_ok) {
+        I.shm.header()->clock_trim_ppm_q16.store(0, std::memory_order_relaxed);
+        I.shm.header()->engine_hw_period_frames.store(0u, std::memory_order_relaxed);
         I.shm.header()->engine_pid.store(0u, std::memory_order_release);
         I.shm.close();
         I.shm_ok = false;
     }
     if (I.shm_daw_ok) {
+        I.shm_daw.header()->clock_trim_ppm_q16.store(0, std::memory_order_relaxed);
+        I.shm_daw.header()->engine_hw_period_frames.store(0u, std::memory_order_relaxed);
         I.shm_daw.header()->engine_pid.store(0u, std::memory_order_release);
         I.shm_daw.close();
         I.shm_daw_ok = false;
+    }
+    if (I.multi_tx_ok) {
+        I.multi_tx.block()->rx_mask_ready.store(0u, std::memory_order_release);
+        I.multi_tx.close();
+        I.multi_tx_ok = false;
     }
     if (I.tap_ok) {
         I.tap.block()->host_pid.store(0u, std::memory_order_release);
@@ -2733,7 +3094,11 @@ EngineStatus Engine::status() const {
     const Impl::PodRuntimeCfg c = I.snap_pod();
     const int64_t now = monotonic_time_ns();
     s.running = running();
-    s.driver_installed = virtual_driver_installed();
+    if (now >= I.drv_inst_next_ns.load(std::memory_order_relaxed)) {
+        I.drv_inst_cached.store(virtual_driver_installed(), std::memory_order_relaxed);
+        I.drv_inst_next_ns.store(now + 5000000000LL, std::memory_order_relaxed);
+    }
+    s.driver_installed = I.drv_inst_cached.load(std::memory_order_relaxed);
     s.broadcast_tap_active = I.tap_ok;
     s.legacy_mirror_active = I.legacy_ok && I.legacy_bus.reader_active(legacy_bus_now_ms());
     s.lipsync = I.broadcast_lipsync.status();
@@ -2748,12 +3113,21 @@ EngineStatus Engine::status() const {
 
     ClShmHeader *h = I.shm_ok ? I.shm.header() : nullptr;
     if (h == nullptr) {
-        ShmMapping probe;
-        if (probe.open_slot(c.shm_name, false)) {
-            s.driver_ready = driver_alive(*probe.header(), now);
-            s.driver_io_clients = probe.header()->driver_io_running.load();
-            probe.close();
+        if (now >= I.idle_probe_next_ns.load(std::memory_order_relaxed)) {
+            bool rdy = false;
+            uint32_t cli = 0u;
+            ShmMapping probe;
+            if (probe.open_slot(c.shm_name, false)) {
+                rdy = driver_alive(*probe.header(), now);
+                cli = probe.header()->driver_io_running.load(std::memory_order_relaxed);
+                probe.close();
+            }
+            I.idle_probe_ready.store(rdy, std::memory_order_relaxed);
+            I.idle_probe_clients.store(cli, std::memory_order_relaxed);
+            I.idle_probe_next_ns.store(now + 500000000LL, std::memory_order_relaxed);
         }
+        s.driver_ready = I.idle_probe_ready.load(std::memory_order_relaxed);
+        s.driver_io_clients = I.idle_probe_clients.load(std::memory_order_relaxed);
     } else {
         std::snprintf(s.bus_name, sizeof(s.bus_name), "%s", c.shm_name[0] == '\0' ? "system" : c.shm_name);
         s.driver_ready = driver_alive(*h, now);

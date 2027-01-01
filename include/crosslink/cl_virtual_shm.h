@@ -51,7 +51,13 @@ extern "C" {
 #define CL_SHM_VIRTUAL_SYSTEM  "CrossLink_Virtual_System" /* logical alias of the system driver slot */
 #define CL_SHM_DAW_DIRECT      "CrossLink_DAW_Direct"     /* logical name of the DAW direct slot */
 #define CL_SHM_BROADCAST_TAP   "CrossLink_Broadcast_Tap"  /* logical name of the SPMC broadcast tap slot */
+#define CL_SHM_ASIO_MULTI_TX   "CrossLink_ASIO_MultiTx"   /* multi-host ASIO lease table + isolated TX subslot 1 */
 #define CL_SHM_MAX_NAME        30u                        /* logical slot name length (macOS PSHMNAMLEN 31 incl. '/') */
+
+/* Multi-host ASIO lease + isolated TX subslot 1 constants */
+#define CL_MULTI_TX_MAGIC      0x3158544D534C4C43ULL      /* "CLLSMTX1" little-endian */
+#define CL_MULTI_TX_VERSION    1u
+#define CL_MULTI_TX_LEASES     4u
 
 /* Slot 3 (SPMC Broadcast Tap) constants */
 #define CL_TAP_MAGIC           0x31504154534C4C43ULL /* "CLLSTAP1" little-endian */
@@ -77,6 +83,7 @@ extern "C" {
 #define CL_TELEM_TX            1u   /* the engine sends (DAW outputs -> network) */
 #define CL_TELEM_RX            2u   /* the engine receives (network -> DAW inputs) */
 #define CL_TELEM_MASK_APPLIED  4u   /* the engine honours daw_active_tx_mask (Silent-Skip) */
+#define CL_TELEM_SIMPLE_AIR    8u   /* Simple On-Air broadcast cushion (>= 960 smp) + PI-PLL DAC lock */
 
 /* One ring: positions on their own cache lines, then the planar lanes */
 typedef struct CL_ALIGN64 ClShmRing {
@@ -116,7 +123,9 @@ typedef struct CL_ALIGN64 ClShmHeader {
     CL_ATOMIC(uint32_t) driver_channels;               /* channels the driver exposes on its multichannel device */
     CL_ATOMIC(uint32_t) sys_in_first;                  /* rx channel pair the 2-ch system device records from */
     CL_ATOMIC(uint32_t) daw_mask_valid;                /* reserved 112..127: 0 = no DAW mask (system drivers) */
-    uint32_t reserved_b[3];
+    CL_ATOMIC(int32_t)  clock_trim_ppm_q16;            /* offset 116: PI-PLL clock trim to physical DAC (ppm * 65536, +-300 ppm) */
+    CL_ATOMIC(uint32_t) engine_hw_period_frames;       /* offset 120: physical output DMA period frames (e.g. 144..480) */
+    CL_ATOMIC(uint32_t) active_client_mask;            /* offset 124: bitmask of active multi-host ASIO client leases */
 
     CL_ALIGN64 CL_ATOMIC(uint64_t) engine_heartbeat;   /* incremented by the engine every ~10 ms */
     CL_ATOMIC(int64_t)  engine_heartbeat_ns;
@@ -179,6 +188,39 @@ typedef struct CL_ALIGN64 ClBroadcastTapBlock {
     CL_ALIGN64 int32_t pcm[CL_TAP_MAX_CH][CL_TAP_RING_FRAMES];
 } ClBroadcastTapBlock;
 
+/*
+ * Multi-Host ASIO Client Lease & Isolated Secondary TX Return Subslot ("CrossLink_ASIO_MultiTx")
+ * Keeps ClShmHeader (896 B) and Local\CrossLinkShmV2 total size 100% binary-compatible while allowing
+ * multiple simultaneous ASIO hosts (e.g. Fairlight Live + VB-Audio Matrix) to read RX cursorlessly
+ * without stealing samples and return independent 256-ch TX streams without write_pos races.
+ *   Lease 0 -> writes TX into primary ClShmHeader::tx
+ *   Lease 1 -> writes TX into ClAsioMultiTxBlock::sub1_ring
+ *   Leases 2..3 -> cursorless RX readers
+ */
+typedef struct CL_ALIGN64 ClShmClientLease {
+    CL_ATOMIC(uint32_t) active;                             /* 0 = free, 1 = claiming, 2 = active */
+    CL_ATOMIC(uint32_t) pid;                                /* client OS process ID */
+    CL_ATOMIC(uint64_t) instance_id;                        /* unique per-IASIO instance nonce */
+    CL_ATOMIC(int64_t)  heartbeat_ns;                       /* updated every ASIO callback */
+    CL_ATOMIC(uint32_t) io_frames;                          /* client ASIO buffer size B */
+    CL_ATOMIC(uint32_t) channels;                           /* client channel count (64 or 256) */
+    CL_ATOMIC(uint32_t) mask_valid;                         /* 1 = active_tx_mask populated */
+    CL_ATOMIC(uint32_t) rx_channel_mask_ready;              /* reserved / diagnostic */
+    CL_ATOMIC(uint64_t) active_tx_mask[CL_SHM_MAX_CH / 64u];
+} ClShmClientLease;
+
+typedef struct CL_ALIGN64 ClAsioMultiTxBlock {
+    uint64_t magic;                                         /* CL_MULTI_TX_MAGIC */
+    uint32_t version;                                       /* CL_MULTI_TX_VERSION */
+    uint32_t lease_count;                                   /* CL_MULTI_TX_LEASES */
+    uint64_t total_bytes;
+    CL_ATOMIC(uint32_t) rx_mask_ready;                      /* 1 when ClShmHeader::channel_mask has full-ring holdoff */
+    uint32_t reserved_hdr[9];
+    ClShmClientLease leases[CL_MULTI_TX_LEASES];
+    ClShmRing sub1_ring;                                    /* isolated 256-ch TX ring for Lease 1 */
+    CL_ALIGN64 int32_t sub1_pcm[CL_SHM_MAX_CH][CL_SHM_RING_FRAMES];
+} ClAsioMultiTxBlock;
+
 static inline uint64_t cl_shm_align64(uint64_t v) { return (v + 63u) & ~(uint64_t)63u; }
 
 /* Bytes of the whole mapping for the default SPSC geometry */
@@ -191,6 +233,10 @@ static inline uint64_t cl_shm_total_bytes(void) {
 
 static inline uint64_t cl_tap_total_bytes(void) {
     return (uint64_t)sizeof(ClBroadcastTapBlock);
+}
+
+static inline uint64_t cl_multi_tx_total_bytes(void) {
+    return (uint64_t)sizeof(ClAsioMultiTxBlock);
 }
 
 static inline int32_t *cl_shm_lane(void *base, const ClShmRing *r, uint32_t ch) {
@@ -419,6 +465,34 @@ inline void daw_mask_clear(ClShmHeader &h) { h.daw_mask_valid.store(0u, std::mem
 inline bool driver_alive(const ClShmHeader &h, int64_t now_ns) {
     const int64_t t = h.driver_heartbeat_ns.load(std::memory_order_acquire);
     return t != 0 && now_ns - t < CL_SHM_STALE_NS;
+}
+
+/* ---- Multi-Host ASIO Lease & Isolated Secondary TX Ring helpers ---- */
+
+inline void multi_tx_format(void *base) {
+    auto *b = static_cast<ClAsioMultiTxBlock *>(base);
+    std::memset(base, 0, sizeof(ClAsioMultiTxBlock));
+    b->version     = CL_MULTI_TX_VERSION;
+    b->lease_count = CL_MULTI_TX_LEASES;
+    b->total_bytes = sizeof(ClAsioMultiTxBlock);
+    b->sub1_ring.channels    = CL_SHM_MAX_CH;
+    b->sub1_ring.frames      = CL_SHM_RING_FRAMES;
+    b->sub1_ring.lane_offset = offsetof(ClAsioMultiTxBlock, sub1_pcm);
+    std::atomic_thread_fence(std::memory_order_release);
+    b->magic = CL_MULTI_TX_MAGIC;
+}
+
+inline bool multi_tx_valid(const void *base, uint64_t mapped_bytes) {
+    const auto *b = static_cast<const ClAsioMultiTxBlock *>(base);
+    return base != nullptr && mapped_bytes >= sizeof(ClAsioMultiTxBlock) &&
+           b->magic == CL_MULTI_TX_MAGIC && b->version == CL_MULTI_TX_VERSION &&
+           b->sub1_ring.frames == CL_SHM_RING_FRAMES;
+}
+
+inline bool client_lease_alive(const ClShmClientLease &L, int64_t now_ns) {
+    if (L.active.load(std::memory_order_acquire) != 2u) return false;
+    const int64_t hb = L.heartbeat_ns.load(std::memory_order_acquire);
+    return hb != 0 && (now_ns - hb) < CL_SHM_STALE_NS;
 }
 
 /* ---- Slot 3: SPMC Lock-Free Broadcast Tap helpers (0 locks, 0 allocations, 0 sample stealing) ---- */

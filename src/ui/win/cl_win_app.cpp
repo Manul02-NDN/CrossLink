@@ -325,6 +325,7 @@ struct App {
     WindowState main_win;
     std::vector<std::unique_ptr<WindowState>> detached;
     std::atomic<bool> quit{ false };
+    std::atomic<bool> tick_in_flight{ false };
     std::thread ticker;
     HINSTANCE hinst = nullptr;
     const wchar_t *wnd_class = L"CrossLinkStudioV2";
@@ -458,6 +459,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     InvalidateRect(dw_win->hwnd, nullptr, FALSE);
                 }
             }
+            a->tick_in_flight.store(false, std::memory_order_release);
         }
         return 0;
     case WM_PAINT: {
@@ -796,10 +798,15 @@ int main(int argc, char **argv) {
         HANDLE t = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         LARGE_INTEGER due;
         due.QuadPart = -166667; /* 16.67 ms */
-        while (!app.quit.load()) {
+        while (!app.quit.load(std::memory_order_acquire)) {
             if (t != nullptr && SetWaitableTimer(t, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(t, 100);
             else Sleep(16);
-            PostMessageW(hw, WM_APP, 0, 0);
+            /* Atomic single-flight coalescing: prevents WM_APP queue backlog from ever starving WM_PAINT (AppHangB1)! */
+            if (!app.tick_in_flight.exchange(true, std::memory_order_acq_rel)) {
+                if (!PostMessageW(hw, WM_APP, 0, 0)) {
+                    app.tick_in_flight.store(false, std::memory_order_release);
+                }
+            }
         }
         if (t != nullptr) CloseHandle(t);
     });
