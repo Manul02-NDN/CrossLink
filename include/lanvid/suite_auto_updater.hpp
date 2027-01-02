@@ -47,7 +47,7 @@ bool ed25519_verify_detached(const uint8_t pk[32], const uint8_t *msg, size_t ms
 
 namespace lanvid::updater {
 
-inline constexpr const char *kSuiteVersionDefault = "3.6.0";
+inline constexpr const char *kSuiteVersionDefault = "6.5.1";
 inline constexpr const char *kDefaultSuiteManifestUrl =
     "https://github.com/Manul02-NDN/lanvid/releases/latest/download/suite_release.manifest";
 inline constexpr const char *kDefaultSuiteDownloadBase =

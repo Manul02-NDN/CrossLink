@@ -353,7 +353,8 @@ struct RingServo {
             last_min = win_min;
             win_min = 1e18;
             win_samples = 0u;
-            double target_min = target_frames * n;
+            const double tf = (io >= 512u) ? std::max(target_frames, 4.0) : target_frames;
+            double target_min = tf * n;
             if (elastic_broadcast) {
                 const uint64_t cush = elastic_shm_cushion(io, n, hw_period);
                 if (cush > io) target_min = static_cast<double>(cush - io);
@@ -425,7 +426,8 @@ struct RingGateState {
     }
 
     static uint64_t start_level(uint64_t io, uint32_t n) {
-        return io + 2u * static_cast<uint64_t>(n);
+        const uint64_t margin = (io >= 512u) ? 4u : 2u;
+        return io + margin * static_cast<uint64_t>(n);
     }
 
     bool gate(ClShmRing &r, uint64_t io_n, uint32_t n) {
@@ -512,7 +514,8 @@ struct Engine::Impl {
     std::atomic<uint64_t> midi_auth_fail_cnt{0u};
 
     mutable std::mutex peers_m;
-    std::vector<PeerInfo> peers;
+    std::array<PeerInfo, 32> peer_slots{};
+    uint32_t peer_count = 0u;
     uint32_t node_id = 0u;
 
     std::atomic<uint32_t> av_delay_ms{0u};
@@ -549,6 +552,9 @@ struct Engine::Impl {
         bool        rx_on = false;
         bool        simple_on_air = false;
         bool        is_loopback_peer = false;
+        bool        peer_ip_empty = true;
+        bool        midi_ip_empty = true;
+        uint16_t    midi_port = 50215u;
         char        node_name[64]{};
         char        shm_name[40]{};
     };
@@ -571,6 +577,9 @@ struct Engine::Impl {
         p.rx_on = cfg.rx_active();
         p.simple_on_air = cfg.simple_on_air;
         p.is_loopback_peer = (cfg.peer_ip == "127.0.0.1");
+        p.peer_ip_empty = cfg.peer_ip.empty();
+        p.midi_ip_empty = cfg.midi_stagebox_ip.empty();
+        p.midi_port = cfg.midi_port;
         std::snprintf(p.node_name, sizeof(p.node_name), "%s", cfg.node_name.c_str());
         std::snprintf(p.shm_name, sizeof(p.shm_name), "%s", cfg.shm_name.c_str());
         return p;
@@ -1679,7 +1688,7 @@ void Engine::Impl::rx_main() {
         if (!consumed) { if (drive_servo) ++sink_align_skips; return false; }
         const uint64_t want = c.simple_on_air
             ? elastic_shm_cushion(iob, S.N, hw_period_frames)
-            : (3u * static_cast<uint64_t>(S.N));
+            : (((iob >= 512u) ? 5u : 3u) * static_cast<uint64_t>(S.N));
         uint64_t have = ring_available(R);
         while (have + S.N <= want) {
             ring_write(base, R, chans, S.N, [&](uint32_t) -> const int32_t * { return zero_frame.data(); });
@@ -2532,11 +2541,9 @@ void Engine::Impl::disc_main() {
     {
         const std::string hn = host_name();
         std::snprintf(host_nm, sizeof(host_nm), "%s", hn.c_str());
-        std::lock_guard<std::mutex> g(peers_m);
-        peers.reserve(32u);
     }
     std::string rx_ip;
-    rx_ip.reserve(32u);
+    rx_ip.reserve(64u);
     auto s_prev = ulac::hal::proc_sample();
     int64_t w_prev = monotonic_time_ns(), next_beacon = 0, next_proc = w_prev + 500000000LL;
     while (!stop.load(std::memory_order_acquire)) {
@@ -2563,13 +2570,13 @@ void Engine::Impl::disc_main() {
                 proto::Beacon b{};
                 if (!proto::read_beacon(buf, static_cast<size_t>(r), b) || b.node_id == node_id) continue;
                 if (b.mode == 2u && b.channels >= 64u) {
-                    const EngineConfig ec = snap();
-                    if (ec.peer_ip.empty()) stagebox_sync.update_stagebox_ip(rx_ip);
-                    if (ec.midi_stagebox_ip.empty() && ec.peer_ip.empty()) midi_bridge_eng.update_stagebox_ip(rx_ip, ec.midi_port);
+                    if (c.peer_ip_empty) stagebox_sync.update_stagebox_ip(rx_ip);
+                    if (c.midi_ip_empty && c.peer_ip_empty) midi_bridge_eng.update_stagebox_ip(rx_ip, c.midi_port);
                 }
                 std::lock_guard<std::mutex> g(peers_m);
                 bool found = false;
-                for (auto &p : peers) {
+                for (uint32_t pi_idx = 0u; pi_idx < peer_count; ++pi_idx) {
+                    PeerInfo &p = peer_slots[pi_idx];
                     if (p.ip == rx_ip && p.port == b.port) {
                         p.name.assign(b.name);
                         p.mode = b.mode;
@@ -2579,13 +2586,11 @@ void Engine::Impl::disc_main() {
                         p.source_kind = b.source_kind;
                         p.source_title.assign(b.source_title);
                         found = true;
+                        break;
                     }
                 }
-                if (!found && peers.size() < peers.capacity()) {
-                    PeerInfo pi{};
-                    pi.name.reserve(32u);
-                    pi.ip.reserve(32u);
-                    pi.source_title.reserve(48u);
+                if (!found && peer_count < peer_slots.size()) {
+                    PeerInfo &pi = peer_slots[peer_count];
                     pi.name.assign(b.name);
                     pi.ip.assign(rx_ip);
                     pi.port = b.port;
@@ -2595,12 +2600,19 @@ void Engine::Impl::disc_main() {
                     pi.on_air_streaming = (b.on_air_streaming != 0u);
                     pi.source_kind = b.source_kind;
                     pi.source_title.assign(b.source_title);
-                    peers.push_back(std::move(pi));
+                    ++peer_count;
                 }
             }
             std::lock_guard<std::mutex> g(peers_m);
             const int64_t t = monotonic_time_ns();
-            peers.erase(std::remove_if(peers.begin(), peers.end(), [t](const PeerInfo &p) { return t - p.last_seen_ns > 5000000000LL; }), peers.end());
+            uint32_t w_idx = 0u;
+            for (uint32_t r_idx = 0u; r_idx < peer_count; ++r_idx) {
+                if (t - peer_slots[r_idx].last_seen_ns <= 5000000000LL) {
+                    if (w_idx != r_idx) std::swap(peer_slots[w_idx], peer_slots[r_idx]);
+                    ++w_idx;
+                }
+            }
+            peer_count = w_idx;
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -2640,7 +2652,7 @@ void Engine::Impl::publish_telemetry(const PodRuntimeCfg &c) {
     v.link_gaps = static_cast<uint32_t>(r.link_gaps);
     {
         std::lock_guard<std::mutex> g(peers_m);
-        v.peer_count = static_cast<uint32_t>(peers.size());
+        v.peer_count = peer_count;
     }
     const bool accept_daw_tx = c.tx_on || c.simple_on_air;
     v.flags = (accept_daw_tx ? CL_TELEM_TX : 0u) | (c.rx_on ? CL_TELEM_RX : 0u) |
@@ -2654,6 +2666,11 @@ void Engine::Impl::publish_telemetry(const PodRuntimeCfg &c) {
 
 Engine::Engine() : impl_(std::make_unique<Impl>()) {
     impl_->owner = this;
+    for (auto &ps : impl_->peer_slots) {
+        ps.name.reserve(64u);
+        ps.ip.reserve(64u);
+        ps.source_title.reserve(64u);
+    }
     std::random_device rd;
     impl_->node_id = rd() | 1u;
     sanitize(impl_->cfg);
@@ -2781,6 +2798,8 @@ bool Engine::start(const EngineConfig &cfg_in) {
 
     const uint32_t pid = static_cast<uint32_t>(current_pid());
     const int64_t now = monotonic_time_ns();
+    I.drv_inst_cached.store(virtual_driver_installed(), std::memory_order_relaxed);
+    I.drv_inst_next_ns.store(now + 60000000000LL, std::memory_order_relaxed);
 
     /* Slot 1 (System or custom named slot) + Slot 2 (parallel CrossLink_DAW_Direct when using System slot) */
     const bool want_shm = (c.tx_active() && c.source == AudioSource::VirtualDriver) ||
@@ -3190,15 +3209,15 @@ void Engine::reset_peaks() {
 
 std::vector<PeerInfo> Engine::peers() const {
     std::lock_guard<std::mutex> g(impl_->peers_m);
-    return impl_->peers;
+    return std::vector<PeerInfo>(impl_->peer_slots.begin(), impl_->peer_slots.begin() + impl_->peer_count);
 }
 
 bool Engine::connect_peer(size_t index) {
     PeerInfo p;
     {
         std::lock_guard<std::mutex> g(impl_->peers_m);
-        if (index >= impl_->peers.size()) return false;
-        p = impl_->peers[index];
+        if (index >= impl_->peer_count) return false;
+        p = impl_->peer_slots[index];
     }
     EngineConfig c = impl_->snap();
     c.peer_ip = p.ip;
